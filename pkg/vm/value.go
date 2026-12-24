@@ -550,19 +550,38 @@ func (s *ObjectStore) Truthy(v Value) bool {
 }
 
 func (s *ObjectStore) Equal(a, b Value, compatFloatIntEq bool) bool {
-	return s.equalRec(a, b, compatFloatIntEq, 0, nil)
+	return s.equalRec(a, b, compatFloatIntEq, false, 0, nil)
 }
 
-func (s *ObjectStore) equalRec(a, b Value, compatFloatIntEq bool, depth int, visited map[eqPair]struct{}) bool {
+// StrictEqual checks exact runtime type and value equality (matching
+// reflect.DeepEqual semantics used by legacy runtime v1/v2 'in' on lists).
+func (s *ObjectStore) StrictEqual(a, b Value) bool {
+	return s.equalRec(a, b, false, true, 0, nil)
+}
+
+func (s *ObjectStore) equalRec(a, b Value, compatFloatIntEq, strict bool, depth int, visited map[eqPair]struct{}) bool {
 	if a.Kind == KindUnbound {
 		a.Kind = KindNil
 	}
 	if b.Kind == KindUnbound {
 		b.Kind = KindNil
 	}
+	if strict && a.Kind != b.Kind {
+		return false
+	}
 
 	switch a.Kind {
 	case KindInt, KindBool, KindFloat:
+		if strict {
+			switch a.Kind {
+			case KindBool:
+				return a.Bool() == b.Bool()
+			case KindInt:
+				return a.Int() == b.Int()
+			default:
+				return a.Float() == b.Float()
+			}
+		}
 		switch b.Kind {
 		case KindInt, KindBool, KindFloat:
 		default:
@@ -579,6 +598,8 @@ func (s *ObjectStore) equalRec(a, b Value, compatFloatIntEq bool, depth int, vis
 		return b.Kind == KindString && a.Str == b.Str
 	case KindNil:
 		return b.Kind == KindNil
+	case KindVoid:
+		return strict && b.Kind == KindVoid
 	case KindList:
 		if b.Kind != KindList {
 			return false
@@ -606,7 +627,7 @@ func (s *ObjectStore) equalRec(a, b Value, compatFloatIntEq bool, depth int, vis
 				visited = make(map[eqPair]struct{}, 4)
 				visited[pair] = struct{}{}
 			}
-			if !s.equalRec(ea, eb, compatFloatIntEq, depth+1, visited) {
+			if !s.equalRec(ea, eb, compatFloatIntEq, strict, depth+1, visited) {
 				return false
 			}
 		}
@@ -641,103 +662,7 @@ func (s *ObjectStore) equalRec(a, b Value, compatFloatIntEq bool, depth int, vis
 				visited = make(map[eqPair]struct{}, 4)
 				visited[pair] = struct{}{}
 			}
-			if !s.equalRec(va, vb, compatFloatIntEq, depth+1, visited) {
-				return false
-			}
-		}
-		return true
-	default:
-		va, _ := s.ToAny(a)
-		vb, _ := s.ToAny(b)
-		return reflect.DeepEqual(va, vb)
-	}
-}
-
-// StrictEqual checks exact runtime type and value equality (matching
-// reflect.DeepEqual semantics used by legacy runtime v1/v2 'in' on lists).
-func (s *ObjectStore) StrictEqual(a, b Value) bool {
-	return s.strictEqualRec(a, b, 0, nil)
-}
-
-func (s *ObjectStore) strictEqualRec(a, b Value, depth int, visited map[eqPair]struct{}) bool {
-	if a.Kind == KindUnbound {
-		a.Kind = KindNil
-	}
-	if b.Kind == KindUnbound {
-		b.Kind = KindNil
-	}
-	if a.Kind != b.Kind {
-		return false
-	}
-
-	switch a.Kind {
-	case KindNil, KindVoid:
-		return true
-	case KindBool:
-		return a.Bool() == b.Bool()
-	case KindInt:
-		return a.Int() == b.Int()
-	case KindFloat:
-		return a.Float() == b.Float()
-	case KindString:
-		return a.Str == b.Str
-	case KindList:
-		la, okA := s.ListSlice(a)
-		lb, okB := s.ListSlice(b)
-		if !okA || !okB || len(la) != len(lb) {
-			return false
-		}
-		pair := eqPair{kind: KindList, aRef: a.Ref, bRef: b.Ref, aFlags: a.Flags, bFlags: b.Flags}
-		if visited != nil {
-			if _, seen := visited[pair]; seen {
-				return true
-			}
-		}
-		if depth >= maxContainerDepth {
-			return a.Ref == b.Ref && a.Flags == b.Flags
-		}
-		if visited != nil {
-			visited[pair] = struct{}{}
-		}
-		for i := range la {
-			ea, eb := la[i], lb[i]
-			if (ea.Kind == KindList || ea.Kind == KindMap) && visited == nil {
-				visited = make(map[eqPair]struct{}, 4)
-				visited[pair] = struct{}{}
-			}
-			if !s.strictEqualRec(ea, eb, depth+1, visited) {
-				return false
-			}
-		}
-		return true
-	case KindMap:
-		ma, okA := s.GetMap(a.Ref)
-		mb, okB := s.GetMap(b.Ref)
-		if !okA || !okB || len(ma) != len(mb) {
-			return false
-		}
-		pair := eqPair{kind: KindMap, aRef: a.Ref, bRef: b.Ref, aFlags: a.Flags, bFlags: b.Flags}
-		if visited != nil {
-			if _, seen := visited[pair]; seen {
-				return true
-			}
-		}
-		if depth >= maxContainerDepth {
-			return a.Ref == b.Ref && a.Flags == b.Flags
-		}
-		if visited != nil {
-			visited[pair] = struct{}{}
-		}
-		for k, va := range ma {
-			vb, exists := mb[k]
-			if !exists {
-				return false
-			}
-			if (va.Kind == KindList || va.Kind == KindMap) && visited == nil {
-				visited = make(map[eqPair]struct{}, 4)
-				visited[pair] = struct{}{}
-			}
-			if !s.strictEqualRec(va, vb, depth+1, visited) {
+			if !s.equalRec(va, vb, compatFloatIntEq, strict, depth+1, visited) {
 				return false
 			}
 		}
