@@ -132,8 +132,18 @@ func StringValue(s string) Value {
 	return Value{Kind: KindString, Str: s}
 }
 
+const (
+	// ValueFlagConstList marks a KindList Value whose Ref is a 1-based index into
+	// Program.ConstLists (immutable hoisted list) rather than ObjectStore.Lists.
+	ValueFlagConstList uint8 = 1 << 0
+)
+
 func ListRefValue(ref uint32) Value {
 	return Value{Kind: KindList, Ref: ref}
+}
+
+func ConstListRefValue(ref uint32) Value {
+	return Value{Kind: KindList, Ref: ref, Flags: ValueFlagConstList}
 }
 
 func MapRefValue(ref uint32) Value {
@@ -254,14 +264,42 @@ const (
 	maxPooledListSlots = 128
 	maxPooledMapSlots  = 128
 	maxPooledExtSlots  = 64
+	maxContainerDepth  = 256
 )
+
+type objKey struct {
+	kind  Kind
+	ref   uint32
+	flags uint8
+}
+
+type eqPair struct {
+	kind   Kind
+	aRef   uint32
+	bRef   uint32
+	aFlags uint8
+	bFlags uint8
+}
 
 // ObjectStore owns heap containers referenced by Value.Ref (1-based).
 // Containers are released on VM.Reset with bounded capacity guards.
 type ObjectStore struct {
-	Lists     [][]Value
-	Maps      []map[string]Value
-	Externals []any
+	Lists      [][]Value
+	Maps       []map[string]Value
+	Externals  []any
+	ConstLists [][]Value // read-only view of Program.ConstLists during execution
+}
+
+// ListSlice returns the backing slice for a KindList Value, supporting both
+// mutable ObjectStore lists and immutable Program.ConstLists.
+func (s *ObjectStore) ListSlice(v Value) ([]Value, bool) {
+	if v.Flags&ValueFlagConstList != 0 {
+		if v.Ref == 0 || int(v.Ref) > len(s.ConstLists) {
+			return nil, false
+		}
+		return s.ConstLists[v.Ref-1], true
+	}
+	return s.GetList(v.Ref)
 }
 
 func (s *ObjectStore) AllocList(initCap int) (uint32, []Value) {
@@ -348,6 +386,8 @@ func (s *ObjectStore) Reset() {
 		}
 		s.Externals = s.Externals[:0]
 	}
+
+	s.ConstLists = nil
 }
 
 // FromAny converts a Go value + ast.DType into a VM Value (boxing containers
@@ -407,8 +447,13 @@ func (s *ObjectStore) FromAny(val any, dtype ast.DType) Value {
 }
 
 // ToAny materializes a VM Value back into Go any + ast.DType for host or legacy
-// builtin boundaries.
+// builtin boundaries. Cyclic containers are memoized and recursion depth is
+// bounded so cycles never cause a stack overflow.
 func (s *ObjectStore) ToAny(v Value) (any, ast.DType) {
+	return s.toAnyRec(v, 0, nil)
+}
+
+func (s *ObjectStore) toAnyRec(v Value, depth int, seen map[objKey]any) (any, ast.DType) {
 	switch v.Kind {
 	case KindNil, KindUnbound:
 		return nil, ast.Nil
@@ -423,13 +468,30 @@ func (s *ObjectStore) ToAny(v Value) (any, ast.DType) {
 	case KindString:
 		return v.Str, ast.String
 	case KindList:
-		list, ok := s.GetList(v.Ref)
+		list, ok := s.ListSlice(v)
 		if !ok {
 			return []any{}, ast.List
 		}
+		key := objKey{kind: KindList, ref: v.Ref, flags: v.Flags}
+		if seen != nil {
+			if prev, exists := seen[key]; exists {
+				return prev, ast.List
+			}
+		}
+		if depth >= maxContainerDepth {
+			return nil, ast.Nil
+		}
 		out := make([]any, len(list))
+		if seen != nil {
+			seen[key] = out
+		}
 		for i := range list {
-			out[i], _ = s.ToAny(list[i])
+			elem := list[i]
+			if (elem.Kind == KindList || elem.Kind == KindMap) && seen == nil {
+				seen = make(map[objKey]any, 4)
+				seen[key] = out
+			}
+			out[i], _ = s.toAnyRec(elem, depth+1, seen)
 		}
 		return out, ast.List
 	case KindMap:
@@ -437,9 +499,25 @@ func (s *ObjectStore) ToAny(v Value) (any, ast.DType) {
 		if !ok {
 			return map[string]any{}, ast.Map
 		}
+		key := objKey{kind: KindMap, ref: v.Ref, flags: v.Flags}
+		if seen != nil {
+			if prev, exists := seen[key]; exists {
+				return prev, ast.Map
+			}
+		}
+		if depth >= maxContainerDepth {
+			return nil, ast.Nil
+		}
 		out := make(map[string]any, len(m))
+		if seen != nil {
+			seen[key] = out
+		}
 		for k, elem := range m {
-			out[k], _ = s.ToAny(elem)
+			if (elem.Kind == KindList || elem.Kind == KindMap) && seen == nil {
+				seen = make(map[objKey]any, 4)
+				seen[key] = out
+			}
+			out[k], _ = s.toAnyRec(elem, depth+1, seen)
 		}
 		return out, ast.Map
 	case KindExternal:
@@ -461,7 +539,7 @@ func (s *ObjectStore) Truthy(v Value) bool {
 	case KindString:
 		return len(v.Str) != 0
 	case KindList:
-		list, ok := s.GetList(v.Ref)
+		list, ok := s.ListSlice(v)
 		return ok && len(list) != 0
 	case KindMap:
 		m, ok := s.GetMap(v.Ref)
@@ -472,6 +550,10 @@ func (s *ObjectStore) Truthy(v Value) bool {
 }
 
 func (s *ObjectStore) Equal(a, b Value, compatFloatIntEq bool) bool {
+	return s.equalRec(a, b, compatFloatIntEq, 0, nil)
+}
+
+func (s *ObjectStore) equalRec(a, b Value, compatFloatIntEq bool, depth int, visited map[eqPair]struct{}) bool {
 	if a.Kind == KindUnbound {
 		a.Kind = KindNil
 	}
@@ -501,13 +583,30 @@ func (s *ObjectStore) Equal(a, b Value, compatFloatIntEq bool) bool {
 		if b.Kind != KindList {
 			return false
 		}
-		la, okA := s.GetList(a.Ref)
-		lb, okB := s.GetList(b.Ref)
+		la, okA := s.ListSlice(a)
+		lb, okB := s.ListSlice(b)
 		if !okA || !okB || len(la) != len(lb) {
 			return false
 		}
+		pair := eqPair{kind: KindList, aRef: a.Ref, bRef: b.Ref, aFlags: a.Flags, bFlags: b.Flags}
+		if visited != nil {
+			if _, seen := visited[pair]; seen {
+				return true
+			}
+		}
+		if depth >= maxContainerDepth {
+			return a.Ref == b.Ref && a.Flags == b.Flags
+		}
+		if visited != nil {
+			visited[pair] = struct{}{}
+		}
 		for i := range la {
-			if !s.Equal(la[i], lb[i], compatFloatIntEq) {
+			ea, eb := la[i], lb[i]
+			if (ea.Kind == KindList || ea.Kind == KindMap) && visited == nil {
+				visited = make(map[eqPair]struct{}, 4)
+				visited[pair] = struct{}{}
+			}
+			if !s.equalRec(ea, eb, compatFloatIntEq, depth+1, visited) {
 				return false
 			}
 		}
@@ -521,9 +620,124 @@ func (s *ObjectStore) Equal(a, b Value, compatFloatIntEq bool) bool {
 		if !okA || !okB || len(ma) != len(mb) {
 			return false
 		}
+		pair := eqPair{kind: KindMap, aRef: a.Ref, bRef: b.Ref, aFlags: a.Flags, bFlags: b.Flags}
+		if visited != nil {
+			if _, seen := visited[pair]; seen {
+				return true
+			}
+		}
+		if depth >= maxContainerDepth {
+			return a.Ref == b.Ref && a.Flags == b.Flags
+		}
+		if visited != nil {
+			visited[pair] = struct{}{}
+		}
 		for k, va := range ma {
 			vb, exists := mb[k]
-			if !exists || !s.Equal(va, vb, compatFloatIntEq) {
+			if !exists {
+				return false
+			}
+			if (va.Kind == KindList || va.Kind == KindMap) && visited == nil {
+				visited = make(map[eqPair]struct{}, 4)
+				visited[pair] = struct{}{}
+			}
+			if !s.equalRec(va, vb, compatFloatIntEq, depth+1, visited) {
+				return false
+			}
+		}
+		return true
+	default:
+		va, _ := s.ToAny(a)
+		vb, _ := s.ToAny(b)
+		return reflect.DeepEqual(va, vb)
+	}
+}
+
+// StrictEqual checks exact runtime type and value equality (matching
+// reflect.DeepEqual semantics used by legacy runtime v1/v2 'in' on lists).
+func (s *ObjectStore) StrictEqual(a, b Value) bool {
+	return s.strictEqualRec(a, b, 0, nil)
+}
+
+func (s *ObjectStore) strictEqualRec(a, b Value, depth int, visited map[eqPair]struct{}) bool {
+	if a.Kind == KindUnbound {
+		a.Kind = KindNil
+	}
+	if b.Kind == KindUnbound {
+		b.Kind = KindNil
+	}
+	if a.Kind != b.Kind {
+		return false
+	}
+
+	switch a.Kind {
+	case KindNil, KindVoid:
+		return true
+	case KindBool:
+		return a.Bool() == b.Bool()
+	case KindInt:
+		return a.Int() == b.Int()
+	case KindFloat:
+		return a.Float() == b.Float()
+	case KindString:
+		return a.Str == b.Str
+	case KindList:
+		la, okA := s.ListSlice(a)
+		lb, okB := s.ListSlice(b)
+		if !okA || !okB || len(la) != len(lb) {
+			return false
+		}
+		pair := eqPair{kind: KindList, aRef: a.Ref, bRef: b.Ref, aFlags: a.Flags, bFlags: b.Flags}
+		if visited != nil {
+			if _, seen := visited[pair]; seen {
+				return true
+			}
+		}
+		if depth >= maxContainerDepth {
+			return a.Ref == b.Ref && a.Flags == b.Flags
+		}
+		if visited != nil {
+			visited[pair] = struct{}{}
+		}
+		for i := range la {
+			ea, eb := la[i], lb[i]
+			if (ea.Kind == KindList || ea.Kind == KindMap) && visited == nil {
+				visited = make(map[eqPair]struct{}, 4)
+				visited[pair] = struct{}{}
+			}
+			if !s.strictEqualRec(ea, eb, depth+1, visited) {
+				return false
+			}
+		}
+		return true
+	case KindMap:
+		ma, okA := s.GetMap(a.Ref)
+		mb, okB := s.GetMap(b.Ref)
+		if !okA || !okB || len(ma) != len(mb) {
+			return false
+		}
+		pair := eqPair{kind: KindMap, aRef: a.Ref, bRef: b.Ref, aFlags: a.Flags, bFlags: b.Flags}
+		if visited != nil {
+			if _, seen := visited[pair]; seen {
+				return true
+			}
+		}
+		if depth >= maxContainerDepth {
+			return a.Ref == b.Ref && a.Flags == b.Flags
+		}
+		if visited != nil {
+			visited[pair] = struct{}{}
+		}
+		for k, va := range ma {
+			vb, exists := mb[k]
+			if !exists {
+				return false
+			}
+			if (va.Kind == KindList || va.Kind == KindMap) && visited == nil {
+				visited = make(map[eqPair]struct{}, 4)
+				visited[pair] = struct{}{}
+			}
+			if !s.strictEqualRec(va, vb, depth+1, visited) {
 				return false
 			}
 		}

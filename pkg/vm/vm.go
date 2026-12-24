@@ -8,8 +8,10 @@ package vm
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
@@ -22,6 +24,8 @@ const (
 	maxPooledRegs       = 4096
 	maxPooledFrames     = 64
 	maxPooledIters      = 16
+	maxPooledIterKeys   = 256
+	runeErrorStr        = string(utf8.RuneError)
 )
 
 var (
@@ -31,9 +35,17 @@ var (
 	ErrCallDepthExceeded = errors.New("vm max call depth exceeded")
 )
 
+// SlotInput is an optional zero-boxing input interface that hosts (such as
+// pipeline-go's PointView) can implement alongside or instead of runtime.Input.
+// slot is the 0-based index into Program.Keys.
+type SlotInput interface {
+	GetSlot(slot uint16) (Value, bool)
+}
+
 // ExecOptions provides per-execution host bindings and sandbox budgets.
 type ExecOptions struct {
 	Input        runtime.Input
+	SlotInput    SlotInput // optional zero-boxing fast path; also auto-detected if Input implements SlotInput
 	Signal       runtime.Signal
 	Fuel         int64 // <= 0 means unlimited
 	MaxCallDepth int   // <= 0 defaults to 64
@@ -41,13 +53,32 @@ type ExecOptions struct {
 }
 
 type iterState struct {
-	kind   Kind
-	list   []Value
-	keys   []string
-	mapVal map[string]Value
-	runes  []rune
-	idx    int
-	active bool
+	kind    Kind
+	list    []Value
+	keys    []string         // scratch slice reused across map iterations
+	mapVal  map[string]Value // map reference for OpForIterNxtKV
+	str     string           // source string for zero-alloc UTF-8 rune cursor
+	idx     int              // element index for list/map; byte offset for string
+	runeIdx int              // rune index for OpForIterNxtKV over string
+	active  bool
+}
+
+func (st *iterState) reset() {
+	st.kind = KindUnbound
+	st.list = nil
+	st.mapVal = nil
+	st.str = ""
+	st.idx = 0
+	st.runeIdx = 0
+	st.active = false
+	if cap(st.keys) > maxPooledIterKeys {
+		st.keys = nil
+	} else {
+		for i := range st.keys {
+			st.keys[i] = ""
+		}
+		st.keys = st.keys[:0]
+	}
 }
 
 // VM is a pooled, reusable Register Bytecode Virtual Machine instance.
@@ -63,12 +94,14 @@ type VM struct {
 
 	prog         *Program
 	input        runtime.Input
+	slotInput    SlotInput
 	signal       runtime.Signal
 	private      map[string]any
 	fuel         int64
 	fuelEnabled  bool
 	maxCallDepth int
 	exited       bool
+	dirty        bool
 }
 
 var vmPool = sync.Pool{
@@ -117,6 +150,11 @@ func (v *VM) Input() runtime.Input {
 	return v.input
 }
 
+// SlotInput returns the current zero-boxing SlotInput host binding, if any.
+func (v *VM) SlotInput() SlotInput {
+	return v.slotInput
+}
+
 // SetExit requests early script termination (equivalent to exit()).
 func (v *VM) SetExit() {
 	v.exited = true
@@ -125,6 +163,9 @@ func (v *VM) SetExit() {
 // Reset clears touched registers, frames, iterators, and containers with
 // bounded capacity guards to prevent oversized scripts from bloating the pool.
 func (v *VM) Reset() {
+	if !v.dirty {
+		return
+	}
 	if cap(v.regs) > maxPooledRegs {
 		v.regs = make([]Value, 64)
 	} else {
@@ -148,7 +189,7 @@ func (v *VM) Reset() {
 		v.iters = make([]iterState, 0, 4)
 	} else {
 		for i := range v.iters {
-			v.iters[i] = iterState{}
+			v.iters[i].reset()
 		}
 		v.iters = v.iters[:0]
 	}
@@ -156,12 +197,14 @@ func (v *VM) Reset() {
 	v.Objects.Reset()
 	v.prog = nil
 	v.input = nil
+	v.slotInput = nil
 	v.signal = nil
 	v.private = nil
 	v.fuel = 0
 	v.fuelEnabled = false
 	v.maxCallDepth = 0
 	v.exited = false
+	v.dirty = false
 }
 
 func (v *VM) ensureRegs(needed int) {
@@ -194,27 +237,42 @@ func (v *VM) ensureIters(needed int) {
 	v.iters = next
 }
 
-func (v *VM) runErr(pc uint32, msg string) error {
-	pos := token.InvalidLnColPos
+func (v *VM) posAt(pc uint32) token.LnColPos {
 	if v.prog != nil && int(pc) < len(v.prog.Positions) {
-		pos = v.prog.Positions[pc]
+		return v.prog.Positions[pc]
 	}
+	return token.InvalidLnColPos
+}
+
+func (v *VM) runErr(pc uint32, msg string) error {
 	name := ""
 	if v.prog != nil {
 		name = v.prog.Name
 	}
-	return errchain.NewErr(name, pos, msg)
+	return errchain.NewErr(name, v.posAt(pc), msg)
 }
 
 // Execute runs a compiled Program from its entry function (FnID=0).
 func (v *VM) Execute(prog *Program, opts ExecOptions) error {
 	if prog == nil || len(prog.Code) == 0 {
+		if v.dirty {
+			v.Reset()
+		}
 		return nil
 	}
-	v.Reset()
+	if v.dirty {
+		v.Reset()
+	}
+	v.dirty = true
 
 	v.prog = prog
+	v.Objects.ConstLists = prog.ConstLists
 	v.input = opts.Input
+	if opts.SlotInput != nil {
+		v.slotInput = opts.SlotInput
+	} else if si, ok := opts.Input.(SlotInput); ok {
+		v.slotInput = si
+	}
 	v.signal = opts.Signal
 	v.private = opts.Private
 	if opts.Fuel > 0 {
@@ -239,6 +297,7 @@ func (v *VM) Execute(prog *Program, opts ExecOptions) error {
 		Base:      0,
 		RetBase:   0,
 		SavedHigh: 0,
+		IterBase:  0,
 		RetCount:  0,
 	})
 
@@ -249,12 +308,14 @@ func (v *VM) runLoop() error {
 	prog := v.prog
 	code := prog.Code
 	consts := prog.Consts
+	constLists := prog.ConstLists
 	keys := prog.Keys
 	compatFloatEq := prog.CompatFloatIntEq
 
 	frameIdx := len(v.frames) - 1
 	frame := &v.frames[frameIdx]
 	base := frame.Base
+	iterBase := uint32(frame.IterBase)
 	pc := frame.PC
 	regs := v.regs
 
@@ -301,14 +362,24 @@ func (v *VM) runLoop() error {
 					continue
 				}
 			}
-			if v.input != nil {
-				raw, dt, err := v.input.Get(keys[inst.B()])
+			keyIdx := inst.B()
+			if v.slotInput != nil {
+				if sv, ok := v.slotInput.GetSlot(keyIdx); ok {
+					regs[dst] = sv
+					continue
+				}
+			} else if v.input != nil {
+				raw, dt, err := v.input.Get(keys[keyIdx])
 				if err == nil {
 					regs[dst] = v.Objects.FromAny(raw, dt)
 					continue
 				}
 			}
-			regs[dst].SetNil()
+			if inst.Aux() != 0 {
+				regs[dst].SetUnbound()
+			} else {
+				regs[dst].SetNil()
+			}
 
 		case OpRequireBound:
 			if regs[base+uint32(inst.A())].Kind == KindUnbound {
@@ -611,24 +682,58 @@ func (v *VM) runLoop() error {
 			found := false
 			switch rv.Kind {
 			case KindList:
-				list, _ := v.Objects.GetList(rv.Ref)
+				list, _ := v.Objects.ListSlice(rv)
 				for i := range list {
-					if v.Objects.Equal(lv, list[i], compatFloatEq) {
+					if v.Objects.StrictEqual(lv, list[i]) {
 						found = true
 						break
 					}
 				}
 			case KindMap:
-				if lv.Kind == KindString {
-					m, _ := v.Objects.GetMap(rv.Ref)
-					_, found = m[lv.Str]
+				if lv.Kind != KindString {
+					return v.runErr(curPC, fmt.Sprintf("unsupported lhs data type: %s", lv.Kind))
+				}
+				m, _ := v.Objects.GetMap(rv.Ref)
+				_, found = m[lv.Str]
+			case KindString:
+				if lv.Kind != KindString {
+					return v.runErr(curPC, fmt.Sprintf("unsupported lhs data type: %s", lv.Kind))
+				}
+				found = strings.Contains(rv.Str, lv.Str)
+			default:
+				return v.runErr(curPC, fmt.Sprintf("unsupported rhs data type: %s", rv.Kind))
+			}
+			regs[a].SetBool(found)
+
+		case OpInConstList:
+			a := base + uint32(inst.A())
+			lv := regs[base+uint32(inst.B())]
+			list := constLists[inst.C()]
+			found := false
+			switch lv.Kind {
+			case KindInt:
+				target := lv.Int()
+				for i := range list {
+					if list[i].Kind == KindInt && list[i].Int() == target {
+						found = true
+						break
+					}
 				}
 			case KindString:
-				if lv.Kind == KindString {
-					found = containsString(rv.Str, lv.Str)
+				target := lv.Str
+				for i := range list {
+					if list[i].Kind == KindString && list[i].Str == target {
+						found = true
+						break
+					}
 				}
 			default:
-				return v.runErr(curPC, fmt.Sprintf("unsupported operand type for 'in': %s", rv.Kind))
+				for i := range list {
+					if v.Objects.StrictEqual(lv, list[i]) {
+						found = true
+						break
+					}
+				}
 			}
 			regs[a].SetBool(found)
 
@@ -642,6 +747,39 @@ func (v *VM) runLoop() error {
 
 		case OpJumpIfTrue:
 			if v.Objects.Truthy(regs[base+uint32(inst.A())]) {
+				pc = uint32(inst.C())
+			}
+
+		case OpJumpIfBoolFalse:
+			rv := regs[base+uint32(inst.A())]
+			if rv.Kind != KindBool {
+				return v.runErr(curPC, fmt.Sprintf("unsupported operand type for &&: %s", rv.Kind))
+			}
+			if !rv.Bool() {
+				pc = uint32(inst.C())
+			}
+
+		case OpJumpIfBoolTrue:
+			rv := regs[base+uint32(inst.A())]
+			if rv.Kind != KindBool {
+				return v.runErr(curPC, fmt.Sprintf("unsupported operand type for ||: %s", rv.Kind))
+			}
+			if rv.Bool() {
+				pc = uint32(inst.C())
+			}
+
+		case OpRequireBool:
+			rv := regs[base+uint32(inst.A())]
+			if rv.Kind != KindBool {
+				opName := "&&"
+				if inst.Aux() != 0 {
+					opName = "||"
+				}
+				return v.runErr(curPC, fmt.Sprintf("unsupported operand type for %s: %s", opName, rv.Kind))
+			}
+
+		case OpJumpIfUnbound:
+			if regs[base+uint32(inst.A())].Kind == KindUnbound {
 				pc = uint32(inst.C())
 			}
 
@@ -720,36 +858,54 @@ func (v *VM) runLoop() error {
 			regs[a] = res
 
 		case OpForIterNew:
-			slot := int(inst.A())
+			slot := int(iterBase) + int(inst.A())
+			if slot >= len(v.iters) {
+				v.ensureIters(slot + 1)
+			}
 			obj := regs[base+uint32(inst.B())]
-			st := iterState{kind: obj.Kind, active: true}
+			st := &v.iters[slot]
+			// Preserve st.keys scratch capacity across map iterations.
+			st.list = nil
+			st.mapVal = nil
+			st.str = ""
+			st.idx = 0
+			st.runeIdx = 0
+			st.kind = obj.Kind
+			st.active = true
 			switch obj.Kind {
 			case KindList:
-				list, _ := v.Objects.GetList(obj.Ref)
+				list, _ := v.Objects.ListSlice(obj)
 				st.list = list
 			case KindMap:
 				m, _ := v.Objects.GetMap(obj.Ref)
-				ks := make([]string, 0, len(m))
-				for k := range m {
-					ks = append(ks, k)
+				for i := range st.keys {
+					st.keys[i] = ""
 				}
-				st.keys = ks
+				if cap(st.keys) < len(m) {
+					st.keys = make([]string, 0, len(m))
+				} else {
+					st.keys = st.keys[:0]
+				}
+				for k := range m {
+					st.keys = append(st.keys, k)
+				}
 				st.mapVal = m
 			case KindString:
-				st.runes = []rune(obj.Str)
+				st.str = obj.Str
 			default:
+				st.active = false
 				return v.runErr(curPC, fmt.Sprintf("cannot iterate over %s", obj.Kind))
 			}
-			v.iters[slot] = st
 
 		case OpForIterNxt:
-			slot := int(inst.A())
+			slot := int(iterBase) + int(inst.A())
 			st := &v.iters[slot]
 			dst := base + uint32(inst.B())
 			switch st.kind {
 			case KindList:
 				if st.idx >= len(st.list) {
 					st.active = false
+					st.list = nil
 					pc = uint32(inst.C())
 					continue
 				}
@@ -758,23 +914,39 @@ func (v *VM) runLoop() error {
 			case KindMap:
 				if st.idx >= len(st.keys) {
 					st.active = false
+					for i := range st.keys {
+						st.keys[i] = ""
+					}
+					st.keys = st.keys[:0]
+					st.mapVal = nil
 					pc = uint32(inst.C())
 					continue
 				}
 				regs[dst].SetString(st.keys[st.idx])
 				st.idx++
 			case KindString:
-				if st.idx >= len(st.runes) {
+				if st.idx >= len(st.str) {
 					st.active = false
+					st.str = ""
 					pc = uint32(inst.C())
 					continue
 				}
-				regs[dst].SetString(string(st.runes[st.idx]))
-				st.idx++
+				if st.str[st.idx] < utf8.RuneSelf {
+					regs[dst].SetString(st.str[st.idx : st.idx+1])
+					st.idx++
+				} else {
+					r, size := utf8.DecodeRuneInString(st.str[st.idx:])
+					if r == utf8.RuneError && size == 1 {
+						regs[dst].SetString(runeErrorStr)
+					} else {
+						regs[dst].SetString(st.str[st.idx : st.idx+size])
+					}
+					st.idx += size
+				}
 			}
 
 		case OpForIterNxtKV:
-			slot := int(inst.A())
+			slot := int(iterBase) + int(inst.A())
 			st := &v.iters[slot]
 			keyDst := base + uint32(inst.B())
 			valDst := keyDst + 1
@@ -782,6 +954,7 @@ func (v *VM) runLoop() error {
 			case KindList:
 				if st.idx >= len(st.list) {
 					st.active = false
+					st.list = nil
 					pc = uint32(inst.C())
 					continue
 				}
@@ -791,6 +964,11 @@ func (v *VM) runLoop() error {
 			case KindMap:
 				if st.idx >= len(st.keys) {
 					st.active = false
+					for i := range st.keys {
+						st.keys[i] = ""
+					}
+					st.keys = st.keys[:0]
+					st.mapVal = nil
 					pc = uint32(inst.C())
 					continue
 				}
@@ -799,14 +977,26 @@ func (v *VM) runLoop() error {
 				regs[valDst] = st.mapVal[k]
 				st.idx++
 			case KindString:
-				if st.idx >= len(st.runes) {
+				if st.idx >= len(st.str) {
 					st.active = false
+					st.str = ""
 					pc = uint32(inst.C())
 					continue
 				}
-				regs[keyDst].SetInt(int64(st.idx))
-				regs[valDst].SetString(string(st.runes[st.idx]))
-				st.idx++
+				regs[keyDst].SetInt(int64(st.runeIdx))
+				st.runeIdx++
+				if st.str[st.idx] < utf8.RuneSelf {
+					regs[valDst].SetString(st.str[st.idx : st.idx+1])
+					st.idx++
+				} else {
+					r, size := utf8.DecodeRuneInString(st.str[st.idx:])
+					if r == utf8.RuneError && size == 1 {
+						regs[valDst].SetString(runeErrorStr)
+					} else {
+						regs[valDst].SetString(st.str[st.idx : st.idx+size])
+					}
+					st.idx += size
+				}
 			}
 
 		case OpCallBuiltin:
@@ -822,6 +1012,13 @@ func (v *VM) runLoop() error {
 			}
 			nRet, err := spec.Invoke(v, site, args, dst)
 			if err != nil {
+				var plErr *errchain.PlError
+				if errors.As(err, &plErr) {
+					if len(plErr.PosChain) == 0 {
+						return plErr.Copy().ChainAppend(v.prog.Name, v.posAt(curPC))
+					}
+					return plErr
+				}
 				return v.runErr(curPC, err.Error())
 			}
 			if v.exited {
@@ -845,19 +1042,25 @@ func (v *VM) runLoop() error {
 			}
 			fnID := uint32(inst.B())
 			fnProto := prog.Functions[fnID]
+			callerProto := prog.Functions[frame.FnID]
 			argBase := base + uint32(inst.A())
 			retBase := base + uint32(inst.C())
-			retCount := uint16(inst.Aux())
+			retCount := inst.Aux() & 0x0f
+
+			calleeIterBase := uint32(frame.IterBase) + uint32(callerProto.NumIters)
+			if calleeIterBase+uint32(fnProto.NumIters) > math.MaxUint16 {
+				return v.runErr(curPC, "vm iterator stack overflow")
+			}
 
 			// Save caller PC before pushing callee frame.
 			v.frames[frameIdx].PC = pc
 
 			savedHigh := uint32(v.regHigh)
 			v.ensureRegs(int(argBase) + int(fnProto.MaxRegs) + 1)
-			if fnProto.NumIters > 0 {
-				v.ensureIters(int(fnProto.NumIters))
-			}
 			regs = v.regs
+			if fnProto.NumIters > 0 {
+				v.ensureIters(int(calleeIterBase) + int(fnProto.NumIters))
+			}
 
 			v.frames = append(v.frames, CallFrame{
 				FnID:      fnID,
@@ -865,11 +1068,13 @@ func (v *VM) runLoop() error {
 				Base:      argBase,
 				RetBase:   retBase,
 				SavedHigh: savedHigh,
+				IterBase:  uint16(calleeIterBase),
 				RetCount:  retCount,
 			})
 			frameIdx = len(v.frames) - 1
 			frame = &v.frames[frameIdx]
 			base = frame.Base
+			iterBase = uint32(frame.IterBase)
 			pc = frame.PC
 
 		case OpReturn:
@@ -883,28 +1088,64 @@ func (v *VM) runLoop() error {
 			if int(callee.RetCount) < copyCount {
 				copyCount = int(callee.RetCount)
 			}
-			for i := 0; i < copyCount; i++ {
-				regs[callee.RetBase+uint32(i)] = regs[retSrc+uint32(i)]
+			if copyCount > 0 {
+				copy(regs[callee.RetBase:callee.RetBase+uint32(copyCount)], regs[retSrc:retSrc+uint32(copyCount)])
 			}
 			for i := copyCount; i < int(callee.RetCount); i++ {
 				regs[callee.RetBase+uint32(i)].SetNil()
 			}
-			// Clear callee-only scratch regs above caller high water so GC sees no stale strings.
+
+			// Clear all callee registers [callee.Base .. clearEnd) excluding
+			// returned slots [callee.RetBase .. callee.RetBase+callee.RetCount)
+			// so stale values and GC string pointers never survive across calls.
+			calleeProto := prog.Functions[callee.FnID]
 			clearStart := int(callee.Base)
-			if int(callee.SavedHigh) > clearStart {
-				clearStart = int(callee.SavedHigh)
+			clearEnd := clearStart + int(calleeProto.MaxRegs)
+			if v.regHigh > int(callee.SavedHigh) && v.regHigh > clearEnd {
+				clearEnd = v.regHigh
 			}
-			for i := clearStart; i < v.regHigh; i++ {
-				regs[i] = Value{}
+			if clearEnd > len(regs) {
+				clearEnd = len(regs)
 			}
+			retStart := int(callee.RetBase)
+			retEnd := retStart + int(callee.RetCount)
+			if callee.RetCount == 0 || retEnd <= clearStart || retStart >= clearEnd {
+				for i := clearStart; i < clearEnd; i++ {
+					regs[i] = Value{}
+				}
+			} else {
+				for i := clearStart; i < retStart; i++ {
+					regs[i] = Value{}
+				}
+				for i := retEnd; i < clearEnd; i++ {
+					regs[i] = Value{}
+				}
+			}
+
+			// Clear callee iterators while keeping scratch key slices reusable.
+			if calleeProto.NumIters > 0 {
+				iterStart := int(callee.IterBase)
+				iterEnd := iterStart + int(calleeProto.NumIters)
+				if iterEnd > len(v.iters) {
+					iterEnd = len(v.iters)
+				}
+				for i := iterStart; i < iterEnd; i++ {
+					v.iters[i].reset()
+				}
+			}
+
 			if int(callee.SavedHigh) < v.regHigh {
 				v.regHigh = int(callee.SavedHigh)
+			}
+			if callee.RetCount > 0 && retEnd > v.regHigh {
+				v.regHigh = retEnd
 			}
 
 			v.frames = v.frames[:frameIdx]
 			frameIdx = len(v.frames) - 1
 			frame = &v.frames[frameIdx]
 			base = frame.Base
+			iterBase = uint32(frame.IterBase)
 			pc = frame.PC
 
 		default:
@@ -950,7 +1191,7 @@ func (v *VM) execIndexGet(obj, key Value) (Value, error) {
 		if key.Kind != KindInt {
 			return Value{}, fmt.Errorf("list index must be int, got %s", key.Kind)
 		}
-		list, ok := v.Objects.GetList(obj.Ref)
+		list, ok := v.Objects.ListSlice(obj)
 		if !ok {
 			return NilValue(), nil
 		}
@@ -978,6 +1219,11 @@ func (v *VM) execIndexGet(obj, key Value) (Value, error) {
 		return val, nil
 
 	case KindString:
+		// Legacy Pipeline v1 and Arbiter v2 reject string indexing with
+		// "unindexable type: str"; gate strictly by EvalProfile.
+		if v.prog == nil || v.prog.Profile == ProfilePipelineV1 || v.prog.Profile == ProfileArbiterV2 {
+			return Value{}, fmt.Errorf("unindexable type: %s", obj.Kind)
+		}
 		if key.Kind != KindInt {
 			return Value{}, fmt.Errorf("string index must be int, got %s", key.Kind)
 		}
@@ -991,13 +1237,16 @@ func (v *VM) execIndexGet(obj, key Value) (Value, error) {
 		return StringValue(obj.Str[idx : idx+1]), nil
 
 	default:
-		return Value{}, fmt.Errorf("type %s is not indexable", obj.Kind)
+		return Value{}, fmt.Errorf("unindexable type: %s", obj.Kind)
 	}
 }
 
 func (v *VM) execIndexSet(obj, key, val Value) error {
 	switch obj.Kind {
 	case KindList:
+		if obj.Flags&ValueFlagConstList != 0 {
+			return errors.New("cannot modify immutable list")
+		}
 		if key.Kind != KindInt {
 			return fmt.Errorf("list index must be int, got %s", key.Kind)
 		}
@@ -1031,150 +1280,166 @@ func (v *VM) execIndexSet(obj, key, val Value) error {
 	}
 }
 
+// sliceCount computes ceil(span / |step|) without signed integer overflow,
+// including when step == math.MaxInt64 or step == math.MinInt64.
+func sliceCount(span int, step int64) int {
+	if span <= 0 {
+		return 0
+	}
+	if step == math.MinInt64 {
+		return 1
+	}
+	if step < 0 {
+		step = -step
+	}
+	return 1 + int(int64(span-1)/step)
+}
+
 func (v *VM) execSlice(obj Value, spec SliceSpec, regs []Value, base uint32) (Value, error) {
 	var length int
 	switch obj.Kind {
 	case KindString:
 		length = len(obj.Str)
 	case KindList:
-		list, _ := v.Objects.GetList(obj.Ref)
+		list, _ := v.Objects.ListSlice(obj)
 		length = len(list)
 	default:
 		return Value{}, errors.New("invalid obj type")
 	}
 
-	stepInt := 1
+	step := int64(1)
 	if spec.StepReg != NoReg {
 		sv := regs[base+uint32(spec.StepReg)]
 		if sv.Kind != KindInt {
 			return Value{}, errors.New("step type must be integer")
 		}
-		stepInt = int(sv.Int())
-		if stepInt == 0 {
+		step = sv.Int()
+		if step == 0 {
 			return Value{}, errors.New("step must be non-zero")
 		}
 	}
 
-	var startInt int
+	len64 := int64(length)
+	var start64 int64
 	if spec.StartReg != NoReg {
 		sv := regs[base+uint32(spec.StartReg)]
 		if sv.Kind != KindInt {
 			return Value{}, errors.New("start type must be integer")
 		}
-		startInt = int(sv.Int())
-		if startInt < 0 {
-			startInt = length + startInt
+		start64 = sv.Int()
+		if start64 < 0 {
+			start64 = len64 + start64
 		}
-	} else if stepInt > 0 {
-		startInt = 0
+	} else if step > 0 {
+		start64 = 0
 	} else {
-		startInt = length - 1
+		start64 = len64 - 1
 	}
 
-	var endInt int
+	var end64 int64
 	if spec.EndReg != NoReg {
 		ev := regs[base+uint32(spec.EndReg)]
 		if ev.Kind != KindInt {
 			return Value{}, errors.New("end type must be integer")
 		}
-		endInt = int(ev.Int())
-		if endInt < 0 {
-			endInt = length + endInt
+		end64 = ev.Int()
+		if end64 < 0 {
+			end64 = len64 + end64
 		}
-	} else if stepInt > 0 {
-		endInt = length
+	} else if step > 0 {
+		end64 = len64
 	} else {
-		endInt = -1
+		end64 = -1
+	}
+
+	var startInt, endInt int
+	if step > 0 {
+		if start64 < 0 {
+			start64 = 0
+		}
+		if end64 > len64 {
+			end64 = len64
+		}
+		if start64 >= end64 {
+			if obj.Kind == KindString {
+				return StringValue(""), nil
+			}
+			ref, _ := v.Objects.AllocList(0)
+			return ListRefValue(ref), nil
+		}
+		startInt = int(start64)
+		endInt = int(end64)
+	} else {
+		if start64 > len64-1 {
+			start64 = len64 - 1
+		}
+		if end64 < -1 {
+			end64 = -1
+		}
+		if start64 <= end64 {
+			if obj.Kind == KindString {
+				return StringValue(""), nil
+			}
+			ref, _ := v.Objects.AllocList(0)
+			return ListRefValue(ref), nil
+		}
+		startInt = int(start64)
+		endInt = int(end64)
 	}
 
 	if obj.Kind == KindString {
 		str := obj.Str
-		if stepInt > 0 {
-			if startInt < 0 {
-				startInt = 0
-			}
-			if endInt > length {
-				endInt = length
-			}
-			if startInt >= endInt {
-				return StringValue(""), nil
-			}
-			if stepInt == 1 {
-				return StringValue(str[startInt:endInt]), nil
-			}
-			n := (endInt - startInt + stepInt - 1) / stepInt
-			buf := make([]byte, 0, n)
-			for i := startInt; i < endInt; i += stepInt {
-				buf = append(buf, str[i])
-			}
-			return StringValue(string(buf)), nil
+		if step == 1 {
+			return StringValue(str[startInt:endInt]), nil
 		}
-		if startInt > length-1 {
-			startInt = length - 1
+		var span int
+		if step > 0 {
+			span = endInt - startInt
+		} else {
+			span = startInt - endInt
 		}
-		if endInt < -1 {
-			endInt = -1
-		}
-		if startInt <= endInt {
-			return StringValue(""), nil
-		}
-		n := (startInt - endInt - stepInt - 1) / (-stepInt)
-		buf := make([]byte, 0, n)
-		for i := startInt; i > endInt; i += stepInt {
-			buf = append(buf, str[i])
+		n := sliceCount(span, step)
+		buf := make([]byte, n)
+		idx := startInt
+		for k := 0; k < n; k++ {
+			buf[k] = str[idx]
+			if k+1 < n {
+				idx += int(step)
+			}
 		}
 		return StringValue(string(buf)), nil
 	}
 
-	list, _ := v.Objects.GetList(obj.Ref)
-	if stepInt > 0 {
-		if startInt < 0 {
-			startInt = 0
-		}
-		if endInt > length {
-			endInt = length
-		}
-		if startInt >= endInt {
-			ref, _ := v.Objects.AllocList(0)
-			return ListRefValue(ref), nil
-		}
-		n := (endInt - startInt + stepInt - 1) / stepInt
-		out := make([]Value, 0, n)
-		for i := startInt; i < endInt; i += stepInt {
-			out = append(out, list[i])
-		}
-		return ListRefValue(v.Objects.PutList(out)), nil
+	list, _ := v.Objects.ListSlice(obj)
+	var span int
+	if step > 0 {
+		span = endInt - startInt
+	} else {
+		span = startInt - endInt
 	}
-	if startInt > length-1 {
-		startInt = length - 1
-	}
-	if endInt < -1 {
-		endInt = -1
-	}
-	if startInt <= endInt {
-		ref, _ := v.Objects.AllocList(0)
-		return ListRefValue(ref), nil
-	}
-	n := (startInt - endInt - stepInt - 1) / (-stepInt)
-	out := make([]Value, 0, n)
-	for i := startInt; i > endInt; i += stepInt {
-		out = append(out, list[i])
+	n := sliceCount(span, step)
+	out := make([]Value, n)
+	idx := startInt
+	for k := 0; k < n; k++ {
+		out[k] = list[idx]
+		if k+1 < n {
+			idx += int(step)
+		}
 	}
 	return ListRefValue(v.Objects.PutList(out)), nil
 }
 
-func containsString(s, substr string) bool {
-	return strings.Contains(s, substr)
-}
-
-// LocalValue inspects a top-level local variable after Execute (for testing/oracle).
+// LocalValue inspects an active top-level local variable after Execute (for testing/oracle).
 func (v *VM) LocalValue(name string) (Value, bool) {
 	if v.prog == nil || len(v.prog.Functions) == 0 {
 		return Value{}, false
 	}
+	if v.prog.Profile == ProfilePipelineV1 && name == "_" {
+		name = "message"
+	}
 	names := v.prog.Functions[0].LocalNames
-	for i, n := range names {
-		if n == name && i < len(v.regs) {
+	for i := len(names) - 1; i >= 0; i-- {
+		if names[i] == name && i < len(v.regs) && v.regs[i].Kind != KindUnbound {
 			return v.regs[i], true
 		}
 	}
