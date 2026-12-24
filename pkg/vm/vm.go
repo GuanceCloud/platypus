@@ -44,6 +44,7 @@ type iterState struct {
 	kind   Kind
 	list   []Value
 	keys   []string
+	mapVal map[string]Value
 	runes  []rune
 	idx    int
 	active bool
@@ -644,6 +645,19 @@ func (v *VM) runLoop() error {
 				pc = uint32(inst.C())
 			}
 
+		case OpJumpIfNotNil:
+			k := regs[base+uint32(inst.A())].Kind
+			if k != KindNil && k != KindUnbound {
+				pc = uint32(inst.C())
+			}
+
+		case OpCheckType:
+			actual := regs[base+uint32(inst.A())].Kind
+			expected := Kind(inst.B())
+			if actual != expected {
+				return v.runErr(curPC, fmt.Sprintf("type mismatch: expected %s, got %s", expected, actual))
+			}
+
 		case OpCheckFuel:
 			if v.fuelEnabled {
 				v.fuel--
@@ -720,6 +734,7 @@ func (v *VM) runLoop() error {
 					ks = append(ks, k)
 				}
 				st.keys = ks
+				st.mapVal = m
 			case KindString:
 				st.runes = []rune(obj.Str)
 			default:
@@ -755,6 +770,42 @@ func (v *VM) runLoop() error {
 					continue
 				}
 				regs[dst].SetString(string(st.runes[st.idx]))
+				st.idx++
+			}
+
+		case OpForIterNxtKV:
+			slot := int(inst.A())
+			st := &v.iters[slot]
+			keyDst := base + uint32(inst.B())
+			valDst := keyDst + 1
+			switch st.kind {
+			case KindList:
+				if st.idx >= len(st.list) {
+					st.active = false
+					pc = uint32(inst.C())
+					continue
+				}
+				regs[keyDst].SetInt(int64(st.idx))
+				regs[valDst] = st.list[st.idx]
+				st.idx++
+			case KindMap:
+				if st.idx >= len(st.keys) {
+					st.active = false
+					pc = uint32(inst.C())
+					continue
+				}
+				k := st.keys[st.idx]
+				regs[keyDst].SetString(k)
+				regs[valDst] = st.mapVal[k]
+				st.idx++
+			case KindString:
+				if st.idx >= len(st.runes) {
+					st.active = false
+					pc = uint32(inst.C())
+					continue
+				}
+				regs[keyDst].SetInt(int64(st.idx))
+				regs[valDst].SetString(string(st.runes[st.idx]))
 				st.idx++
 			}
 
@@ -796,13 +847,16 @@ func (v *VM) runLoop() error {
 			fnProto := prog.Functions[fnID]
 			argBase := base + uint32(inst.A())
 			retBase := base + uint32(inst.C())
-			retCount := uint16(inst.Aux() & 0x0f)
+			retCount := uint16(inst.Aux())
 
 			// Save caller PC before pushing callee frame.
 			v.frames[frameIdx].PC = pc
 
 			savedHigh := uint32(v.regHigh)
 			v.ensureRegs(int(argBase) + int(fnProto.MaxRegs) + 1)
+			if fnProto.NumIters > 0 {
+				v.ensureIters(int(fnProto.NumIters))
+			}
 			regs = v.regs
 
 			v.frames = append(v.frames, CallFrame{

@@ -73,9 +73,10 @@ func (e *ContinueStmt) String() string {
 }
 
 type ForInStmt struct {
-	Varb *Node
-	Iter *Node
-	Body *BlockStmt
+	Varb    *Node
+	ValVarb *Node // optional second variable for Wave 1 `for k, v in iter`
+	Iter    *Node
+	Body    *BlockStmt
 
 	ForPos token.LnColPos
 	InPos  token.LnColPos

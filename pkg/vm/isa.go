@@ -74,23 +74,26 @@ const (
 	OpCmpNeqJumpFalse // if !(R[A] != R[B]) -> PC = C
 
 	// Control flow & sandbox
-	OpJump        // PC = C
-	OpJumpIfFalse // if !Truthy(R[A]) -> PC = C
-	OpJumpIfTrue  // if Truthy(R[A])  -> PC = C
-	OpCheckFuel   // consume fuel and check signal cancellation
+	OpJump         // PC = C
+	OpJumpIfFalse  // if !Truthy(R[A]) -> PC = C
+	OpJumpIfTrue   // if Truthy(R[A])  -> PC = C
+	OpJumpIfNotNil // if R[A].Kind != Nil && != Unbound -> PC = C (Wave 1 ??)
+	OpCheckType    // verify R[A].Kind == Kind(B) (Wave 1 typed fn params/returns)
+	OpCheckFuel    // consume fuel and check signal cancellation
 
 	// Containers, indexing & slicing
-	OpNewList    // R[A] = new list of B elements starting at R[C]
-	OpNewMap     // R[A] = new map of B k/v pairs starting at R[C]
-	OpIndexGet   // R[A] = R[B][R[C]]
-	OpIndexSet   // R[A][R[B]] = R[C]
-	OpSlice      // R[A] = slice(R[B], spec=SliceSpecs[C])
-	OpForIterNew // iterSlot=A, iterVal=R[B]
-	OpForIterNxt // iterSlot=A, dstVar=R[B], endPC=C
+	OpNewList      // R[A] = new list of B elements starting at R[C]
+	OpNewMap       // R[A] = new map of B k/v pairs starting at R[C]
+	OpIndexGet     // R[A] = R[B][R[C]]
+	OpIndexSet     // R[A][R[B]] = R[C]
+	OpSlice        // R[A] = slice(R[B], spec=SliceSpecs[C])
+	OpForIterNew   // iterSlot=A, iterVal=R[B]
+	OpForIterNxt   // iterSlot=A, dstVar=R[B], endPC=C
+	OpForIterNxtKV // iterSlot=A, keyReg=R[B], valReg=R[B+1], endPC=C (Wave 1 for k,v)
 
 	// Builtin & user-function calls (sliding register window)
 	OpCallBuiltin // argBase=A, builtinID=B, callSiteID=C, argc=Aux
-	OpCallFn      // argBase=A, fnID=B, retBase=C, packed(argc:4|retCount:4)=Aux
+	OpCallFn      // argBase=A, fnID=B, retBase=C, retCount=Aux
 	OpReturn      // retBase=A, retCount=B
 )
 
@@ -159,6 +162,7 @@ type FunctionProto struct {
 type Program struct {
 	Name             string
 	Profile          EvalProfile
+	MinLanguageABI   int
 	CompatFloatIntEq bool
 
 	Code       []Inst

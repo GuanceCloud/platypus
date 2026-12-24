@@ -52,6 +52,14 @@ const (
 	TypeForInStmt
 	TypeContinueStmt
 	TypeBreakStmt
+
+	// Wave 1 additive AST nodes (language_abi >= 2).
+	TypeFnDecl
+	TypeReturnStmt
+	TypeWhileStmt
+	TypeNullCoalesceExpr
+	TypeQualifiedCallExpr
+	TypeSubscriptExpr
 )
 
 func (t NodeType) String() string {
@@ -106,6 +114,18 @@ func (t NodeType) String() string {
 		return "ContinueStmt"
 	case TypeBreakStmt:
 		return "BreakStmt"
+	case TypeFnDecl:
+		return "FnDecl"
+	case TypeReturnStmt:
+		return "ReturnStmt"
+	case TypeWhileStmt:
+		return "WhileStmt"
+	case TypeNullCoalesceExpr:
+		return "NullCoalesceExpr"
+	case TypeQualifiedCallExpr:
+		return "QualifiedCallExpr"
+	case TypeSubscriptExpr:
+		return "SubscriptExpr"
 	}
 	return "Undefined"
 }
@@ -465,6 +485,18 @@ func NodeStartPos(node *Node) token.LnColPos {
 		return node.ContinueStmt().Start
 	case TypeBreakStmt:
 		return node.BreakStmt().Start
+	case TypeFnDecl:
+		return node.FnDecl().FnPos
+	case TypeReturnStmt:
+		return node.ReturnStmt().Start
+	case TypeWhileStmt:
+		return node.WhileStmt().WhilePos
+	case TypeNullCoalesceExpr:
+		return node.NullCoalesceExpr().LHS.StartPos()
+	case TypeQualifiedCallExpr:
+		return node.QualifiedCallExpr().NsPos
+	case TypeSubscriptExpr:
+		return node.SubscriptExpr().Obj.StartPos()
 	}
 	return token.InvalidLnColPos
 }

@@ -82,6 +82,10 @@ const (
 	lineComment = "#"
 	Digits      = "0123456789"
 	HexDigits   = "0123456789abcdefABCDEF"
+
+	// Wave 1 extended tokens (outside goyacc token range so legacy y.go stays untouched).
+	QQ    ItemType = startSymbolsEnd + 1 + iota // ??
+	ARROW                                       // ->
 )
 
 var (
@@ -145,8 +149,10 @@ var (
 		DIV: "/",
 
 		// XOR: "^",
-		AND: "&&",
-		OR:  "||",
+		AND:   "&&",
+		OR:    "||",
+		QQ:    "??",
+		ARROW: "->",
 	}
 
 	AstOp = func(op ItemType) ast.Op {
@@ -285,8 +291,19 @@ func lexStatements(l *Lexer) stateFn {
 		if t := l.peek(); t == '=' {
 			l.next()
 			l.emit(SUB_EQ)
+		} else if t == '>' {
+			l.next()
+			l.emit(ARROW)
 		} else {
 			l.emit(SUB)
+		}
+
+	case r == '?':
+		if t := l.peek(); t == '?' {
+			l.next()
+			l.emit(QQ)
+		} else {
+			return l.errorf("unexpected character %q", r)
 		}
 
 	// case r == '^':

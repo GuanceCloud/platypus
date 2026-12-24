@@ -21,15 +21,38 @@ type CompileOptions struct {
 	Profile          EvalProfile
 	Registry         *FunctionRegistry
 	CompatFloatIntEq bool
+	LanguageABI      parser.LanguageABI // 0 or LanguageABILegacy = legacy; LanguageABIWave1 = Wave 1
 }
 
 // CompileSource parses Platypus source and compiles its AST into an immutable Program.
 func CompileSource(name, src string, opts CompileOptions) (*Program, error) {
+	if opts.LanguageABI >= parser.LanguageABIWave1 {
+		res := parser.ParsePipelineWithOptions(name, src, parser.ParseOptions{
+			LanguageABI: opts.LanguageABI,
+		})
+		if len(res.Errors) > 0 {
+			return nil, res.Errors[0]
+		}
+		prog, err := CompileAST(name, res.Stmts, opts)
+		if err != nil {
+			return nil, err
+		}
+		if int(res.MinLanguageABI) > prog.MinLanguageABI {
+			prog.MinLanguageABI = int(res.MinLanguageABI)
+		}
+		return prog, nil
+	}
 	stmts, err := parser.ParsePipeline(name, src)
 	if err != nil {
 		return nil, err
 	}
 	return CompileAST(name, stmts, opts)
+}
+
+type userFnInfo struct {
+	id      uint16
+	decl    *ast.FnDecl
+	minArgs int
 }
 
 // CompileAST compiles an existing Platypus AST directly into an immutable Program.
@@ -38,6 +61,7 @@ func CompileAST(name string, stmts ast.Stmts, opts CompileOptions) (*Program, er
 		prog: &Program{
 			Name:             name,
 			Profile:          opts.Profile,
+			MinLanguageABI:   int(parser.LanguageABILegacy),
 			CompatFloatIntEq: opts.CompatFloatIntEq,
 		},
 		reg:        opts.Registry,
@@ -45,24 +69,61 @@ func CompileAST(name string, stmts ast.Stmts, opts CompileOptions) (*Program, er
 		keyIndex:   make(map[string]uint16),
 		builtinIDs: make(map[string]uint16),
 		inputSet:   make(map[string]struct{}),
+		userFns:    make(map[string]*userFnInfo),
 	}
 
-	c.pushScope(false) // top-level scope
+	// Pass 1: collect top-level Wave 1 fn declarations (enabling forward & recursive calls).
+	var fnOrder []*userFnInfo
+	topStmts := make(ast.Stmts, 0, len(stmts))
+	for _, st := range stmts {
+		if st != nil && st.NodeType == ast.TypeFnDecl {
+			c.markWave1()
+			decl := st.FnDecl()
+			if _, exists := c.userFns[decl.Name]; exists {
+				return nil, c.compileErr(decl.NamePos, "duplicate fn declaration: %s", decl.Name)
+			}
+			minArgs := 0
+			for _, param := range decl.Params {
+				if param.Default == nil {
+					minArgs++
+				}
+			}
+			info := &userFnInfo{
+				id:      uint16(len(fnOrder) + 1), // FnID 0 is top-level entry
+				decl:    decl,
+				minArgs: minArgs,
+			}
+			c.userFns[decl.Name] = info
+			fnOrder = append(fnOrder, info)
+			continue
+		}
+		topStmts = append(topStmts, st)
+	}
 
-	if err := c.compileStmts(stmts); err != nil {
+	// Pass 2A: compile top-level entry (FnID 0).
+	c.pushScope(false)
+	if err := c.compileStmts(topStmts); err != nil {
 		return nil, err
 	}
 	c.emit(EncodeABC(OpHalt, 0, 0, 0, 0), token.InvalidLnColPos)
 
-	c.prog.Functions = []FunctionProto{
-		{
-			Name:       name,
-			StartPC:    0,
-			NumParams:  0,
-			MaxRegs:    c.maxRegs,
-			NumIters:   c.maxIters,
-			LocalNames: c.localNames,
-		},
+	c.prog.Functions = make([]FunctionProto, 1, 1+len(fnOrder))
+	c.prog.Functions[0] = FunctionProto{
+		Name:       name,
+		StartPC:    0,
+		NumParams:  0,
+		MaxRegs:    c.maxRegs,
+		NumIters:   c.maxIters,
+		LocalNames: c.localNames,
+	}
+
+	// Pass 2B: compile each user-defined fn declaration (FnID 1..N).
+	for _, info := range fnOrder {
+		proto, err := c.compileFnDecl(info)
+		if err != nil {
+			return nil, err
+		}
+		c.prog.Functions = append(c.prog.Functions, proto)
 	}
 
 	if len(c.inputSet) > 0 {
@@ -74,6 +135,75 @@ func CompileAST(name string, stmts ast.Stmts, opts CompileOptions) (*Program, er
 	}
 
 	return c.prog, nil
+}
+
+func (c *compiler) markWave1() {
+	if c.prog.MinLanguageABI < int(parser.LanguageABIWave1) {
+		c.prog.MinLanguageABI = int(parser.LanguageABIWave1)
+	}
+}
+
+func typeNameToKind(typeName string) (Kind, bool) {
+	switch typeName {
+	case "int":
+		return KindInt, true
+	case "float":
+		return KindFloat, true
+	case "str":
+		return KindString, true
+	case "bool":
+		return KindBool, true
+	case "list":
+		return KindList, true
+	case "map":
+		return KindMap, true
+	default:
+		return KindInvalid, false
+	}
+}
+
+func (c *compiler) compileFnDecl(info *userFnInfo) (FunctionProto, error) {
+	decl := info.decl
+	c.scopes = nil
+	c.localNames = nil
+	c.nextReg = 0
+	c.maxRegs = 0
+	c.nextIter = 0
+	c.maxIters = 0
+	c.loops = nil
+	c.curFn = decl
+
+	startPC := uint32(len(c.prog.Code))
+	c.pushScope(false)
+
+	// Bind parameters directly to registers 0..NumParams-1 (sliding register window!).
+	for _, param := range decl.Params {
+		slot := c.declareOrResolveVar(param.Name)
+		if param.TypeName != "" {
+			kind, ok := typeNameToKind(param.TypeName)
+			if !ok {
+				return FunctionProto{}, c.compileErr(param.NamePos, "unknown parameter type: %s", param.TypeName)
+			}
+			c.emit(EncodeABC(OpCheckType, slot, uint16(kind), 0, 0), param.NamePos)
+		}
+	}
+
+	if decl.Body != nil {
+		if err := c.compileStmts(decl.Body.Stmts); err != nil {
+			return FunctionProto{}, err
+		}
+	}
+	c.emit(EncodeABC(OpReturn, 0, 0, 0, 0), decl.FnPos)
+	c.curFn = nil
+
+	return FunctionProto{
+		Name:       decl.Name,
+		StartPC:    startPC,
+		NumParams:  uint16(len(decl.Params)),
+		MaxRegs:    c.maxRegs,
+		NumIters:   c.maxIters,
+		LocalNames: c.localNames,
+	}, nil
 }
 
 type constKey struct {
@@ -112,6 +242,8 @@ type compiler struct {
 	keyIndex   map[string]uint16
 	builtinIDs map[string]uint16
 	inputSet   map[string]struct{}
+	userFns    map[string]*userFnInfo
+	curFn      *ast.FnDecl
 }
 
 func (c *compiler) compileErr(pos token.LnColPos, format string, args ...any) error {
@@ -281,6 +413,10 @@ func (c *compiler) compileStmt(node *ast.Node) error {
 		err = c.compileFor(node.ForStmt())
 	case ast.TypeForInStmt:
 		err = c.compileForIn(node.ForInStmt())
+	case ast.TypeWhileStmt:
+		err = c.compileWhile(node.WhileStmt())
+	case ast.TypeReturnStmt:
+		err = c.compileReturn(node.ReturnStmt())
 	case ast.TypeBreakStmt:
 		err = c.compileBreak(node.BreakStmt())
 	case ast.TypeContinueStmt:
@@ -289,6 +425,10 @@ func (c *compiler) compileStmt(node *ast.Node) error {
 		err = c.compileAssignment(node.AssignmentExpr(), NoReg)
 	case ast.TypeCallExpr:
 		err = c.compileCall(node.CallExpr(), NoReg, 0)
+	case ast.TypeQualifiedCallExpr:
+		err = c.compileQualifiedCall(node.QualifiedCallExpr(), NoReg, 0)
+	case ast.TypeFnDecl:
+		err = c.compileErr(node.FnDecl().FnPos, "fn declarations are only allowed at top level")
 	default:
 		// Expression statement (evaluate for side effects, discard result).
 		dst := c.allocReg()
@@ -417,12 +557,47 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 
 	c.emit(EncodeABC(OpForIterNew, iterSlot, iterReg, 0, 0), stmt.InPos)
 
-	varSlot := c.declareOrResolveVar(stmt.Varb.Identifier().Name)
+	var nextPC int
+	var loopPC int
 	c.loops = append(c.loops, loopContext{scopeDepth: loopScopeDepth})
 
-	loopPC := len(c.prog.Code)
-	c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 0), stmt.ForPos)
-	nextPC := c.emit(EncodeABC(OpForIterNxt, iterSlot, varSlot, 0, 0), stmt.ForPos)
+	if stmt.ValVarb != nil {
+		c.markWave1()
+		if stmt.ValVarb.NodeType != ast.TypeIdentifier {
+			return c.compileErr(stmt.ForPos, "for-in value variable must be an identifier")
+		}
+		// Allocate two contiguous slots for (key, val) so OpForIterNxtKV writes R[B], R[B+1].
+		keySlot := c.allocBlockRegs(2)
+		valSlot := keySlot + 1
+		cur := &c.scopes[len(c.scopes)-1]
+		kName := stmt.Varb.Identifier().Name
+		vName := stmt.ValVarb.Identifier().Name
+		if c.prog.Profile == ProfilePipelineV1 {
+			if kName == "_" {
+				kName = "message"
+			}
+			if vName == "_" {
+				vName = "message"
+			}
+		}
+		cur.vars[kName] = keySlot
+		cur.vars[vName] = valSlot
+		cur.varList = append(cur.varList, keySlot, valSlot)
+		for len(c.localNames) <= int(valSlot) {
+			c.localNames = append(c.localNames, "")
+		}
+		c.localNames[keySlot] = kName
+		c.localNames[valSlot] = vName
+
+		loopPC = len(c.prog.Code)
+		c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 0), stmt.ForPos)
+		nextPC = c.emit(EncodeABC(OpForIterNxtKV, iterSlot, keySlot, 0, 0), stmt.ForPos)
+	} else {
+		varSlot := c.declareOrResolveVar(stmt.Varb.Identifier().Name)
+		loopPC = len(c.prog.Code)
+		c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 0), stmt.ForPos)
+		nextPC = c.emit(EncodeABC(OpForIterNxt, iterSlot, varSlot, 0, 0), stmt.ForPos)
+	}
 
 	if stmt.Body != nil {
 		c.pushScope(false)
@@ -447,6 +622,70 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 
 	c.nextIter--
 	c.popScope(true, stmt.ForPos)
+	return nil
+}
+
+func (c *compiler) compileWhile(stmt *ast.WhileStmt) error {
+	c.markWave1()
+	c.pushScope(true)
+	loopScopeDepth := len(c.scopes)
+	c.loops = append(c.loops, loopContext{scopeDepth: loopScopeDepth})
+
+	condPC := len(c.prog.Code)
+	c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 0), stmt.WhilePos)
+
+	exitJumpPC, err := c.compileCondJumpFalse(stmt.Cond)
+	if err != nil {
+		return err
+	}
+
+	if stmt.Body != nil {
+		c.pushScope(false)
+		if err := c.compileStmts(stmt.Body.Stmts); err != nil {
+			return err
+		}
+		c.popScope(true, stmt.Body.RBracePos)
+	}
+
+	c.emit(EncodeABC(OpJump, 0, 0, uint16(condPC), 0), stmt.WhilePos)
+	endPC := len(c.prog.Code)
+	c.patchJump(exitJumpPC, endPC)
+
+	loop := c.loops[len(c.loops)-1]
+	c.loops = c.loops[:len(c.loops)-1]
+	for _, bpc := range loop.breaks {
+		c.patchJump(bpc, endPC)
+	}
+	for _, cpc := range loop.continues {
+		c.patchJump(cpc, condPC)
+	}
+
+	c.popScope(true, stmt.WhilePos)
+	return nil
+}
+
+func (c *compiler) compileReturn(stmt *ast.ReturnStmt) error {
+	c.markWave1()
+	if c.curFn == nil {
+		return c.compileErr(stmt.Start, "return outside fn declaration")
+	}
+	n := len(stmt.Values)
+	if n == 0 {
+		c.emit(EncodeABC(OpReturn, 0, 0, 0, 0), stmt.Start)
+		return nil
+	}
+	retBase := c.allocBlockRegs(uint16(n))
+	for i, expr := range stmt.Values {
+		if err := c.compileExpr(expr, retBase+uint16(i)); err != nil {
+			return err
+		}
+		if i < len(c.curFn.ReturnTypes) && c.curFn.ReturnTypes[i] != "" {
+			if kind, ok := typeNameToKind(c.curFn.ReturnTypes[i]); ok {
+				c.emit(EncodeABC(OpCheckType, retBase+uint16(i), uint16(kind), 0, 0), expr.StartPos())
+			}
+		}
+	}
+	c.emit(EncodeABC(OpReturn, retBase, uint16(n), 0, 0), stmt.Start)
 	return nil
 }
 
@@ -538,10 +777,16 @@ func (c *compiler) compileAssignment(expr *ast.AssignmentExpr, dst uint16) error
 		if expr.Op != ast.EQ {
 			return c.compileErr(expr.OpPos, "multi-assignment only supports '='")
 		}
-		if len(expr.RHS) == 1 && expr.RHS[0].NodeType == ast.TypeCallExpr {
+		if len(expr.RHS) == 1 && (expr.RHS[0].NodeType == ast.TypeCallExpr || expr.RHS[0].NodeType == ast.TypeQualifiedCallExpr) {
 			retBase := c.allocBlockRegs(uint16(len(expr.LHS)))
-			if err := c.compileCall(expr.RHS[0].CallExpr(), retBase, uint8(len(expr.LHS))); err != nil {
-				return err
+			if expr.RHS[0].NodeType == ast.TypeCallExpr {
+				if err := c.compileCall(expr.RHS[0].CallExpr(), retBase, uint8(len(expr.LHS))); err != nil {
+					return err
+				}
+			} else {
+				if err := c.compileQualifiedCall(expr.RHS[0].QualifiedCallExpr(), retBase, uint8(len(expr.LHS))); err != nil {
+					return err
+				}
 			}
 			for i, lhs := range expr.LHS {
 				if lhs.NodeType != ast.TypeIdentifier {
@@ -941,8 +1186,44 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 			return err
 		}
 		c.emit(EncodeABC(OpIn, dst, lReg, rReg, 0), ie.OpPos)
+		if ie.Negated {
+			c.markWave1()
+			c.emit(EncodeABC(OpNot, dst, dst, 0, 0), ie.OpPos)
+		}
 		c.nextReg = saved
 		return nil
+
+	case ast.TypeNullCoalesceExpr:
+		c.markWave1()
+		nc := node.NullCoalesceExpr()
+		if err := c.compileExpr(nc.LHS, dst); err != nil {
+			return err
+		}
+		jNotNil := c.emit(EncodeABC(OpJumpIfNotNil, dst, 0, 0, 0), nc.OpPos)
+		if err := c.compileExpr(nc.RHS, dst); err != nil {
+			return err
+		}
+		c.patchJump(jNotNil, len(c.prog.Code))
+		return nil
+
+	case ast.TypeSubscriptExpr:
+		c.markWave1()
+		se := node.SubscriptExpr()
+		saved := c.nextReg
+		objReg, err := c.compileExprToReg(se.Obj)
+		if err != nil {
+			return err
+		}
+		idxReg, err := c.compileExprToReg(se.Index)
+		if err != nil {
+			return err
+		}
+		c.emit(EncodeABC(OpIndexGet, dst, objReg, idxReg, 0), se.LBracket)
+		c.nextReg = saved
+		return nil
+
+	case ast.TypeQualifiedCallExpr:
+		return c.compileQualifiedCall(node.QualifiedCallExpr(), dst, 1)
 
 	case ast.TypeListLiteral:
 		ll := node.ListLiteral()
@@ -1038,6 +1319,36 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 }
 
 func (c *compiler) compileCall(expr *ast.CallExpr, retBase uint16, retCount uint8) error {
+	// User-defined Wave 1 fn call (takes precedence over builtins if declared).
+	if info, isUserFn := c.userFns[expr.Name]; isUserFn {
+		c.markWave1()
+		argc := len(expr.Param)
+		totalParams := len(info.decl.Params)
+		if argc < info.minArgs || argc > totalParams {
+			return c.compileErr(expr.NamePos, "fn `%s` expects %d..%d args, got %d",
+				expr.Name, info.minArgs, totalParams, argc)
+		}
+		saved := c.nextReg
+		argBase := c.allocBlockRegs(uint16(totalParams))
+		for i := 0; i < argc; i++ {
+			if err := c.compileExpr(expr.Param[i], argBase+uint16(i)); err != nil {
+				return err
+			}
+		}
+		for i := argc; i < totalParams; i++ {
+			if err := c.compileExpr(info.decl.Params[i].Default, argBase+uint16(i)); err != nil {
+				return err
+			}
+		}
+		rb := retBase
+		if rb == NoReg {
+			rb = 0
+		}
+		c.emit(EncodeABC(OpCallFn, argBase, info.id, rb, retCount), expr.NamePos)
+		c.nextReg = saved
+		return nil
+	}
+
 	fnName := strings.ToLower(expr.Name)
 	if fnName == "exit" {
 		c.emit(EncodeABC(OpExit, 0, 0, 0, 0), expr.NamePos)
@@ -1077,6 +1388,47 @@ func (c *compiler) compileCall(expr *ast.CallExpr, retBase uint16, retCount uint
 		RetCount: retCount,
 		ArgCount: uint8(argc),
 		RawExpr:  expr,
+	})
+
+	c.emit(EncodeABC(OpCallBuiltin, argBase, builtinID, siteID, uint8(argc)), expr.NamePos)
+	c.nextReg = saved
+	return nil
+}
+
+func (c *compiler) compileQualifiedCall(expr *ast.QualifiedCallExpr, retBase uint16, retCount uint8) error {
+	c.markWave1()
+	fullName := expr.Namespace + "." + expr.Name
+	builtinID, spec, err := c.internBuiltin(strings.ToLower(fullName), expr.NamePos)
+	if err != nil {
+		builtinID, spec, err = c.internBuiltin(fullName, expr.NamePos)
+		if err != nil {
+			return err
+		}
+	}
+
+	argc := len(expr.Param)
+	if argc < int(spec.MinArgs) {
+		return c.compileErr(expr.NamePos, "func `%s` expects at least %d args, got %d", fullName, spec.MinArgs, argc)
+	}
+	if spec.MaxArgs != VariadicArgs && argc > int(spec.MaxArgs) {
+		return c.compileErr(expr.NamePos, "func `%s` expects at most %d args, got %d", fullName, spec.MaxArgs, argc)
+	}
+
+	saved := c.nextReg
+	argBase := c.allocBlockRegs(uint16(argc))
+	for i, arg := range expr.Param {
+		if err := c.compileExpr(arg, argBase+uint16(i)); err != nil {
+			return err
+		}
+	}
+
+	siteID := uint16(len(c.prog.CallSites))
+	c.prog.CallSites = append(c.prog.CallSites, CallSite{
+		Name:     fullName,
+		Pos:      expr.NamePos,
+		RetBase:  retBase,
+		RetCount: retCount,
+		ArgCount: uint8(argc),
 	})
 
 	c.emit(EncodeABC(OpCallBuiltin, argBase, builtinID, siteID, uint8(argc)), expr.NamePos)

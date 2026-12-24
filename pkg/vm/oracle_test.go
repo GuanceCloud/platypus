@@ -480,7 +480,7 @@ func TestVMSlidingWindowCallFnZeroAlloc(t *testing.T) {
 			// entry (PC 0..3)
 			EncodeABx(OpLoadIntImm, 0, 17, 0),
 			EncodeABx(OpLoadIntImm, 1, 25, 0),
-			EncodeABC(OpCallFn, 0, 1, 2, (2<<4)|1), // argBase=0, fnID=1, retBase=2, argc=2|ret=1
+			EncodeABC(OpCallFn, 0, 1, 2, 1), // argBase=0, fnID=1, retBase=2, retCount=1
 			EncodeABC(OpHalt, 0, 0, 0, 0),
 			// fn add2 (PC 4..5): params at local R0, R1
 			EncodeABC(OpAdd, 2, 0, 1, 0),

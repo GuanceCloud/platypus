@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
@@ -16,15 +17,41 @@ import (
 	plToken "github.com/GuanceCloud/platypus/pkg/token"
 )
 
+// LanguageABI controls which syntax extensions are enabled during parsing.
+type LanguageABI int
+
+const (
+	// LanguageABILegacy accepts strictly legacy goyacc-compatible Platypus syntax.
+	LanguageABILegacy LanguageABI = 1
+	// LanguageABIWave1 enables 100% backwards-compatible Wave 1 syntax extensions:
+	// contextual fn/return, while, for k,v in, ??, ns.fn(), contextual not in,
+	// and read-only postfix subscript expr[idx].
+	LanguageABIWave1 LanguageABI = 2
+)
+
+// ParseOptions configures ParsePipelineWithOptions.
+type ParseOptions struct {
+	LanguageABI LanguageABI
+}
+
+// ParseResult returns the parsed AST along with the minimum LanguageABI required
+// to execute the script (supporting safe rollback capability gating).
+type ParseResult struct {
+	Stmts          ast.Stmts
+	MinLanguageABI LanguageABI
+	Errors         []*errchain.PlError
+}
+
 // Precedence levels matching gram.y operator declarations (increasing order).
 const (
-	precLowest  = 0
-	precOr      = 1 // ||
-	precAnd     = 2 // &&
-	precIn      = 3 // in
-	precCompare = 4 // == != < <= > >=
-	precSum     = 5 // + -
-	precProduct = 6 // * / %
+	precLowest       = 0
+	precNullCoalesce = 1 // ?? (Wave 1, right-associative)
+	precOr           = 2 // ||
+	precAnd          = 3 // &&
+	precIn           = 4 // in / not in
+	precCompare      = 5 // == != < <= > >=
+	precSum          = 6 // + -
+	precProduct      = 7 // * / %
 )
 
 const maxRDParserErrors = 16
@@ -33,7 +60,11 @@ type rdParser struct {
 	lex      Lexer
 	posCache plToken.PosCache
 
-	// 2-token lookahead ring buffer (cur = buf[0], peek = buf[1]).
+	langABI LanguageABI
+	minABI  LanguageABI
+	fnDepth int
+
+	// 2-token lookahead buffer (cur + peek).
 	cur     Item
 	peek    Item
 	hasPeek bool
@@ -48,20 +79,39 @@ var rdParserPool = sync.Pool{
 }
 
 // ParsePipelineRD parses Platypus source using the stateless hand-written
-// Recursive Descent + Pratt parser. It produces an AST isomorphic to the
-// legacy goyacc parser while supporting multi-error diagnostics and
-// lookahead needed for contextual keywords (Wave 1).
+// Recursive Descent + Pratt parser in strict Legacy (ABI 1) mode.
 func ParsePipelineRD(name, input string) (ast.Stmts, error) {
-	stmts, errs := ParsePipelineRDDiagnostics(name, input)
-	if len(errs) > 0 {
-		return nil, errs[0]
+	res := ParsePipelineWithOptions(name, input, ParseOptions{LanguageABI: LanguageABILegacy})
+	if len(res.Errors) > 0 {
+		return nil, res.Errors[0]
 	}
-	return stmts, nil
+	return res.Stmts, nil
 }
 
-// ParsePipelineRDDiagnostics parses Platypus source and returns all recovered
-// syntax errors (up to maxRDParserErrors) for linting/IDE/check endpoints.
+// ParsePipelineExtended parses Platypus source with Wave 1 syntax extensions enabled.
+func ParsePipelineExtended(name, input string) (ast.Stmts, error) {
+	res := ParsePipelineWithOptions(name, input, ParseOptions{LanguageABI: LanguageABIWave1})
+	if len(res.Errors) > 0 {
+		return nil, res.Errors[0]
+	}
+	return res.Stmts, nil
+}
+
+// ParsePipelineRDDiagnostics parses Platypus source in Legacy mode and returns
+// all recovered syntax errors (up to maxRDParserErrors).
 func ParsePipelineRDDiagnostics(name, input string) (ast.Stmts, []*errchain.PlError) {
+	res := ParsePipelineWithOptions(name, input, ParseOptions{LanguageABI: LanguageABILegacy})
+	return res.Stmts, res.Errors
+}
+
+// ParsePipelineWithOptions parses Platypus source with explicit LanguageABI
+// gating and returns the AST, required MinLanguageABI, and recovered diagnostics.
+func ParsePipelineWithOptions(name, input string, opts ParseOptions) ParseResult {
+	abi := opts.LanguageABI
+	if abi < LanguageABILegacy {
+		abi = LanguageABILegacy
+	}
+
 	p, _ := rdParserPool.Get().(*rdParser)
 	if p == nil {
 		p = &rdParser{}
@@ -70,11 +120,15 @@ func ParsePipelineRDDiagnostics(name, input string) (ast.Stmts, []*errchain.PlEr
 		p.errs = p.errs[:0]
 		p.lex = Lexer{}
 		p.hasPeek = false
+		p.fnDepth = 0
 		rdParserPool.Put(p)
 	}()
 
 	p.errs = p.errs[:0]
 	p.hasPeek = false
+	p.langABI = abi
+	p.minABI = LanguageABILegacy
+	p.fnDepth = 0
 	p.lex = Lexer{
 		input: input,
 		state: lexStatements,
@@ -89,9 +143,18 @@ func ParsePipelineRDDiagnostics(name, input string) (ast.Stmts, []*errchain.PlEr
 			pos := p.posCache.LnCol(pe.Pos.Start)
 			out = append(out, errchain.NewErr(name, pos, pe.Err.Error()))
 		}
-		return nil, out
+		return ParseResult{MinLanguageABI: p.minABI, Errors: out}
 	}
-	return stmts, nil
+	return ParseResult{
+		Stmts:          stmts,
+		MinLanguageABI: p.minABI,
+	}
+}
+
+func (p *rdParser) markWave1() {
+	if p.minABI < LanguageABIWave1 {
+		p.minABI = LanguageABIWave1
+	}
 }
 
 func (p *rdParser) nextTokenRaw() Item {
@@ -190,7 +253,12 @@ func (p *rdParser) parseTopLevel() ast.Stmts {
 	for p.cur.Typ != EOF {
 		startPos, startTyp := p.cur.Pos, p.cur.Typ
 		errBefore := len(p.errs)
-		stmt := p.parseStmt()
+		var stmt *ast.Node
+		if p.langABI >= LanguageABIWave1 && p.isTopLevelFnDecl() {
+			stmt = p.parseFnDecl()
+		} else {
+			stmt = p.parseStmt()
+		}
 		if stmt != nil {
 			stmts = append(stmts, stmt)
 		}
@@ -279,6 +347,18 @@ func (p *rdParser) parseStmt() *ast.Node {
 		return p.parseIfElseStmt()
 	case FOR:
 		return p.parseForOrForInStmt()
+	case WHILE:
+		if p.langABI >= LanguageABIWave1 {
+			return p.parseWhileStmt()
+		}
+		p.addErrAt(p.cur, "unexpected: %s (while requires LanguageABIWave1)", p.cur.desc())
+		return nil
+	case RETURN:
+		if p.langABI >= LanguageABIWave1 {
+			return p.parseReturnStmt()
+		}
+		p.addErrAt(p.cur, "unexpected: %s (return requires LanguageABIWave1)", p.cur.desc())
+		return nil
 	case BREAK:
 		tk := p.advance()
 		return ast.WrapBreakStmt(&ast.BreakStmt{
@@ -292,6 +372,174 @@ func (p *rdParser) parseStmt() *ast.Node {
 	default:
 		return p.parseExprOrAssignStmt()
 	}
+}
+
+// isTopLevelFnDecl checks the contextual `fn <ident>` pattern without turning
+// `fn` into a hard keyword (so `fn(...)` and `fn = 1` remain 100% valid).
+func (p *rdParser) isTopLevelFnDecl() bool {
+	return p.cur.Typ == ID && strings.EqualFold(p.cur.Val, "fn") && p.peekToken().Typ == ID
+}
+
+func (p *rdParser) parseTypeKeyword() (string, bool) {
+	switch p.cur.Typ {
+	case STR, INT, FLOAT, BOOL, LIST, MAP:
+		tk := p.advance()
+		return strings.ToLower(tk.Val), true
+	default:
+		return "", false
+	}
+}
+
+func (p *rdParser) parseFnDecl() *ast.Node {
+	p.markWave1()
+	fnTk := p.advance() // contextual "fn"
+	nameTk, ok := p.expect(ID, "fn declaration")
+	if !ok {
+		return nil
+	}
+	if _, ok := p.expect(LEFT_PAREN, "fn parameter list"); !ok {
+		return nil
+	}
+	p.skipEOLs()
+
+	var params []*ast.FnParam
+	seenDefault := false
+	if p.cur.Typ != RIGHT_PAREN {
+		for {
+			paramTk, ok := p.expect(ID, "fn parameter")
+			if !ok {
+				return nil
+			}
+			param := &ast.FnParam{
+				Name:    paramTk.Val,
+				NamePos: p.posCache.LnCol(paramTk.Pos),
+			}
+			if typName, hasType := p.parseTypeKeyword(); hasType {
+				param.TypeName = typName
+			}
+			if p.cur.Typ == EQ {
+				p.advance()
+				p.skipEOLs()
+				defExpr := p.parseExpr(precLowest)
+				if defExpr == nil {
+					return nil
+				}
+				param.Default = defExpr
+				seenDefault = true
+			} else if seenDefault {
+				p.addErrAt(paramTk, "non-default parameter %q follows default parameter", paramTk.Val)
+				return nil
+			}
+			params = append(params, param)
+			p.skipEOLs()
+			if p.cur.Typ == COMMA {
+				p.advance()
+				p.skipEOLs()
+				if p.cur.Typ == RIGHT_PAREN {
+					break
+				}
+				continue
+			}
+			break
+		}
+	}
+
+	if _, ok := p.expect(RIGHT_PAREN, "fn parameter list"); !ok {
+		return nil
+	}
+
+	// Optional return type annotation: `-> int` or `-> (int, bool)`.
+	var retTypes []string
+	if p.cur.Typ == ARROW {
+		p.advance()
+		p.skipEOLs()
+		if p.cur.Typ == LEFT_PAREN {
+			p.advance()
+			p.skipEOLs()
+			for p.cur.Typ != RIGHT_PAREN && p.cur.Typ != EOF {
+				typName, ok := p.parseTypeKeyword()
+				if !ok {
+					p.addErrAt(p.cur, "expected return type keyword, got %s", p.cur.desc())
+					return nil
+				}
+				retTypes = append(retTypes, typName)
+				p.skipEOLs()
+				if p.cur.Typ == COMMA {
+					p.advance()
+					p.skipEOLs()
+					continue
+				}
+				break
+			}
+			if _, ok := p.expect(RIGHT_PAREN, "fn return types"); !ok {
+				return nil
+			}
+		} else {
+			typName, ok := p.parseTypeKeyword()
+			if !ok {
+				p.addErrAt(p.cur, "expected return type keyword after '->', got %s", p.cur.desc())
+				return nil
+			}
+			retTypes = append(retTypes, typName)
+		}
+	}
+
+	p.fnDepth++
+	body := p.parseBlockStmt()
+	p.fnDepth--
+	if body == nil {
+		return nil
+	}
+
+	return ast.WrapFnDecl(&ast.FnDecl{
+		Name:        nameTk.Val,
+		NamePos:     p.posCache.LnCol(nameTk.Pos),
+		FnPos:       p.posCache.LnCol(fnTk.Pos),
+		Params:      params,
+		ReturnTypes: retTypes,
+		Body:        body,
+	})
+}
+
+func (p *rdParser) parseReturnStmt() *ast.Node {
+	p.markWave1()
+	retTk := p.advance()
+	if p.fnDepth == 0 {
+		p.addErrAt(retTk, "return statement outside fn declaration")
+		return nil
+	}
+	if p.cur.Typ == EOL || p.cur.Typ == SEMICOLON || p.cur.Typ == RIGHT_BRACE || p.cur.Typ == EOF {
+		return ast.WrapReturnStmt(&ast.ReturnStmt{
+			Start: p.posCache.LnCol(retTk.Pos),
+		})
+	}
+	vals := p.parseCommaParams()
+	if len(vals) == 0 {
+		return nil
+	}
+	return ast.WrapReturnStmt(&ast.ReturnStmt{
+		Start:  p.posCache.LnCol(retTk.Pos),
+		Values: vals,
+	})
+}
+
+func (p *rdParser) parseWhileStmt() *ast.Node {
+	p.markWave1()
+	whileTk := p.advance()
+	cond := p.parseExpr(precLowest)
+	if cond == nil {
+		p.addErrAt(whileTk, "invalid while condition")
+		return nil
+	}
+	body := p.parseBlockStmt()
+	if body == nil {
+		return nil
+	}
+	return ast.WrapWhileStmt(&ast.WhileStmt{
+		WhilePos: p.posCache.LnCol(whileTk.Pos),
+		Cond:     cond,
+		Body:     body,
+	})
 }
 
 func (p *rdParser) parseIfElseStmt() *ast.Node {
@@ -359,13 +607,53 @@ func (p *rdParser) parseForOrForInStmt() *ast.Node {
 		return p.parseForTail(forTk, nil)
 	}
 
+	// Wave 1 dual-variable `for k, v in iter { ... }`:
+	if p.langABI >= LanguageABIWave1 && (p.cur.Typ == ID || p.cur.Typ == QUOTED_STRING) && p.peekToken().Typ == COMMA {
+		p.markWave1()
+		kVar := p.parseIdentifier()
+		p.advance() // COMMA
+		p.skipEOLs()
+		if p.cur.Typ != ID && p.cur.Typ != QUOTED_STRING {
+			p.addErrAt(p.cur, "expected loop value identifier after ',' in for-in")
+			return nil
+		}
+		vVar := p.parseIdentifier()
+		inTk, ok := p.expect(IN, "for-in statement")
+		if !ok {
+			return nil
+		}
+		p.skipEOLs()
+		iterExpr := p.parseExpr(precLowest)
+		if iterExpr == nil {
+			return nil
+		}
+		switch iterExpr.NodeType {
+		case ast.TypeBoolLiteral, ast.TypeNilLiteral,
+			ast.TypeIntegerLiteral, ast.TypeFloatLiteral:
+			p.addErrAt(forTk, "%s object is not iterable", iterExpr.NodeType)
+			return nil
+		}
+		body := p.parseBlockStmt()
+		if body == nil {
+			return nil
+		}
+		return ast.WrapForInStmt(&ast.ForInStmt{
+			Varb:    kVar,
+			ValVarb: vVar,
+			Iter:    iterExpr,
+			Body:    body,
+			ForPos:  p.posCache.LnCol(forTk.Pos),
+			InPos:   p.posCache.LnCol(inTk.Pos),
+		})
+	}
+
 	// Parse first element (could be `x in iter` for `for-in`, or `init` for `for`).
 	first := p.parseExprOrAssignStmt()
 	if first == nil {
 		return nil
 	}
 
-	if first.NodeType == ast.TypeInExpr && p.cur.Typ == LEFT_BRACE {
+	if first.NodeType == ast.TypeInExpr && !first.InExpr().Negated && p.cur.Typ == LEFT_BRACE {
 		return p.buildForInStmt(forTk, first.InExpr())
 	}
 
@@ -518,22 +806,33 @@ func (p *rdParser) parseCommaParams() []*ast.Node {
 	return res
 }
 
-func infixPrecedence(typ ItemType) int {
-	switch typ {
+func (p *rdParser) currentInfixPrecedence() (int, bool) {
+	switch p.cur.Typ {
+	case QQ:
+		if p.langABI >= LanguageABIWave1 {
+			return precNullCoalesce, false
+		}
+		return precLowest, false
 	case OR:
-		return precOr
+		return precOr, false
 	case AND:
-		return precAnd
+		return precAnd, false
 	case IN:
-		return precIn
+		return precIn, false
+	case ID:
+		// Contextual Wave 1 `not in` (keeps `not = 1` variable names 100% valid).
+		if p.langABI >= LanguageABIWave1 && strings.EqualFold(p.cur.Val, "not") && p.peekToken().Typ == IN {
+			return precIn, true
+		}
+		return precLowest, false
 	case EQEQ, NEQ, LT, LTE, GT, GTE:
-		return precCompare
+		return precCompare, false
 	case ADD, SUB:
-		return precSum
+		return precSum, false
 	case MUL, DIV, MOD:
-		return precProduct
+		return precProduct, false
 	default:
-		return precLowest
+		return precLowest, false
 	}
 }
 
@@ -544,13 +843,36 @@ func (p *rdParser) parseExpr(minPrec int) *ast.Node {
 	}
 
 	for {
-		prec := infixPrecedence(p.cur.Typ)
+		prec, isNotIn := p.currentInfixPrecedence()
 		if prec <= minPrec {
 			break
 		}
+		if isNotIn {
+			p.markWave1()
+			notTk := p.advance() // contextual "not"
+			p.advance()          // IN
+			p.skipEOLs()
+			right := p.parseExpr(prec)
+			if right == nil {
+				return nil
+			}
+			left = ast.WrapInExpr(&ast.InExpr{
+				LHS:     left,
+				Op:      "in",
+				RHS:     right,
+				OpPos:   p.posCache.LnCol(notTk.Pos),
+				Negated: true,
+			})
+			continue
+		}
 		opTk := p.advance()
 		p.skipEOLs()
-		right := p.parseExpr(prec) // all binary operators are left-associative
+		nextMinPrec := prec
+		if opTk.Typ == QQ {
+			p.markWave1()
+			nextMinPrec = prec - 1 // right-associative: a ?? b ?? c == a ?? (b ?? c)
+		}
+		right := p.parseExpr(nextMinPrec)
 		if right == nil {
 			return nil
 		}
@@ -564,6 +886,12 @@ func (p *rdParser) parseExpr(minPrec int) *ast.Node {
 
 func (p *rdParser) buildBinaryExpr(lhs, rhs *ast.Node, opTk Item) *ast.Node {
 	switch opTk.Typ {
+	case QQ:
+		return ast.WrapNullCoalesceExpr(&ast.NullCoalesceExpr{
+			LHS:   lhs,
+			RHS:   rhs,
+			OpPos: p.posCache.LnCol(opTk.Pos),
+		})
 	case IN:
 		return ast.WrapInExpr(&ast.InExpr{
 			LHS:   lhs,
@@ -668,6 +996,39 @@ func (p *rdParser) parsePostfix() *ast.Node {
 				node.NodeType != ast.TypeIndexExpr &&
 				node.NodeType != ast.TypeAttrExpr {
 				return node
+			}
+			// Wave 1 namespace-qualified call: `ns.fn(args...)`.
+			// Plain `obj.field` (no `(` after member ident) remains an unmodified AttrExpr!
+			if p.langABI >= LanguageABIWave1 && node.NodeType == ast.TypeIdentifier && p.peekToken().Typ == ID {
+				dotTk := p.advance()
+				memberTk := p.advance()
+				if p.cur.Typ == LEFT_PAREN {
+					p.markWave1()
+					node = p.parseQualifiedCallArgs(node.Identifier(), memberTk)
+					if node == nil {
+						return nil
+					}
+					continue
+				}
+				// Not followed by '(': build exact legacy AttrExpr (and any trailing [idx]).
+				memberNode := ast.WrapIdentifier(&ast.Identifier{
+					Name:  memberTk.Val,
+					Start: p.posCache.LnCol(memberTk.Pos),
+				})
+				for p.cur.Typ == LEFT_BRACKET {
+					next := p.parseIndexOnly(memberNode)
+					if next == nil {
+						return nil
+					}
+					memberNode = next
+				}
+				node = ast.WrapAttrExpr(&ast.AttrExpr{
+					Obj:   node,
+					Attr:  memberNode,
+					Start: node.StartPos(),
+				})
+				_ = dotTk
+				continue
 			}
 			dotTk := p.advance()
 			attr := p.parseAttrMember(dotTk)
@@ -844,6 +1205,46 @@ func (p *rdParser) buildNumberLiteral(tk Item) *ast.Node {
 	})
 }
 
+func (p *rdParser) parseQualifiedCallArgs(nsIdent *ast.Identifier, fnTk Item) *ast.Node {
+	lp := p.advance() // LEFT_PAREN
+	p.skipEOLs()
+
+	var args []*ast.Node
+	if p.cur.Typ != RIGHT_PAREN {
+		for {
+			arg := p.parseSingleCallArg()
+			if arg == nil {
+				return nil
+			}
+			args = append(args, arg)
+			p.skipEOLs()
+			if p.cur.Typ == COMMA {
+				p.advance()
+				p.skipEOLs()
+				if p.cur.Typ == RIGHT_PAREN {
+					break
+				}
+				continue
+			}
+			break
+		}
+	}
+
+	rp, ok := p.expect(RIGHT_PAREN, "qualified function call")
+	if !ok {
+		return nil
+	}
+	return ast.WrapQualifiedCallExpr(&ast.QualifiedCallExpr{
+		Namespace: nsIdent.Name,
+		Name:      fnTk.Val,
+		NsPos:     nsIdent.Start,
+		NamePos:   p.posCache.LnCol(fnTk.Pos),
+		LParen:    p.posCache.LnCol(lp.Pos),
+		RParen:    p.posCache.LnCol(rp.Pos),
+		Param:     args,
+	})
+}
+
 func (p *rdParser) parseCallArgs(fnIdent *ast.Node) *ast.Node {
 	lp := p.advance() // LEFT_PAREN
 	p.skipEOLs()
@@ -943,6 +1344,20 @@ func (p *rdParser) buildIndexNode(obj *ast.Node, lb Item, idx *ast.Node, rb Item
 		ie.RBracket = append(ie.RBracket, p.posCache.LnCol(rb.Pos))
 		return obj
 	default:
+		if p.langABI >= LanguageABIWave1 {
+			switch obj.NodeType {
+			case ast.TypeCallExpr, ast.TypeQualifiedCallExpr, ast.TypeParenExpr,
+				ast.TypeListLiteral, ast.TypeMapLiteral, ast.TypeSliceExpr,
+				ast.TypeSubscriptExpr, ast.TypeStringLiteral:
+				p.markWave1()
+				return ast.WrapSubscriptExpr(&ast.SubscriptExpr{
+					Obj:      obj,
+					Index:    idx,
+					LBracket: p.posCache.LnCol(lb.Pos),
+					RBracket: p.posCache.LnCol(rb.Pos),
+				})
+			}
+		}
 		p.addErrAt(lb, "invalid indexExpr object type %s", obj.NodeType)
 		return nil
 	}
