@@ -11,26 +11,12 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/token"
 )
 
-const (
-	maxCachedStacks    = 16
-	maxCachedStackVars = 64
-	maxCachedRegCap    = 32
-)
+const maxCachedRegCap = 32
 
 var (
 	errKeyNotFound = errors.New("key not found")
 
-	taskPool = sync.Pool{
-		New: func() any {
-			header := &runtime.Stack{
-				Data: make(map[string]*runtime.Varb, 8),
-			}
-			return &Task{
-				stackHeader: header,
-				stackCur:    header,
-			}
-		},
-	}
+	taskPool = sync.Pool{New: func() any { return &Task{} }}
 )
 
 type Opt func(ctx *Task)
@@ -85,11 +71,8 @@ type Task struct {
 	private map[TaskP]any
 	funcs   map[string]*Fn
 
-	Regs           PlReg
-	stackHeader    *runtime.Stack
-	stackCur       *runtime.Stack
-	stackFree      *runtime.Stack
-	stackFreeCount int
+	Regs   PlReg
+	frames runtime.StackPool
 
 	// for 循环结束后需要清理此标志
 	loopBreak    bool
@@ -151,20 +134,7 @@ func (ctx *Task) SetExit() {
 }
 
 func (ctx *Task) StackEnterNew() {
-	var next *runtime.Stack
-	if ctx.stackFree != nil {
-		next = ctx.stackFree
-		ctx.stackFree = next.Before
-		ctx.stackFreeCount--
-		next.Before = ctx.stackCur
-	} else {
-		next = &runtime.Stack{
-			Data:   make(map[string]*runtime.Varb, 4),
-			Before: ctx.stackCur,
-		}
-	}
-
-	ctx.stackCur = next
+	ctx.frames.Enter()
 }
 
 func (ctx *Task) PValue(k TaskP) (any, bool) {
@@ -173,26 +143,7 @@ func (ctx *Task) PValue(k TaskP) (any, bool) {
 }
 
 func (ctx *Task) StackExitCur() {
-	cur := ctx.stackCur
-	if cur == nil {
-		return
-	}
-	ctx.stackCur = cur.Before
-	cur.Before = nil
-	cur.CheckPattern = nil
-
-	if cur != ctx.stackHeader && ctx.stackFreeCount < maxCachedStacks &&
-		cur.Data != nil && len(cur.Data) <= maxCachedStackVars {
-		for k := range cur.Data {
-			delete(cur.Data, k)
-		}
-		cur.Before = ctx.stackFree
-		ctx.stackFree = cur
-		ctx.stackFreeCount++
-		return
-	}
-
-	cur.Data = nil
+	ctx.frames.Exit()
 }
 
 func (ctx *Task) ProcExit() bool {
@@ -205,11 +156,11 @@ func (ctx *Task) ProcExit() bool {
 }
 
 func (ctx *Task) SetVarb(key string, v V) {
-	ctx.stackCur.Set(key, v.V, v.T)
+	ctx.frames.Current().Set(key, v.V, v.T)
 }
 
 func (ctx *Task) GetKey(key string) (*runtime.Varb, error) {
-	if v, err := ctx.stackCur.Get(key); err == nil {
+	if v, err := ctx.frames.Current().Get(key); err == nil {
 		return v, nil
 	}
 
@@ -239,12 +190,6 @@ func (ctx *Task) StmtRetrun() bool {
 
 func getTask(name string, funcs map[string]*Fn) *Task {
 	task, _ := taskPool.Get().(*Task)
-	if task.stackHeader == nil {
-		task.stackHeader = &runtime.Stack{
-			Data: make(map[string]*runtime.Varb, 8),
-		}
-	}
-	task.stackCur = task.stackHeader
 	task.name = name
 	task.funcs = funcs
 	return task
@@ -255,46 +200,17 @@ func putTask(task *Task) {
 		return
 	}
 
-	for task.stackCur != nil && task.stackCur != task.stackHeader {
-		task.StackExitCur()
-	}
-
-	if task.stackHeader != nil {
-		task.stackHeader.Before = nil
-		task.stackHeader.CheckPattern = nil
-		if task.stackHeader.Data == nil || len(task.stackHeader.Data) > maxCachedStackVars {
-			task.stackHeader.Data = make(map[string]*runtime.Varb, 8)
-		} else {
-			for k := range task.stackHeader.Data {
-				delete(task.stackHeader.Data, k)
-			}
-		}
-	}
-	task.stackCur = task.stackHeader
-
+	task.frames.Reset()
 	task.Regs.Reset()
 	if cap(task.Regs.Val) > maxCachedRegCap {
 		task.Regs.Val = nil
 	}
-	task.name = ""
-	task.private = nil
-	task.funcs = nil
-	task.loopBreak = false
-	task.loopContinue = false
-	task.signal = nil
-	task.procExit = false
-
+	*task = Task{frames: task.frames, Regs: task.Regs}
 	taskPool.Put(task)
 }
 
 func NewTask(name string, funcs map[string]*Fn) *Task {
-	header := runtime.NewStack()
-	return &Task{
-		stackHeader: header,
-		stackCur:    header,
-		funcs:       funcs,
-		name:        name,
-	}
+	return &Task{funcs: funcs, name: name}
 }
 
 func NewRunError(ctx *Task, err string, pos token.LnColPos) *errchain.PlError {

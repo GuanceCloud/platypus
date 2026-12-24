@@ -60,51 +60,18 @@ import (
 // ErrSyntax indicates that a value does not have the right syntax for the target type.
 var ErrSyntax = errors.New("invalid syntax")
 
-func UnquoteMultiline(s string) (t string, err error) {
+// UnquoteMultiline preserves the body verbatim, including newlines and escapes.
+func UnquoteMultiline(s string) (string, error) {
 	n := len(s)
-	if n < 6 {
+	if n < 6 || (s[0] != '"' && s[0] != '\'') {
 		return "", ErrSyntax
 	}
-
-	if n == 6 {
-		return "", nil
-	}
-
 	for i := 0; i < 3; i++ {
-		if s[i] != s[n-(i+1)] {
+		if s[i] != s[0] || s[n-1-i] != s[0] {
 			return "", ErrSyntax
 		}
 	}
-
-	quote := s[0]
-	// remove header/tail ''' or """
-	s = s[3 : n-3]
-
-	if quote != '"' && quote != '\'' {
-		return "", ErrSyntax
-	}
-
-	// Is it trivial?  Avoid allocation.
-	if !contains(s, '\\') && !contains(s, quote) && !contains(s, '\n') {
-		return s, nil
-	}
-
-	var runeTmp [utf8.UTFMax]byte
-	buf := make([]byte, 0, 3*len(s)/2) // Try to avoid more allocations.
-	for len(s) > 0 {
-		c, multibyte, ss, err := unquoteChar(s, byte(0), true)
-		if err != nil {
-			return "", err
-		}
-		s = ss
-		if c < utf8.RuneSelf || !multibyte {
-			buf = append(buf, byte(c))
-		} else {
-			n := utf8.EncodeRune(runeTmp[:], c)
-			buf = append(buf, runeTmp[:n]...)
-		}
-	}
-	return string(buf), nil
+	return s[3 : n-3], nil
 }
 
 // Unquote interprets s as a single-quoted, double-quoted, or backquoted
@@ -149,7 +116,7 @@ func Unquote(s string) (t string, err error) {
 	var runeTmp [utf8.UTFMax]byte
 	buf := make([]byte, 0, 3*len(s)/2) // Try to avoid more allocations.
 	for len(s) > 0 {
-		c, multibyte, ss, err := unquoteChar(s, quote, false)
+		c, multibyte, ss, err := unquoteChar(s, quote)
 		if err != nil {
 			return "", err
 		}
@@ -178,19 +145,7 @@ func Unquote(s string) (t string, err error) {
 // If set to a single quote, it permits the sequence \' and disallows unescaped '.
 // If set to a double quote, it permits \" and disallows unescaped ".
 // If set to zero, it does not permit either escape and allows both quote characters to appear unescaped.
-func unquoteChar(s string, quote byte, multiline bool) (value rune, multibyte bool, tail string, err error) {
-	if multiline {
-		// under multiline mode, all bytes keep as it is
-		switch c := s[0]; {
-		case c >= utf8.RuneSelf:
-			r, size := utf8.DecodeRuneInString(s)
-			return r, true, s[size:], nil
-
-		default:
-			return rune(s[0]), false, s[1:], nil
-		}
-	}
-
+func unquoteChar(s string, quote byte) (value rune, multibyte bool, tail string, err error) {
 	// easy cases
 	switch c := s[0]; {
 	case c == quote && (quote == '\'' || quote == '"'):

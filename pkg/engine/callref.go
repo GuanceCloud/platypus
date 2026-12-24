@@ -60,7 +60,7 @@ func (p *searchPath) String() string {
 
 type param struct {
 	name    string
-	namePos token.LnColPos
+	rootPos token.LnColPos
 
 	allNg    map[string]*runtime.Script
 	retMap   map[string]*runtime.Script
@@ -72,9 +72,9 @@ func EngineCallRefLinkAndCheck(allNg map[string]*runtime.Script, allErrNg map[st
 	retErrMap := map[string]error{}
 
 	for name, proc := range allNg {
-		p := &param{
+		p := param{
 			name:     name,
-			namePos:  token.InvalidLnColPos,
+			rootPos:  token.InvalidLnColPos,
 			allNg:    allNg,
 			allErrNg: allErrNg,
 			retMap:   retMap,
@@ -91,37 +91,40 @@ func EngineCallRefLinkAndCheck(allNg map[string]*runtime.Script, allErrNg map[st
 	return retMap, retErrMap
 }
 
-func dfs(name string, procc *runtime.Script, sPath *searchPath, p *param) error {
+func dfs(name string, procc *runtime.Script, sPath *searchPath, p param) error {
 	if _, ok := p.retMap[name]; ok {
 		return nil
 	}
 
 	if err := sPath.Push(name); err != nil {
-		return errchain.NewErr(p.name, p.namePos, err.Error())
+		return errchain.NewErr(p.name, p.rootPos, err.Error())
 	}
 
 	for _, expr := range procc.CallRef {
 		cName, err := getParamRefScript(expr)
-		p.namePos = expr.NamePos
 		if err != nil {
 			return err
+		}
+		// A cycle is reported against the entry script's own use statement.
+		if name == p.name {
+			p.rootPos = expr.NamePos
 		}
 
 		if cNg, ok := p.allNg[cName]; !ok {
 			if err, ok := p.allErrNg[cName]; ok {
 				if e, ok := err.(*errchain.PlError); ok {
 					return e.Copy().ChainAppend(
-						procc.Name, p.namePos)
+						procc.Name, expr.NamePos)
 				}
 				return err
 			}
-			return errchain.NewErr(procc.Name, p.namePos,
+			return errchain.NewErr(procc.Name, expr.NamePos,
 				fmt.Sprintf("script %s not found", cName))
 		} else {
 			expr.PrivateData = cNg
 			if err := dfs(cName, cNg, sPath, p); err != nil {
 				if e, ok := err.(*errchain.PlError); ok {
-					return e.Copy().ChainAppend(procc.Name, p.namePos)
+					return e.Copy().ChainAppend(procc.Name, expr.NamePos)
 				}
 				return err
 			}

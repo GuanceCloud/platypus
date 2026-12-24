@@ -8,6 +8,7 @@ package token
 
 import (
 	"fmt"
+	"strings"
 )
 
 var InvalidPos = -1
@@ -27,12 +28,12 @@ type LnColPos struct {
 }
 
 type PosCache struct {
-	query        string
+	length       int
 	lineStartPos []int
 }
 
 func (c *PosCache) LnCol(pos Pos) LnColPos {
-	if len(c.lineStartPos) == 0 || pos > Pos(len(c.query)) || pos < 0 {
+	if len(c.lineStartPos) == 0 || pos > Pos(c.length) || pos < 0 {
 		return InvalidLnColPos
 	}
 
@@ -72,13 +73,15 @@ func (c *PosCache) LnCol(pos Pos) LnColPos {
 
 func NewPosCache(query string) *PosCache {
 	cache := PosCache{
-		query:        query,
-		lineStartPos: []int{0},
+		length:       len(query),
+		lineStartPos: make([]int, 1+strings.Count(query, "\n")),
 	}
 
-	for i, c := range query {
-		if c == '\n' {
-			cache.lineStartPos = append(cache.lineStartPos, int(i+1))
+	line := 1
+	for i := 0; i < len(query); i++ {
+		if query[i] == '\n' {
+			cache.lineStartPos[line] = i + 1
+			line++
 		}
 	}
 

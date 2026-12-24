@@ -359,33 +359,17 @@ func lexStatements(l *Lexer) stateFn {
 		l.backup()
 		return lexNumberOrDuration
 
-	case r == '"':
-		if t1 := l.peek(); t1 == '"' {
-			l.next()
-			if t2 := l.peek(); t2 == '"' {
-				l.next()
-				return lexMultilineString
-			} else {
-				l.emit(STRING)
-			}
-		} else {
-			l.stringOpen = r
+	case r == '"' || r == '\'':
+		l.stringOpen = r
+		if l.peek() != r {
 			return lexString
 		}
-
-	case r == '\'':
-		if t := l.peek(); t == '\'' {
+		l.next()
+		if l.peek() == r {
 			l.next()
-			if t := l.peek(); t == '\'' {
-				l.next()
-				return lexMultilineString
-			} else {
-				l.emit(STRING)
-			}
-		} else {
-			l.stringOpen = r
-			return lexString
+			return lexMultilineString
 		}
+		l.emit(STRING)
 
 	case r == '`':
 		l.backquoteOpen = r
@@ -423,6 +407,9 @@ func lexStatements(l *Lexer) stateFn {
 		l.emit(LEFT_BRACKET)
 
 	case r == ']':
+		if l.bracketDepth == 0 {
+			return l.errorf("unexpected right bracket %q", r)
+		}
 		l.bracketDepth--
 		l.emit(RIGHT_BRACKET)
 
@@ -445,29 +432,27 @@ func lexStatements(l *Lexer) stateFn {
 	return lexStatements
 }
 
-// Other state functions
-// scan alphanumberic identifier, maybe keyword.
 func lexKeywordOrIdentifier(l *Lexer) stateFn {
-__goon:
-	for {
-		switch r := l.next(); {
-		case isAlphaNumeric(r), isUTF8(r):
-			// absorb
-		default:
-			l.backup()
-			word := l.input[l.start:l.pos]
-
-			if kw, ok := keywords[strings.ToLower(word)]; ok {
-				// log.Debugf("emit keyword: %s", kw)
-				l.emit(kw)
-			} else {
-				l.emit(ID)
+	for r := l.next(); isAlphaNumeric(r) || isUTF8(r); r = l.next() {
+		// Consume the entire identifier before testing for a keyword.
+	}
+	l.backup()
+	word := l.cur()
+	var lower [10]byte // "identifier" is the longest keyword.
+	if len(word) <= len(lower) {
+		for i := 0; i < len(word); i++ {
+			c := word[i]
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
 			}
-
-			break __goon
+			lower[i] = c
+		}
+		if kw, ok := keywords[string(lower[:len(word)])]; ok {
+			l.emit(kw)
+			return lexStatements
 		}
 	}
-
+	l.emit(ID)
 	return lexStatements
 }
 
@@ -490,22 +475,21 @@ func lexNumberOrDuration(l *Lexer) stateFn {
 }
 
 func lexRawString(l *Lexer) stateFn {
-__goon:
+	quote := l.backquoteOpen
+	l.backquoteOpen = 0
 	for {
 		switch l.next() {
 		case utf8.RuneError:
-			l.errorf("invalid UTF-8 rune")
-			return lexRawString
+			if l.width == 1 {
+				return l.errorf("invalid UTF-8 rune")
+			}
 		case eof:
-			l.errorf("unterminated raw string")
-			return lexRawString
-		case l.backquoteOpen:
-			break __goon
+			return l.errorf("unterminated raw string")
+		case quote:
+			l.emit(QUOTED_STRING)
+			return lexStatements
 		}
 	}
-
-	l.emit(QUOTED_STRING)
-	return lexStatements
 }
 
 func lexLineComment(l *Lexer) stateFn {
@@ -524,7 +508,7 @@ func lexEscape(l *Lexer) stateFn {
 	var base, max uint32
 
 	switch ch {
-	case 'a', 'b', 'f', 'n', 'r', 't', 'v', '\\', l.stringOpen, l.backquoteOpen:
+	case 'a', 'b', 'f', 'n', 'r', 't', 'v', '\\', l.stringOpen:
 		return lexString
 	case '0', '1', '2', '3', '4', '5', '6', '7':
 		n, base, max = 3, 8, 255
@@ -538,70 +522,51 @@ func lexEscape(l *Lexer) stateFn {
 		ch = l.next()
 		n, base, max = 8, 16, unicode.MaxRune
 	case eof:
-		l.errorf("escape squence not terminated")
-		return lexString
+		return l.errorf("escape sequence not terminated")
 	default:
-		l.errorf("unknown escape sequence %#U", ch)
-		return lexString
+		return l.errorf("unknown escape sequence %#U", ch)
 	}
-
-	log.Debugf("n: %d, base: %d, max: %d", n, base, max)
 
 	var x uint32
-	for n > 0 {
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			ch = l.next()
+		}
+		if ch == eof {
+			return l.errorf("escape sequence not terminated")
+		}
 		d := uint32(digitVal(ch))
 		if d >= base {
-			if ch == eof {
-				l.errorf("escape sequence not terminated")
-			}
-			l.errorf("illegal character %#U in escape sequence", ch)
-			return lexString
+			return l.errorf("illegal character %#U in escape sequence", ch)
 		}
-
 		x = x*base + d
-		ch = l.next()
-		n--
 	}
-
 	if x > max || 0xD800 <= x && x < 0xE000 {
-		l.errorf("escape sequence is an invalid Unicode code point")
+		return l.errorf("escape sequence is an invalid Unicode code point")
 	}
-
-	// Backup one position since we've read the character after the escape sequence
-	// (which should be handled by lexString, e.g., the closing quote)
-	if ch != eof {
-		l.backup()
-	}
-
-	log.Debugf("get number %d", x)
 	return lexString
 }
 
 func lexMultilineString(l *Lexer) stateFn {
-__goon:
+	quotes := 0
 	for {
-		c := l.next()
-		switch c {
+		switch l.next() {
 		case eof:
 			return l.errorf("unterminated quoted string within lexMultilineString")
-
-		case utf8.RuneError:
-			l.errorf("invalid UTF-8 rune")
-
-		case '"', '\'':
-			if t := l.peek(); t == '"' || t == '\'' {
-				l.next()
-				if t := l.peek(); t == '"' || t == '\'' {
-					l.next()
-					break __goon
-				}
+		case l.stringOpen:
+			quotes++
+			if quotes == 3 {
+				l.emit(MULTILINE_STRING)
+				return lexStatements
 			}
-		default: // pass
+			continue
+		case utf8.RuneError:
+			if l.width == 1 {
+				return l.errorf("invalid UTF-8 rune")
+			}
 		}
+		quotes = 0
 	}
-
-	l.emit(MULTILINE_STRING)
-	return lexStatements
 }
 
 func lexString(l *Lexer) stateFn {
@@ -612,7 +577,9 @@ __goon:
 			return lexEscape
 
 		case utf8.RuneError:
-			l.errorf("invalid UTF-8 rune")
+			if l.width == 1 {
+				return l.errorf("invalid UTF-8 rune")
+			}
 
 		case eof, '\n':
 			return l.errorf("unterminated quoted string within lexString")
@@ -632,6 +599,11 @@ func (l *Lexer) next() rune {
 		l.width = 0
 		return eof
 	}
+	if c := l.input[l.pos]; c < utf8.RuneSelf {
+		l.width = 1
+		l.pos++
+		return rune(c)
+	}
 	r, w := utf8.DecodeRuneInString(l.input[l.pos:])
 	l.width = token.Pos(w)
 	l.pos += l.width
@@ -649,7 +621,6 @@ func (l *Lexer) emit(t ItemType) {
 
 	l.start = l.pos
 	l.scannedItem = true
-	// log.Debugf("emit: %+#v", l.itemp)
 }
 
 func (l *Lexer) errorf(format string, args ...interface{}) stateFn {
@@ -674,10 +645,17 @@ func (l *Lexer) accept(valid string) bool {
 }
 
 func (l *Lexer) acceptRun(valid string) {
-	for strings.ContainsRune(valid, l.next()) {
-		/* consume */
+	for int(l.pos) < len(l.input) {
+		c := l.input[l.pos]
+		if c < utf8.RuneSelf {
+			if strings.IndexByte(valid, c) < 0 {
+				return
+			}
+			l.pos++
+		} else if !l.accept(valid) {
+			return
+		}
 	}
-	l.backup()
 }
 
 func (l *Lexer) NextItem(itemp *Item) {

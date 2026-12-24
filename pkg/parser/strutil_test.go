@@ -157,3 +157,21 @@ string"""`,
 		})
 	}
 }
+
+func TestMultilineDelimitersAndRawBody(t *testing.T) {
+	for _, s := range []string{`"""'''`, `'''"""`, `""''""`, "abcdef"} {
+		if _, err := UnquoteMultiline(s); err != ErrSyntax {
+			t.Errorf("%q returned %v", s, err)
+		}
+	}
+	const body = "中文\n\"\\t''"
+	const input = `"""` + body + `"""`
+	if allocs := testing.AllocsPerRun(100, func() {
+		got, err := UnquoteMultiline(input)
+		if err != nil || got != body {
+			t.Fatalf("unquote = %q, %v", got, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("unquoting raw body used %v allocations", allocs)
+	}
+}

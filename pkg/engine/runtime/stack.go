@@ -116,3 +116,66 @@ func (stack *Stack) Clear() {
 		delete(stack.Data, k)
 	}
 }
+
+const (
+	maxCachedStacks    = 16
+	maxCachedStackVars = 64
+)
+
+// StackPool keeps a task's root scope and a bounded free list of nested scopes.
+// Its zero value is ready to use. Each task owns its pool exclusively.
+type StackPool struct {
+	current   *Stack
+	free      *Stack
+	freeCount int
+}
+
+func (p *StackPool) Current() *Stack {
+	if p.current == nil {
+		p.current = NewStack()
+	}
+	return p.current
+}
+
+func (p *StackPool) Enter() {
+	parent := p.Current()
+	next := p.free
+	if next == nil {
+		next = NewStack()
+	} else {
+		p.free = next.Before
+		p.freeCount--
+	}
+	next.Before = parent
+	p.current = next
+}
+
+func (p *StackPool) Exit() {
+	cur := p.current
+	if cur == nil || cur.Before == nil {
+		return
+	}
+	p.current = cur.Before
+	cur.Before = nil
+	if p.freeCount < maxCachedStacks && len(cur.Data) <= maxCachedStackVars {
+		cur.Clear()
+		cur.Before = p.free
+		p.free = cur
+		p.freeCount++
+	}
+}
+
+// Reset unwinds scopes left open by an early return and clears the root.
+func (p *StackPool) Reset() {
+	if p.current == nil {
+		return
+	}
+	for p.current.Before != nil {
+		p.Exit()
+	}
+	if len(p.current.Data) > maxCachedStackVars {
+		p.current = nil
+	} else {
+		p.current.Clear()
+	}
+}

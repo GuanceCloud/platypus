@@ -26,10 +26,7 @@ type Task struct {
 
 	Regs PlReg
 
-	stackHeader    *Stack
-	stackCur       *Stack
-	stackFree      *Stack
-	stackFreeCount int
+	frames StackPool
 
 	funcCall  map[string]FuncCall
 	funcCheck map[string]FuncCheck
@@ -60,11 +57,6 @@ var (
 
 	errKeyNotFound = errors.New("key not found")
 	errNilValue    = errors.New("nil")
-)
-
-const (
-	maxCachedStacks    = 16
-	maxCachedStackVars = 64
 )
 
 func (ctx *Task) PValue(k string) (any, bool) {
@@ -101,15 +93,7 @@ func InitCtx(ctx *Task, input Input, script *Script, signal Signal) *Task {
 }
 
 func InitCtxForCheck(ctx *Task, script *Script, checkFn map[string]FuncCheck) *Task {
-	if ctx.stackHeader == nil {
-		ctx.stackHeader = &Stack{
-			Data: make(map[string]*Varb, 8),
-		}
-	} else {
-		ctx.stackHeader.Clear()
-		ctx.stackHeader.Before = nil
-	}
-	ctx.stackCur = ctx.stackHeader
+	ctx.frames.Reset()
 
 	ctx.Regs.Reset()
 
@@ -131,7 +115,7 @@ func (ctx *Task) SetVarb(key string, value any, dtype ast.DType) error {
 		key = ploriginkey
 	}
 
-	ctx.stackCur.Set(key, value, dtype)
+	ctx.frames.Current().Set(key, value, dtype)
 	return nil
 }
 
@@ -150,7 +134,7 @@ func (ctx *Task) GetKey(key string) (*Varb, error) {
 	if key == "_" {
 		key = ploriginkey
 	}
-	if v, err := ctx.stackCur.Get(key); err == nil {
+	if v, err := ctx.frames.Current().Get(key); err == nil {
 		return v, nil
 	}
 
@@ -169,7 +153,7 @@ func (ctx *Task) GetKeyConv2Str(key string) (string, error) {
 		key = ploriginkey
 	}
 
-	if v, err := ctx.stackCur.Get(key); err == nil {
+	if v, err := ctx.frames.Current().Get(key); err == nil {
 		return Conv2String(v.Value, v.DType)
 	}
 
@@ -197,51 +181,19 @@ func (ctx *Task) GetFuncCheck(key string) (FuncCheck, bool) {
 }
 
 func (ctx *Task) StackEnterNew() {
-	var next *Stack
-	if ctx.stackFree != nil {
-		next = ctx.stackFree
-		ctx.stackFree = next.Before
-		ctx.stackFreeCount--
-		next.Before = ctx.stackCur
-	} else {
-		next = &Stack{
-			Data:   make(map[string]*Varb, 4),
-			Before: ctx.stackCur,
-		}
-	}
-
-	ctx.stackCur = next
+	ctx.frames.Enter()
 }
 
 func (ctx *Task) StackExitCur() {
-	cur := ctx.stackCur
-	if cur == nil {
-		return
-	}
-	ctx.stackCur = cur.Before
-	cur.Before = nil
-	cur.CheckPattern = nil
-
-	if cur != ctx.stackHeader && ctx.stackFreeCount < maxCachedStacks &&
-		cur.Data != nil && len(cur.Data) <= maxCachedStackVars {
-		for k := range cur.Data {
-			delete(cur.Data, k)
-		}
-		cur.Before = ctx.stackFree
-		ctx.stackFree = cur
-		ctx.stackFreeCount++
-		return
-	}
-
-	cur.Data = nil
+	ctx.frames.Exit()
 }
 
 func (ctx *Task) StackClear() {
-	ctx.stackCur.Clear()
+	ctx.frames.Current().Clear()
 }
 
 func (ctx *Task) GetPattern(pattern string) (*grok.GrokPattern, bool) {
-	v, ok := ctx.stackCur.GetPattern(pattern)
+	v, ok := ctx.frames.Current().GetPattern(pattern)
 	if ok {
 		return v, ok
 	}
@@ -255,7 +207,7 @@ func (ctx *Task) GetPattern(pattern string) (*grok.GrokPattern, bool) {
 }
 
 func (ctx *Task) SetPattern(patternAlias string, gPattern *grok.GrokPattern) {
-	ctx.stackCur.SetPattern(patternAlias, gPattern)
+	ctx.frames.Current().SetPattern(patternAlias, gPattern)
 }
 
 func (ctx *Task) StmtRetrun() bool {
@@ -274,26 +226,10 @@ func (ctx *Task) ProcExit() bool {
 	return ctx.procExit
 }
 
-var ctxPool sync.Pool = sync.Pool{
-	New: func() any {
-		header := &Stack{
-			Data: make(map[string]*Varb, 8),
-		}
-		return &Task{
-			stackHeader: header,
-			stackCur:    header,
-		}
-	},
-}
+var ctxPool = sync.Pool{New: func() any { return &Task{} }}
 
 func GetContext() *Task {
 	ctx, _ := ctxPool.Get().(*Task)
-	if ctx.stackHeader == nil {
-		ctx.stackHeader = &Stack{
-			Data: make(map[string]*Varb, 8),
-		}
-	}
-	ctx.stackCur = ctx.stackHeader
 	return ctx
 }
 
@@ -302,36 +238,8 @@ func PutContext(ctx *Task) {
 		return
 	}
 
-	// Unwind any unpopped frames left by early runtime errors.
-	for ctx.stackCur != nil && ctx.stackCur != ctx.stackHeader {
-		ctx.StackExitCur()
-	}
-
-	if ctx.stackHeader != nil {
-		ctx.stackHeader.Before = nil
-		ctx.stackHeader.CheckPattern = nil
-		if ctx.stackHeader.Data == nil || len(ctx.stackHeader.Data) > maxCachedStackVars {
-			ctx.stackHeader.Data = make(map[string]*Varb, 8)
-		} else {
-			for k := range ctx.stackHeader.Data {
-				delete(ctx.stackHeader.Data, k)
-			}
-		}
-	}
-	ctx.stackCur = ctx.stackHeader
-
-	ctx.private = nil
-	ctx.Regs.Reset()
-	ctx.funcCall = nil
-	ctx.funcCheck = nil
-	ctx.input = nil
-	ctx.loopBreak = false
-	ctx.loopContinue = false
-	ctx.signal = nil
-	ctx.procExit = false
-	ctx.callRef = nil
-	ctx.name = ""
-
+	ctx.frames.Reset()
+	*ctx = Task{frames: ctx.frames}
 	ctxPool.Put(ctx)
 }
 

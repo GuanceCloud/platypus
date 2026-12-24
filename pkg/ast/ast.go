@@ -444,6 +444,8 @@ func NodeStartPos(node *Node) token.LnColPos {
 		return node.UnaryExpr().OpPos
 	case TypeArithmeticExpr:
 		return node.ArithmeticExpr().LHS.StartPos()
+	case TypeInExpr:
+		return node.InExpr().LHS.StartPos()
 	case TypeConditionalExpr:
 		return node.ConditionalExpr().LHS.StartPos()
 	case TypeAssignmentExpr:

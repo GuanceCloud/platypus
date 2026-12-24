@@ -31,12 +31,10 @@ import (
 	"github.com/GuanceCloud/platypus/internal/logger"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
-	"go.uber.org/zap"
-
 	plToken "github.com/GuanceCloud/platypus/pkg/token"
 )
 
-var log logger.Logger = logger.NewStdoutLogger("iploc", zap.DebugLevel)
+var log logger.Logger
 
 func InitLog(logger logger.Logger) {
 	log = logger
@@ -64,12 +62,16 @@ type parser struct {
 
 func (p *parser) InjectItem(typ ItemType) {
 	if p.injecting {
-		log.Warnf("current inject is %v, new inject is %v", p.inject, typ)
+		if log != nil {
+			log.Warnf("current inject is %v, new inject is %v", p.inject, typ)
+		}
 		panic("cannot inject multiple Items into the token stream")
 	}
 
 	if typ != 0 && (typ <= startSymbolsStart || typ >= startSymbolsEnd) {
-		log.Warnf("current inject is %v", typ)
+		if log != nil {
+			log.Warnf("current inject is %v", typ)
+		}
 		panic("cannot inject symbol that isn't start symbol")
 	}
 	p.inject = typ
@@ -609,9 +611,6 @@ func newParser(input string) *parser {
 		return nil
 	}
 
-	p.injecting = false
-	p.errs = nil
-	p.parseResult = nil
 	p.lex = Lexer{
 		input: input,
 		state: lexStatements,
@@ -620,9 +619,15 @@ func newParser(input string) *parser {
 	return p
 }
 
+func (p *parser) reset() {
+	// The lexer, position cache, errors and yacc stack can all reference input.
+	*p = parser{}
+}
+
 func ParsePipeline(name, input string) (res ast.Stmts, err error) {
 	p := newParser(input)
 	defer parserPool.Put(p)
+	defer p.reset()
 	defer p.recover(&err)
 
 	p.InjectItem(START_STMTS)

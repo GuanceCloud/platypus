@@ -27,7 +27,7 @@ type PlError struct {
 type PlErrors []PlError
 
 func (e PlErrors) Error() string {
-	errs := []string{}
+	errs := make([]string, 0, len(e))
 	for _, v := range e {
 		errs = append(errs, v.Error())
 	}
@@ -35,23 +35,18 @@ func (e PlErrors) Error() string {
 }
 
 func (e *PlError) Error() string {
-	if len(e.PosChain) == 0 {
-		return ""
-	}
-
-	var errr string
-
-	for i := 0; i < len(e.PosChain); i++ {
-		pos := e.PosChain[i]
+	var b strings.Builder
+	for i, pos := range e.PosChain {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		_, _ = fmt.Fprintf(&b, "%s:%d:%d:", pos.File, pos.Ln, pos.Col)
 		if i == 0 {
-			errr += fmt.Sprintf("%s:%d:%d: %s", pos.File, pos.Ln, pos.Col, e.Err)
-		} else {
-			errr += fmt.Sprintf(
-				"\n%s:%d:%d:", e.PosChain[i].File,
-				e.PosChain[i].Ln, e.PosChain[i].Col)
+			b.WriteByte(' ')
+			b.WriteString(e.Err)
 		}
 	}
-	return errr
+	return b.String()
 }
 
 func (e *PlError) ChainAppend(file string, pos token.LnColPos) *PlError {
