@@ -56,13 +56,14 @@ const (
 	OpNot       // R[A] = !Truthy(R[B])
 
 	// Comparisons
-	OpEq  // R[A] = (R[B] == R[C])
-	OpNeq // R[A] = (R[B] != R[C])
-	OpLt  // R[A] = (R[B] < R[C])
-	OpLte // R[A] = (R[B] <= R[C])
-	OpGt  // R[A] = (R[B] > R[C])
-	OpGte // R[A] = (R[B] >= R[C])
-	OpIn  // R[A] = (R[B] in R[C])
+	OpEq          // R[A] = (R[B] == R[C])
+	OpNeq         // R[A] = (R[B] != R[C])
+	OpLt          // R[A] = (R[B] < R[C])
+	OpLte         // R[A] = (R[B] <= R[C])
+	OpGt          // R[A] = (R[B] > R[C])
+	OpGte         // R[A] = (R[B] >= R[C])
+	OpIn          // R[A] = (R[B] in R[C])
+	OpInConstList // R[A] = (R[B] in ConstLists[C])
 
 	// Fused compare-and-jump-if-false superinstructions:
 	// jump to PC=C when comparison fails.
@@ -74,10 +75,14 @@ const (
 	OpCmpNeqJumpFalse // if !(R[A] != R[B]) -> PC = C
 
 	// Control flow & sandbox
-	OpJump        // PC = C
-	OpJumpIfFalse // if !Truthy(R[A]) -> PC = C
-	OpJumpIfTrue  // if Truthy(R[A])  -> PC = C
-	OpCheckFuel   // consume fuel and check signal cancellation
+	OpJump            // PC = C
+	OpJumpIfFalse     // if !Truthy(R[A]) -> PC = C
+	OpJumpIfTrue      // if Truthy(R[A])  -> PC = C
+	OpJumpIfBoolFalse // if R[A].Kind != Bool -> err; if !R[A].Bool() -> PC = C
+	OpJumpIfBoolTrue  // if R[A].Kind != Bool -> err; if R[A].Bool() -> PC = C
+	OpRequireBool     // if R[A].Kind != Bool -> err
+	OpJumpIfUnbound   // if R[A].Kind == Unbound -> PC = C
+	OpCheckFuel       // consume fuel and check signal cancellation
 
 	// Containers, indexing & slicing
 	OpNewList    // R[A] = new list of B elements starting at R[C]
@@ -140,6 +145,7 @@ type CallSite struct {
 	RetBase   uint16
 	RetCount  uint8
 	ArgCount  uint8
+	ArgNames  []string // non-nil only when named arguments are present
 	RawExpr   *ast.CallExpr
 	ConstData any
 }
@@ -164,7 +170,8 @@ type Program struct {
 	Code       []Inst
 	Positions  []token.LnColPos
 	Consts     []Value
-	Keys       []string // static key table (for Input fallback & InputProjection)
+	ConstLists [][]Value // immutable hoisted constant list literals
+	Keys       []string  // static key table (for Input fallback & InputProjection)
 	SliceSpecs []SliceSpec
 	CallSites  []CallSite
 	Builtins   []*FunctionSpec
@@ -174,6 +181,19 @@ type Program struct {
 	InputKeys []string // static set of external input keys referenced
 }
 
+// KeyIndex returns the static slot index in Program.Keys for name, if present.
+func (p *Program) KeyIndex(name string) (uint16, bool) {
+	if p == nil {
+		return 0, false
+	}
+	for i, k := range p.Keys {
+		if k == name {
+			return uint16(i), true
+		}
+	}
+	return 0, false
+}
+
 // CallFrame is a 24-byte pointer-free activation record (Go GC noscan).
 type CallFrame struct {
 	FnID      uint32 // 4B
@@ -181,6 +201,7 @@ type CallFrame struct {
 	Base      uint32 // 4B — register window offset in vm.regs
 	RetBase   uint32 // 4B — destination offset in caller frame
 	SavedHigh uint32 // 4B — high-water mark to clear on frame exit
-	RetCount  uint16 // 2B
-	Flags     uint16 // 2B
+	IterBase  uint16 // 2B — iterator window offset in vm.iters
+	RetCount  uint8  // 1B
+	Flags     uint8  // 1B
 }

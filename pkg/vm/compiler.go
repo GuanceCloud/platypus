@@ -40,11 +40,12 @@ func CompileAST(name string, stmts ast.Stmts, opts CompileOptions) (*Program, er
 			Profile:          opts.Profile,
 			CompatFloatIntEq: opts.CompatFloatIntEq,
 		},
-		reg:        opts.Registry,
-		constIndex: make(map[constKey]uint16),
-		keyIndex:   make(map[string]uint16),
-		builtinIDs: make(map[string]uint16),
-		inputSet:   make(map[string]struct{}),
+		reg:          opts.Registry,
+		maybeUnbound: make(map[uint16]bool),
+		constIndex:   make(map[constKey]uint16),
+		keyIndex:     make(map[string]uint16),
+		builtinIDs:   make(map[string]uint16),
+		inputSet:     make(map[string]struct{}),
 	}
 
 	c.pushScope(false) // top-level scope
@@ -53,6 +54,10 @@ func CompileAST(name string, stmts ast.Stmts, opts CompileOptions) (*Program, er
 		return nil, err
 	}
 	c.emit(EncodeABC(OpHalt, 0, 0, 0, 0), token.InvalidLnColPos)
+
+	if len(c.prog.Code) > math.MaxUint16+1 {
+		return nil, c.compileErr(token.InvalidLnColPos, "bytecode length limit exceeded: %d", len(c.prog.Code))
+	}
 
 	c.prog.Functions = []FunctionProto{
 		{
@@ -77,15 +82,18 @@ func CompileAST(name string, stmts ast.Stmts, opts CompileOptions) (*Program, er
 }
 
 type constKey struct {
-	kind Kind
-	bits uint64
-	str  string
+	kind  Kind
+	bits  uint64
+	str   string
+	ref   uint32
+	flags uint8
 }
 
 type lexicalScope struct {
-	vars    map[string]uint16
-	varList []uint16
-	isLoop  bool
+	vars          map[string]uint16
+	varList       []uint16
+	prevLocalHigh uint16
+	isLoop        bool
 }
 
 type loopContext struct {
@@ -98,10 +106,12 @@ type compiler struct {
 	prog *Program
 	reg  *FunctionRegistry
 
-	scopes     []lexicalScope
-	localNames []string
-	nextReg    uint16
-	maxRegs    uint16
+	scopes       []lexicalScope
+	localNames   []string
+	maybeUnbound map[uint16]bool
+	localHigh    uint16
+	nextReg      uint16
+	maxRegs      uint16
 
 	nextIter uint16
 	maxIters uint16
@@ -120,19 +130,22 @@ func (c *compiler) compileErr(pos token.LnColPos, format string, args ...any) er
 
 func (c *compiler) pushScope(isLoop bool) {
 	c.scopes = append(c.scopes, lexicalScope{
-		vars:   make(map[string]uint16),
-		isLoop: isLoop,
+		vars:          make(map[string]uint16),
+		prevLocalHigh: c.localHigh,
+		isLoop:        isLoop,
 	})
 }
 
 func (c *compiler) popScope(emitClear bool, pos token.LnColPos) {
 	idx := len(c.scopes) - 1
 	sc := c.scopes[idx]
-	if emitClear {
-		for _, slot := range sc.varList {
+	for _, slot := range sc.varList {
+		if emitClear {
 			c.emit(EncodeABC(OpLoadUnbound, slot, 0, 0, 0), pos)
 		}
+		delete(c.maybeUnbound, slot)
 	}
+	c.localHigh = sc.prevLocalHigh
 	c.scopes = c.scopes[:idx]
 }
 
@@ -146,22 +159,40 @@ func (c *compiler) emitClearToDepth(targetDepth int, pos token.LnColPos) {
 	}
 }
 
-func (c *compiler) allocReg() uint16 {
+func (c *compiler) allocReg(pos token.LnColPos) (uint16, error) {
+	if int(c.nextReg) >= int(NoReg) {
+		return 0, c.compileErr(pos, "register limit exceeded (max %d)", int(NoReg))
+	}
 	r := c.nextReg
 	c.nextReg++
 	if c.nextReg > c.maxRegs {
 		c.maxRegs = c.nextReg
 	}
-	return r
+	return r, nil
 }
 
-func (c *compiler) allocBlockRegs(n uint16) uint16 {
+func (c *compiler) allocBlockRegs(n int, pos token.LnColPos) (uint16, error) {
+	if n < 0 || int(c.nextReg)+n > int(NoReg) {
+		return 0, c.compileErr(pos, "register limit exceeded (max %d)", int(NoReg))
+	}
 	base := c.nextReg
-	c.nextReg += n
+	c.nextReg += uint16(n)
 	if c.nextReg > c.maxRegs {
 		c.maxRegs = c.nextReg
 	}
-	return base
+	return base, nil
+}
+
+// restoreTemp rewinds nextReg to saved while never rewinding below any live
+// local variable slot in active scopes.
+func (c *compiler) restoreTemp(saved uint16) {
+	floor := saved
+	if c.localHigh > floor {
+		floor = c.localHigh
+	}
+	if c.nextReg > floor {
+		c.nextReg = floor
+	}
 }
 
 func (c *compiler) resolveVar(name string) (uint16, bool) {
@@ -179,50 +210,74 @@ func (c *compiler) resolveVar(name string) (uint16, bool) {
 // declareOrResolveVar implements Stack.Set semantics: if name exists in any
 // active enclosing scope, reuse its slot; otherwise allocate a new slot in the
 // innermost block scope.
-func (c *compiler) declareOrResolveVar(name string) uint16 {
+func (c *compiler) declareOrResolveVar(name string, pos token.LnColPos) (uint16, error) {
 	if c.prog.Profile == ProfilePipelineV1 && name == "_" {
 		name = "message"
 	}
 	for i := len(c.scopes) - 1; i >= 0; i-- {
 		if slot, ok := c.scopes[i].vars[name]; ok {
-			return slot
+			return slot, nil
 		}
 	}
-	slot := c.allocReg()
+	slot, err := c.allocReg(pos)
+	if err != nil {
+		return 0, err
+	}
 	cur := &c.scopes[len(c.scopes)-1]
 	cur.vars[name] = slot
 	cur.varList = append(cur.varList, slot)
-	// Keep localNames aligned up to slot index.
-	for len(c.localNames) <= int(slot) {
-		c.localNames = append(c.localNames, "")
+	if slot+1 > c.localHigh {
+		c.localHigh = slot + 1
 	}
-	c.localNames[slot] = name
-	return slot
+	// Record only top-level scope names in LocalNames so cleared block-local
+	// shadowed slots cannot hide active top-level variables in VM.LocalValue.
+	if len(c.scopes) == 1 {
+		for len(c.localNames) <= int(slot) {
+			c.localNames = append(c.localNames, "")
+		}
+		c.localNames[slot] = name
+	}
+	return slot, nil
 }
 
-func (c *compiler) internConst(v Value) uint16 {
-	k := constKey{kind: v.Kind, bits: v.Bits, str: v.Str}
+func (c *compiler) internConst(v Value, pos token.LnColPos) (uint16, error) {
+	k := constKey{kind: v.Kind, bits: v.Bits, str: v.Str, ref: v.Ref, flags: v.Flags}
 	if idx, ok := c.constIndex[k]; ok {
-		return idx
+		return idx, nil
+	}
+	if len(c.prog.Consts) > math.MaxUint16 {
+		return 0, c.compileErr(pos, "constant pool limit exceeded")
 	}
 	idx := uint16(len(c.prog.Consts))
 	c.prog.Consts = append(c.prog.Consts, v)
 	c.constIndex[k] = idx
-	return idx
+	return idx, nil
 }
 
-func (c *compiler) internKey(name string) uint16 {
+func (c *compiler) internConstList(vals []Value, pos token.LnColPos) (uint16, error) {
+	if len(c.prog.ConstLists) > math.MaxUint16 {
+		return 0, c.compileErr(pos, "constant list pool limit exceeded")
+	}
+	idx := uint16(len(c.prog.ConstLists))
+	c.prog.ConstLists = append(c.prog.ConstLists, vals)
+	return idx, nil
+}
+
+func (c *compiler) internKey(name string, pos token.LnColPos) (uint16, error) {
 	if c.prog.Profile == ProfilePipelineV1 && name == "_" {
 		name = "message"
 	}
 	if idx, ok := c.keyIndex[name]; ok {
-		return idx
+		return idx, nil
+	}
+	if len(c.prog.Keys) > math.MaxUint16 {
+		return 0, c.compileErr(pos, "key table limit exceeded")
 	}
 	idx := uint16(len(c.prog.Keys))
 	c.prog.Keys = append(c.prog.Keys, name)
 	c.keyIndex[name] = idx
 	c.inputSet[name] = struct{}{}
-	return idx
+	return idx, nil
 }
 
 func (c *compiler) internBuiltin(name string, pos token.LnColPos) (uint16, *FunctionSpec, error) {
@@ -232,6 +287,9 @@ func (c *compiler) internBuiltin(name string, pos token.LnColPos) (uint16, *Func
 	spec, ok := c.reg.Lookup(name)
 	if !ok {
 		return 0, nil, c.compileErr(pos, "unsupported func: `%s`", name)
+	}
+	if len(c.prog.Builtins) > math.MaxUint16 {
+		return 0, nil, c.compileErr(pos, "builtin table limit exceeded")
 	}
 	id := uint16(len(c.prog.Builtins))
 	c.prog.Builtins = append(c.prog.Builtins, spec)
@@ -247,8 +305,109 @@ func (c *compiler) emit(inst Inst, pos token.LnColPos) int {
 	return pc
 }
 
-func (c *compiler) patchJump(pc int, target int) {
+func (c *compiler) patchJump(pc int, target int, pos token.LnColPos) error {
+	if target < 0 || target > math.MaxUint16 {
+		return c.compileErr(pos, "jump target out of range: %d", target)
+	}
 	c.prog.Code[pc] = c.prog.Code[pc].SetC(uint16(target))
+	return nil
+}
+
+func unwrapParens(node *ast.Node) *ast.Node {
+	for node != nil && node.NodeType == ast.TypeParenExpr {
+		node = node.ParenExpr().Param
+	}
+	return node
+}
+
+func tryEvalConstScalar(node *ast.Node) (Value, bool) {
+	node = unwrapParens(node)
+	if node == nil {
+		return Value{}, false
+	}
+	switch node.NodeType {
+	case ast.TypeIntegerLiteral:
+		return IntValue(node.IntegerLiteral().Val), true
+	case ast.TypeFloatLiteral:
+		return FloatValue(node.FloatLiteral().Val), true
+	case ast.TypeStringLiteral:
+		return StringValue(node.StringLiteral().Val), true
+	case ast.TypeBoolLiteral:
+		return BoolValue(node.BoolLiteral().Val), true
+	case ast.TypeNilLiteral:
+		return NilValue(), true
+	case ast.TypeUnaryExpr:
+		ue := node.UnaryExpr()
+		inner, ok := tryEvalConstScalar(ue.RHS)
+		if !ok {
+			return Value{}, false
+		}
+		switch ue.Op {
+		case ast.SUB:
+			switch inner.Kind {
+			case KindInt:
+				return IntValue(-inner.Int()), true
+			case KindFloat:
+				return FloatValue(-inner.Float()), true
+			case KindBool:
+				if inner.Bool() {
+					return IntValue(-1), true
+				}
+				return IntValue(0), true
+			}
+		case ast.ADD:
+			switch inner.Kind {
+			case KindInt, KindFloat:
+				return inner, true
+			case KindBool:
+				if inner.Bool() {
+					return IntValue(1), true
+				}
+				return IntValue(0), true
+			}
+		}
+	}
+	return Value{}, false
+}
+
+func isConstList(ll *ast.ListLiteral, allowNested bool) bool {
+	if ll == nil {
+		return false
+	}
+	for _, elem := range ll.List {
+		if _, ok := tryEvalConstScalar(elem); ok {
+			continue
+		}
+		if allowNested {
+			unwrapped := unwrapParens(elem)
+			if unwrapped != nil && unwrapped.NodeType == ast.TypeListLiteral && isConstList(unwrapped.ListLiteral(), true) {
+				continue
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func (c *compiler) materializeConstList(ll *ast.ListLiteral, allowNested bool, pos token.LnColPos) (uint16, error) {
+	vals := make([]Value, 0, len(ll.List))
+	for _, elem := range ll.List {
+		if sv, ok := tryEvalConstScalar(elem); ok {
+			vals = append(vals, sv)
+			continue
+		}
+		if allowNested {
+			unwrapped := unwrapParens(elem)
+			nestedID, err := c.materializeConstList(unwrapped.ListLiteral(), true, unwrapped.StartPos())
+			if err != nil {
+				return 0, err
+			}
+			vals = append(vals, ConstListRefValue(uint32(nestedID)+1))
+			continue
+		}
+		return 0, c.compileErr(pos, "non-constant element in constant list")
+	}
+	return c.internConstList(vals, pos)
 }
 
 func (c *compiler) compileStmts(stmts ast.Stmts) error {
@@ -265,9 +424,6 @@ func (c *compiler) compileStmt(node *ast.Node) error {
 		return nil
 	}
 	savedTemp := c.nextReg
-	// Only reclaim temporary registers above declared locals when no new locals
-	// were introduced by this statement.
-	localsBefore := len(c.scopes[len(c.scopes)-1].varList)
 
 	var err error
 	switch node.NodeType {
@@ -291,13 +447,14 @@ func (c *compiler) compileStmt(node *ast.Node) error {
 		err = c.compileCall(node.CallExpr(), NoReg, 0)
 	default:
 		// Expression statement (evaluate for side effects, discard result).
-		dst := c.allocReg()
+		dst, allocErr := c.allocReg(node.StartPos())
+		if allocErr != nil {
+			return allocErr
+		}
 		err = c.compileExpr(node, dst)
 	}
 
-	if len(c.scopes[len(c.scopes)-1].varList) == localsBefore && c.nextReg > savedTemp {
-		c.nextReg = savedTemp
-	}
+	c.restoreTemp(savedTemp)
 	return err
 }
 
@@ -318,7 +475,9 @@ func (c *compiler) compileIfElse(stmt *ast.IfelseStmt) error {
 			c.popScope(true, branch.Block.RBracePos)
 		}
 		endJumps = append(endJumps, c.emit(EncodeABC(OpJump, 0, 0, 0, 0), branch.Start))
-		c.patchJump(jumpFalsePC, len(c.prog.Code))
+		if err := c.patchJump(jumpFalsePC, len(c.prog.Code), branch.Start); err != nil {
+			return err
+		}
 	}
 
 	if stmt.Else != nil {
@@ -331,7 +490,9 @@ func (c *compiler) compileIfElse(stmt *ast.IfelseStmt) error {
 
 	endPC := len(c.prog.Code)
 	for _, jpc := range endJumps {
-		c.patchJump(jpc, endPC)
+		if err := c.patchJump(jpc, endPC, stmt.ElsePos); err != nil {
+			return err
+		}
 	}
 	c.popScope(true, stmt.ElsePos)
 	return nil
@@ -347,12 +508,36 @@ func (c *compiler) compileFor(stmt *ast.ForStmt) error {
 		}
 	}
 
+	// Pre-declare identifiers assigned in stmt.Loop within the loop scope (marked
+	// maybeUnbound) so they are visible to stmt.Cond and stmt.Body on subsequent
+	// iterations, matching legacy runtime v1/v2 dynamic loop-scope semantics.
+	if stmt.Loop != nil && stmt.Loop.NodeType == ast.TypeAssignmentExpr {
+		ae := stmt.Loop.AssignmentExpr()
+		if ae.Op == ast.EQ || c.prog.Profile == ProfilePipelineV1 {
+			for _, lhs := range ae.LHS {
+				if lhs != nil && lhs.NodeType == ast.TypeIdentifier {
+					if _, existed := c.resolveVar(lhs.Identifier().Name); !existed {
+						slot, err := c.declareOrResolveVar(lhs.Identifier().Name, lhs.StartPos())
+						if err != nil {
+							return err
+						}
+						c.maybeUnbound[slot] = true
+						c.emit(EncodeABC(OpLoadUnbound, slot, 0, 0, 0), stmt.ForPos)
+					}
+				}
+			}
+		}
+	}
+
 	c.loops = append(c.loops, loopContext{scopeDepth: loopScopeDepth})
 
 	condPC := len(c.prog.Code)
+	if condPC > math.MaxUint16 {
+		return c.compileErr(stmt.ForPos, "jump target out of range: %d", condPC)
+	}
 	c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 0), stmt.ForPos)
 
-	var exitJumpPC = -1
+	exitJumpPC := -1
 	if stmt.Cond != nil {
 		var err error
 		exitJumpPC, err = c.compileCondJumpFalse(stmt.Cond)
@@ -380,16 +565,22 @@ func (c *compiler) compileFor(stmt *ast.ForStmt) error {
 	endPC := len(c.prog.Code)
 
 	if exitJumpPC >= 0 {
-		c.patchJump(exitJumpPC, endPC)
+		if err := c.patchJump(exitJumpPC, endPC, stmt.ForPos); err != nil {
+			return err
+		}
 	}
 
 	loop := c.loops[len(c.loops)-1]
 	c.loops = c.loops[:len(c.loops)-1]
 	for _, bpc := range loop.breaks {
-		c.patchJump(bpc, endPC)
+		if err := c.patchJump(bpc, endPC, stmt.ForPos); err != nil {
+			return err
+		}
 	}
 	for _, cpc := range loop.continues {
-		c.patchJump(cpc, postPC)
+		if err := c.patchJump(cpc, postPC, stmt.ForPos); err != nil {
+			return err
+		}
 	}
 
 	c.popScope(true, stmt.ForPos)
@@ -404,11 +595,31 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 		return c.compileErr(stmt.ForPos, "for-in loop variable must be an identifier")
 	}
 
-	iterReg := c.allocReg()
-	if err := c.compileExpr(stmt.Iter, iterReg); err != nil {
+	iterReg, err := c.allocReg(stmt.ForPos)
+	if err != nil {
 		return err
 	}
+	iterNode := unwrapParens(stmt.Iter)
+	if iterNode != nil && iterNode.NodeType == ast.TypeListLiteral && isConstList(iterNode.ListLiteral(), false) {
+		// Hoist flat scalar constant list so for-in avoids per-execution heap list allocation.
+		listID, mErr := c.materializeConstList(iterNode.ListLiteral(), false, iterNode.StartPos())
+		if mErr != nil {
+			return mErr
+		}
+		constIdx, iErr := c.internConst(ConstListRefValue(uint32(listID)+1), iterNode.StartPos())
+		if iErr != nil {
+			return iErr
+		}
+		c.emit(EncodeABC(OpLoadConst, iterReg, constIdx, 0, 0), iterNode.StartPos())
+	} else {
+		if err := c.compileExpr(stmt.Iter, iterReg); err != nil {
+			return err
+		}
+	}
 
+	if int(c.nextIter) >= math.MaxUint16 {
+		return c.compileErr(stmt.ForPos, "iterator nesting limit exceeded")
+	}
 	iterSlot := c.nextIter
 	c.nextIter++
 	if c.nextIter > c.maxIters {
@@ -417,10 +628,16 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 
 	c.emit(EncodeABC(OpForIterNew, iterSlot, iterReg, 0, 0), stmt.InPos)
 
-	varSlot := c.declareOrResolveVar(stmt.Varb.Identifier().Name)
+	varSlot, err := c.declareOrResolveVar(stmt.Varb.Identifier().Name, stmt.Varb.StartPos())
+	if err != nil {
+		return err
+	}
 	c.loops = append(c.loops, loopContext{scopeDepth: loopScopeDepth})
 
 	loopPC := len(c.prog.Code)
+	if loopPC > math.MaxUint16 {
+		return c.compileErr(stmt.ForPos, "jump target out of range: %d", loopPC)
+	}
 	c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 0), stmt.ForPos)
 	nextPC := c.emit(EncodeABC(OpForIterNxt, iterSlot, varSlot, 0, 0), stmt.ForPos)
 
@@ -434,15 +651,21 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 
 	c.emit(EncodeABC(OpJump, 0, 0, uint16(loopPC), 0), stmt.ForPos)
 	endPC := len(c.prog.Code)
-	c.patchJump(nextPC, endPC)
+	if err := c.patchJump(nextPC, endPC, stmt.ForPos); err != nil {
+		return err
+	}
 
 	loop := c.loops[len(c.loops)-1]
 	c.loops = c.loops[:len(c.loops)-1]
 	for _, bpc := range loop.breaks {
-		c.patchJump(bpc, endPC)
+		if err := c.patchJump(bpc, endPC, stmt.ForPos); err != nil {
+			return err
+		}
 	}
 	for _, cpc := range loop.continues {
-		c.patchJump(cpc, loopPC)
+		if err := c.patchJump(cpc, loopPC, stmt.ForPos); err != nil {
+			return err
+		}
 	}
 
 	c.nextIter--
@@ -494,16 +717,17 @@ func (c *compiler) compileCondJumpFalse(cond *ast.Node) (int, error) {
 		}
 		if fusedOp != OpNop {
 			saved := c.nextReg
-			lReg, err := c.compileExprToReg(ce.LHS)
+			allowConstList := ce.Op == ast.EQEQ || ce.Op == ast.NEQ
+			lReg, err := c.compileOperandToReg(ce.LHS, allowConstList)
 			if err != nil {
 				return 0, err
 			}
-			rReg, err := c.compileExprToReg(ce.RHS)
+			rReg, err := c.compileOperandToReg(ce.RHS, allowConstList)
 			if err != nil {
 				return 0, err
 			}
 			jpc := c.emit(EncodeABC(fusedOp, lReg, rReg, 0, 0), ce.OpPos)
-			c.nextReg = saved
+			c.restoreTemp(saved)
 			return jpc, nil
 		}
 	}
@@ -514,32 +738,74 @@ func (c *compiler) compileCondJumpFalse(cond *ast.Node) (int, error) {
 		return 0, err
 	}
 	jpc := c.emit(EncodeABC(OpJumpIfFalse, condReg, 0, 0, 0), cond.StartPos())
-	c.nextReg = saved
+	c.restoreTemp(saved)
 	return jpc, nil
 }
 
 // compileExprToReg avoids an extra OpMove when node is an already-bound local var.
 func (c *compiler) compileExprToReg(node *ast.Node) (uint16, error) {
 	if node != nil && node.NodeType == ast.TypeIdentifier {
-		if slot, ok := c.resolveVar(node.Identifier().Name); ok {
+		if slot, ok := c.resolveVar(node.Identifier().Name); ok && !c.maybeUnbound[slot] {
 			return slot, nil
 		}
 	}
-	dst := c.allocReg()
+	pos := token.InvalidLnColPos
+	if node != nil {
+		pos = node.StartPos()
+	}
+	dst, err := c.allocReg(pos)
+	if err != nil {
+		return 0, err
+	}
 	if err := c.compileExpr(node, dst); err != nil {
 		return 0, err
 	}
 	return dst, nil
 }
 
+// compileOperandToReg compiles a read-only comparison operand, optionally
+// hoisting constant list literals to Program.ConstLists without heap allocation.
+func (c *compiler) compileOperandToReg(node *ast.Node, allowConstList bool) (uint16, error) {
+	if allowConstList {
+		unwrapped := unwrapParens(node)
+		if unwrapped != nil && unwrapped.NodeType == ast.TypeListLiteral && isConstList(unwrapped.ListLiteral(), true) {
+			listID, err := c.materializeConstList(unwrapped.ListLiteral(), true, unwrapped.StartPos())
+			if err != nil {
+				return 0, err
+			}
+			constIdx, err := c.internConst(ConstListRefValue(uint32(listID)+1), unwrapped.StartPos())
+			if err != nil {
+				return 0, err
+			}
+			dst, err := c.allocReg(unwrapped.StartPos())
+			if err != nil {
+				return 0, err
+			}
+			c.emit(EncodeABC(OpLoadConst, dst, constIdx, 0, 0), unwrapped.StartPos())
+			return dst, nil
+		}
+	}
+	return c.compileExprToReg(node)
+}
+
 func (c *compiler) compileAssignment(expr *ast.AssignmentExpr, dst uint16) error {
-	// Multi-return unpacking: a, b = fn(...)
+	if len(expr.LHS) == 0 || len(expr.RHS) == 0 {
+		return c.compileErr(expr.OpPos, "invalid empty assignment")
+	}
+
+	// Multi-return unpacking / multi-assignment: a, b = fn(...) or a, b = 1, 2
 	if len(expr.LHS) > 1 {
 		if expr.Op != ast.EQ {
 			return c.compileErr(expr.OpPos, "multi-assignment only supports '='")
 		}
 		if len(expr.RHS) == 1 && expr.RHS[0].NodeType == ast.TypeCallExpr {
-			retBase := c.allocBlockRegs(uint16(len(expr.LHS)))
+			if len(expr.LHS) > math.MaxUint8 {
+				return c.compileErr(expr.OpPos, "too many assignment targets: %d (max %d)", len(expr.LHS), math.MaxUint8)
+			}
+			retBase, err := c.allocBlockRegs(len(expr.LHS), expr.OpPos)
+			if err != nil {
+				return err
+			}
 			if err := c.compileCall(expr.RHS[0].CallExpr(), retBase, uint8(len(expr.LHS))); err != nil {
 				return err
 			}
@@ -547,7 +813,10 @@ func (c *compiler) compileAssignment(expr *ast.AssignmentExpr, dst uint16) error
 				if lhs.NodeType != ast.TypeIdentifier {
 					return c.compileErr(lhs.StartPos(), "multi-assignment target must be an identifier")
 				}
-				slot := c.declareOrResolveVar(lhs.Identifier().Name)
+				slot, err := c.declareOrResolveVar(lhs.Identifier().Name, lhs.StartPos())
+				if err != nil {
+					return err
+				}
 				c.emit(EncodeABC(OpMove, slot, retBase+uint16(i), 0, 0), expr.OpPos)
 			}
 			if dst != NoReg {
@@ -558,7 +827,10 @@ func (c *compiler) compileAssignment(expr *ast.AssignmentExpr, dst uint16) error
 		if len(expr.LHS) != len(expr.RHS) {
 			return c.compileErr(expr.OpPos, "assignment count mismatch: %d = %d", len(expr.LHS), len(expr.RHS))
 		}
-		tmpBase := c.allocBlockRegs(uint16(len(expr.RHS)))
+		tmpBase, err := c.allocBlockRegs(len(expr.RHS), expr.OpPos)
+		if err != nil {
+			return err
+		}
 		for i, rhs := range expr.RHS {
 			if err := c.compileExpr(rhs, tmpBase+uint16(i)); err != nil {
 				return err
@@ -568,10 +840,17 @@ func (c *compiler) compileAssignment(expr *ast.AssignmentExpr, dst uint16) error
 			if lhs.NodeType != ast.TypeIdentifier {
 				return c.compileErr(lhs.StartPos(), "multi-assignment target must be an identifier")
 			}
-			slot := c.declareOrResolveVar(lhs.Identifier().Name)
+			slot, err := c.declareOrResolveVar(lhs.Identifier().Name, lhs.StartPos())
+			if err != nil {
+				return err
+			}
 			c.emit(EncodeABC(OpMove, slot, tmpBase+uint16(i), 0, 0), expr.OpPos)
 		}
 		return nil
+	}
+
+	if len(expr.RHS) != 1 {
+		return c.compileErr(expr.OpPos, "assignment count mismatch: %d = %d", len(expr.LHS), len(expr.RHS))
 	}
 
 	lhs := expr.LHS[0]
@@ -600,11 +879,20 @@ func (c *compiler) compileAssignment(expr *ast.AssignmentExpr, dst uint16) error
 			}
 			return nil
 		}
-		tmp := c.allocReg()
+		tmp, err := c.allocReg(expr.OpPos)
+		if err != nil {
+			return err
+		}
 		if err := c.compileExpr(rhs, tmp); err != nil {
 			return err
 		}
-		slot := c.declareOrResolveVar(name)
+		if c.localHigh <= tmp {
+			c.nextReg = tmp
+		}
+		slot, err := c.declareOrResolveVar(name, lhs.StartPos())
+		if err != nil {
+			return err
+		}
 		if slot != tmp {
 			c.emit(EncodeABC(OpMove, slot, tmp, 0, 0), expr.OpPos)
 		}
@@ -615,19 +903,84 @@ func (c *compiler) compileAssignment(expr *ast.AssignmentExpr, dst uint16) error
 	}
 
 	// Compound assignment: x += rhs, x -= rhs, ...
+	arithOp, err := compoundAssignOp(expr.Op)
+	if err != nil {
+		return c.compileErr(expr.OpPos, "%s", err.Error())
+	}
+
 	slot, declared := c.resolveVar(name)
-	if !declared {
-		if c.prog.Profile == ProfilePipelineV1 {
-			// Pipeline v1 semantics: compound assignment on undeclared var is a silent no-op.
+	if !declared || c.maybeUnbound[slot] {
+		if c.prog.Profile != ProfilePipelineV1 {
+			if !declared {
+				return c.compileErr(lhs.StartPos(), "key not found: %s", name)
+			}
+			// Arbiter v2 maybeUnbound slot (e.g. declared in for-loop post stmt):
+			// evaluate RHS first, require LHS bound at runtime, then compute.
+			rhsReg, rErr := c.allocReg(expr.OpPos)
+			if rErr != nil {
+				return rErr
+			}
+			if err := c.compileExpr(rhs, rhsReg); err != nil {
+				return err
+			}
+			c.emit(EncodeABC(OpRequireBound, slot, 0, 0, 0), lhs.StartPos())
+			c.emit(EncodeABC(arithOp, slot, slot, rhsReg, 0), expr.OpPos)
 			if dst != NoReg {
-				c.emit(EncodeABC(OpLoadNil, dst, 0, 0, 0), expr.OpPos)
+				c.emit(EncodeABC(OpMove, dst, slot, 0, 0), expr.OpPos)
 			}
 			return nil
 		}
-		return c.compileErr(lhs.StartPos(), "key not found: %s", name)
+
+		// Pipeline v1 semantics: always evaluate RHS first; then probe local slot
+		// or Input. If found, compute and store to local scope; if missing, no-op.
+		rhsReg, rErr := c.allocReg(expr.OpPos)
+		if rErr != nil {
+			return rErr
+		}
+		if err := c.compileExpr(rhs, rhsReg); err != nil {
+			return err
+		}
+		if !declared {
+			slot, err = c.declareOrResolveVar(name, lhs.StartPos())
+			if err != nil {
+				return err
+			}
+			c.maybeUnbound[slot] = true
+			// Clear any stale temporary value that may have occupied this register
+			// slot earlier in the function before probing it.
+			c.emit(EncodeABC(OpLoadUnbound, slot, 0, 0, 0), lhs.StartPos())
+		}
+		keyID, err := c.internKey(name, lhs.StartPos())
+		if err != nil {
+			return err
+		}
+		lReg, err := c.allocReg(expr.OpPos)
+		if err != nil {
+			return err
+		}
+		// Aux=1 leaves lReg as KindUnbound when key is absent from both local and Input.
+		c.emit(EncodeABC(OpLoadVarOrInput, slot, keyID, lReg, 1), lhs.StartPos())
+		jSkip := c.emit(EncodeABC(OpJumpIfUnbound, lReg, 0, 0, 0), expr.OpPos)
+		c.emit(EncodeABC(arithOp, slot, lReg, rhsReg, 0), expr.OpPos)
+		if dst != NoReg {
+			c.emit(EncodeABC(OpMove, dst, slot, 0, 0), expr.OpPos)
+			jEnd := c.emit(EncodeABC(OpJump, 0, 0, 0, 0), expr.OpPos)
+			if err := c.patchJump(jSkip, len(c.prog.Code), expr.OpPos); err != nil {
+				return err
+			}
+			c.emit(EncodeABC(OpLoadNil, dst, 0, 0, 0), expr.OpPos)
+			if err := c.patchJump(jEnd, len(c.prog.Code), expr.OpPos); err != nil {
+				return err
+			}
+		} else {
+			if err := c.patchJump(jSkip, len(c.prog.Code), expr.OpPos); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 
-	// Fast path: x += smallIntLiteral -> single OpAddIntImm instruction!
+	// Fast path for definitely bound local variable: x += smallIntLiteral
 	if expr.Op == ast.ADDEQ && rhs.NodeType == ast.TypeIntegerLiteral {
 		val := rhs.IntegerLiteral().Val
 		if val >= math.MinInt16 && val <= math.MaxInt16 {
@@ -649,77 +1002,89 @@ func (c *compiler) compileAssignment(expr *ast.AssignmentExpr, dst uint16) error
 		}
 	}
 
-	rhsReg := c.allocReg()
+	rhsReg, err := c.allocReg(expr.OpPos)
+	if err != nil {
+		return err
+	}
 	if err := c.compileExpr(rhs, rhsReg); err != nil {
 		return err
 	}
-	var op OpCode
-	switch expr.Op {
-	case ast.ADDEQ:
-		op = OpAdd
-	case ast.SUBEQ:
-		op = OpSub
-	case ast.MULEQ:
-		op = OpMul
-	case ast.DIVEQ:
-		op = OpDiv
-	case ast.MODEQ:
-		op = OpMod
-	default:
-		return c.compileErr(expr.OpPos, "unsupported assignment op %s", expr.Op)
-	}
-	c.emit(EncodeABC(op, slot, slot, rhsReg, 0), expr.OpPos)
+	c.emit(EncodeABC(arithOp, slot, slot, rhsReg, 0), expr.OpPos)
 	if dst != NoReg {
 		c.emit(EncodeABC(OpMove, dst, slot, 0, 0), expr.OpPos)
 	}
 	return nil
 }
 
+func compoundAssignOp(op ast.Op) (OpCode, error) {
+	switch op {
+	case ast.ADDEQ:
+		return OpAdd, nil
+	case ast.SUBEQ:
+		return OpSub, nil
+	case ast.MULEQ:
+		return OpMul, nil
+	case ast.DIVEQ:
+		return OpDiv, nil
+	case ast.MODEQ:
+		return OpMod, nil
+	default:
+		return OpNop, fmt.Errorf("unsupported assignment op %s", op)
+	}
+}
+
 func (c *compiler) compileIndexAssign(idxExpr *ast.IndexExpr, op ast.Op, rhs *ast.Node, pos token.LnColPos, dst uint16) error {
 	if idxExpr.Obj == nil || len(idxExpr.Index) == 0 {
 		return c.compileErr(pos, "invalid index assignment target")
 	}
-	containerReg := c.allocReg()
+	containerReg, err := c.allocReg(idxExpr.Obj.Start)
+	if err != nil {
+		return err
+	}
 	if err := c.compileIdentifier(idxExpr.Obj, containerReg); err != nil {
 		return err
 	}
 	// Traverse intermediate indices to locate final parent container.
 	for i := 0; i < len(idxExpr.Index)-1; i++ {
-		kReg := c.allocReg()
+		kReg, err := c.allocReg(idxExpr.LBracket[i])
+		if err != nil {
+			return err
+		}
 		if err := c.compileExpr(idxExpr.Index[i], kReg); err != nil {
 			return err
 		}
 		c.emit(EncodeABC(OpIndexGet, containerReg, containerReg, kReg, 0), idxExpr.LBracket[i])
 	}
-	lastKeyReg := c.allocReg()
+	lastKeyReg, err := c.allocReg(idxExpr.LBracket[len(idxExpr.Index)-1])
+	if err != nil {
+		return err
+	}
 	if err := c.compileExpr(idxExpr.Index[len(idxExpr.Index)-1], lastKeyReg); err != nil {
 		return err
 	}
-	valReg := c.allocReg()
+	valReg, err := c.allocReg(pos)
+	if err != nil {
+		return err
+	}
 	if op == ast.EQ {
 		if err := c.compileExpr(rhs, valReg); err != nil {
 			return err
 		}
 	} else {
-		curReg := c.allocReg()
+		curReg, err := c.allocReg(pos)
+		if err != nil {
+			return err
+		}
 		c.emit(EncodeABC(OpIndexGet, curReg, containerReg, lastKeyReg, 0), pos)
-		rhsReg := c.allocReg()
+		rhsReg, err := c.allocReg(pos)
+		if err != nil {
+			return err
+		}
 		if err := c.compileExpr(rhs, rhsReg); err != nil {
 			return err
 		}
-		var arith OpCode
-		switch op {
-		case ast.ADDEQ:
-			arith = OpAdd
-		case ast.SUBEQ:
-			arith = OpSub
-		case ast.MULEQ:
-			arith = OpMul
-		case ast.DIVEQ:
-			arith = OpDiv
-		case ast.MODEQ:
-			arith = OpMod
-		default:
+		arith, err := compoundAssignOp(op)
+		if err != nil {
 			return c.compileErr(pos, "unsupported index assign op %s", op)
 		}
 		c.emit(EncodeABC(arith, valReg, curReg, rhsReg, 0), pos)
@@ -733,6 +1098,17 @@ func (c *compiler) compileIndexAssign(idxExpr *ast.IndexExpr, op ast.Op, rhs *as
 
 func (c *compiler) compileIdentifier(id *ast.Identifier, dst uint16) error {
 	if slot, ok := c.resolveVar(id.Name); ok {
+		if c.maybeUnbound[slot] {
+			if c.prog.Profile == ProfilePipelineV1 {
+				keyID, err := c.internKey(id.Name, id.Start)
+				if err != nil {
+					return err
+				}
+				c.emit(EncodeABC(OpLoadVarOrInput, slot, keyID, dst, 0), id.Start)
+				return nil
+			}
+			c.emit(EncodeABC(OpRequireBound, slot, 0, 0, 0), id.Start)
+		}
 		if dst != slot {
 			c.emit(EncodeABC(OpMove, dst, slot, 0, 0), id.Start)
 		}
@@ -741,7 +1117,10 @@ func (c *compiler) compileIdentifier(id *ast.Identifier, dst uint16) error {
 
 	// Undeclared identifier: Pipeline v1 looks up Input then Nil; Arbiter v2 errors.
 	if c.prog.Profile == ProfilePipelineV1 {
-		keyID := c.internKey(id.Name)
+		keyID, err := c.internKey(id.Name, id.Start)
+		if err != nil {
+			return err
+		}
 		// Using NoReg as slot signals direct Input lookup.
 		c.emit(EncodeABC(OpLoadVarOrInput, NoReg, keyID, dst, 0), id.Start)
 		return nil
@@ -761,20 +1140,29 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 		if lit.Val >= math.MinInt32 && lit.Val <= math.MaxInt32 {
 			c.emit(EncodeABx(OpLoadIntImm, dst, uint32(int32(lit.Val)), 0), lit.Start)
 		} else {
-			k := c.internConst(IntValue(lit.Val))
+			k, err := c.internConst(IntValue(lit.Val), lit.Start)
+			if err != nil {
+				return err
+			}
 			c.emit(EncodeABC(OpLoadConst, dst, k, 0, 0), lit.Start)
 		}
 		return nil
 
 	case ast.TypeFloatLiteral:
 		lit := node.FloatLiteral()
-		k := c.internConst(FloatValue(lit.Val))
+		k, err := c.internConst(FloatValue(lit.Val), lit.Start)
+		if err != nil {
+			return err
+		}
 		c.emit(EncodeABC(OpLoadConst, dst, k, 0, 0), lit.Start)
 		return nil
 
 	case ast.TypeStringLiteral:
 		lit := node.StringLiteral()
-		k := c.internConst(StringValue(lit.Val))
+		k, err := c.internConst(StringValue(lit.Val), lit.Start)
+		if err != nil {
+			return err
+		}
 		c.emit(EncodeABC(OpLoadConst, dst, k, 0, 0), lit.Start)
 		return nil
 
@@ -831,7 +1219,7 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 					return err
 				}
 				c.emit(EncodeABC(OpAddIntImm, dst, lReg, uint16(int16(val)), 0), ae.OpPos)
-				c.nextReg = saved
+				c.restoreTemp(saved)
 				return nil
 			}
 		}
@@ -859,52 +1247,74 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 			return c.compileErr(ae.OpPos, "unsupported arithmetic op: %s", ae.Op)
 		}
 		c.emit(EncodeABC(op, dst, lReg, rReg, 0), ae.OpPos)
-		c.nextReg = saved
+		c.restoreTemp(saved)
 		return nil
 
 	case ast.TypeConditionalExpr:
 		ce := node.ConditionalExpr()
-		// Short-circuit && and ||
+		// Short-circuit && and || with strict bool operand checks and temp
+		// isolation so self-referential assignments (`x = (x == 1) && (x > 0)`)
+		// never clobber dst before evaluating RHS.
 		if ce.Op == ast.AND {
-			if err := c.compileExpr(ce.LHS, dst); err != nil {
+			saved := c.nextReg
+			tmp, err := c.allocReg(ce.OpPos)
+			if err != nil {
 				return err
 			}
-			jFalse := c.emit(EncodeABC(OpJumpIfFalse, dst, 0, 0, 0), ce.OpPos)
-			if err := c.compileExpr(ce.RHS, dst); err != nil {
+			if err := c.compileExpr(ce.LHS, tmp); err != nil {
 				return err
 			}
+			jFalse := c.emit(EncodeABC(OpJumpIfBoolFalse, tmp, 0, 0, 0), ce.OpPos)
+			if err := c.compileExpr(ce.RHS, tmp); err != nil {
+				return err
+			}
+			c.emit(EncodeABC(OpRequireBool, tmp, 0, 0, 0), ce.OpPos)
+			c.emit(EncodeABC(OpMove, dst, tmp, 0, 0), ce.OpPos)
 			jEnd := c.emit(EncodeABC(OpJump, 0, 0, 0, 0), ce.OpPos)
-			c.patchJump(jFalse, len(c.prog.Code))
+			if err := c.patchJump(jFalse, len(c.prog.Code), ce.OpPos); err != nil {
+				return err
+			}
 			c.emit(EncodeABC(OpLoadBool, dst, 0, 0, 0), ce.OpPos)
-			c.patchJump(jEnd, len(c.prog.Code))
-			// Normalize final result to bool (matching Platypus AND semantics).
-			c.emit(EncodeABC(OpNot, dst, dst, 0, 0), ce.OpPos)
-			c.emit(EncodeABC(OpNot, dst, dst, 0, 0), ce.OpPos)
+			if err := c.patchJump(jEnd, len(c.prog.Code), ce.OpPos); err != nil {
+				return err
+			}
+			c.restoreTemp(saved)
 			return nil
 		}
 		if ce.Op == ast.OR {
-			if err := c.compileExpr(ce.LHS, dst); err != nil {
+			saved := c.nextReg
+			tmp, err := c.allocReg(ce.OpPos)
+			if err != nil {
 				return err
 			}
-			jTrue := c.emit(EncodeABC(OpJumpIfTrue, dst, 0, 0, 0), ce.OpPos)
-			if err := c.compileExpr(ce.RHS, dst); err != nil {
+			if err := c.compileExpr(ce.LHS, tmp); err != nil {
 				return err
 			}
+			jTrue := c.emit(EncodeABC(OpJumpIfBoolTrue, tmp, 0, 0, 1), ce.OpPos)
+			if err := c.compileExpr(ce.RHS, tmp); err != nil {
+				return err
+			}
+			c.emit(EncodeABC(OpRequireBool, tmp, 0, 0, 1), ce.OpPos)
+			c.emit(EncodeABC(OpMove, dst, tmp, 0, 0), ce.OpPos)
 			jEnd := c.emit(EncodeABC(OpJump, 0, 0, 0, 0), ce.OpPos)
-			c.patchJump(jTrue, len(c.prog.Code))
+			if err := c.patchJump(jTrue, len(c.prog.Code), ce.OpPos); err != nil {
+				return err
+			}
 			c.emit(EncodeABC(OpLoadBool, dst, 1, 0, 0), ce.OpPos)
-			c.patchJump(jEnd, len(c.prog.Code))
-			c.emit(EncodeABC(OpNot, dst, dst, 0, 0), ce.OpPos)
-			c.emit(EncodeABC(OpNot, dst, dst, 0, 0), ce.OpPos)
+			if err := c.patchJump(jEnd, len(c.prog.Code), ce.OpPos); err != nil {
+				return err
+			}
+			c.restoreTemp(saved)
 			return nil
 		}
 
 		saved := c.nextReg
-		lReg, err := c.compileExprToReg(ce.LHS)
+		allowConstList := ce.Op == ast.EQEQ || ce.Op == ast.NEQ
+		lReg, err := c.compileOperandToReg(ce.LHS, allowConstList)
 		if err != nil {
 			return err
 		}
-		rReg, err := c.compileExprToReg(ce.RHS)
+		rReg, err := c.compileOperandToReg(ce.RHS, allowConstList)
 		if err != nil {
 			return err
 		}
@@ -926,12 +1336,26 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 			return c.compileErr(ce.OpPos, "unsupported conditional op: %s", ce.Op)
 		}
 		c.emit(EncodeABC(op, dst, lReg, rReg, 0), ce.OpPos)
-		c.nextReg = saved
+		c.restoreTemp(saved)
 		return nil
 
 	case ast.TypeInExpr:
 		ie := node.InExpr()
 		saved := c.nextReg
+		rhsNode := unwrapParens(ie.RHS)
+		if rhsNode != nil && rhsNode.NodeType == ast.TypeListLiteral && isConstList(rhsNode.ListLiteral(), true) {
+			lReg, err := c.compileExprToReg(ie.LHS)
+			if err != nil {
+				return err
+			}
+			listID, err := c.materializeConstList(rhsNode.ListLiteral(), true, rhsNode.StartPos())
+			if err != nil {
+				return err
+			}
+			c.emit(EncodeABC(OpInConstList, dst, lReg, listID, 0), ie.OpPos)
+			c.restoreTemp(saved)
+			return nil
+		}
 		lReg, err := c.compileExprToReg(ie.LHS)
 		if err != nil {
 			return err
@@ -941,27 +1365,39 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 			return err
 		}
 		c.emit(EncodeABC(OpIn, dst, lReg, rReg, 0), ie.OpPos)
-		c.nextReg = saved
+		c.restoreTemp(saved)
 		return nil
 
 	case ast.TypeListLiteral:
 		ll := node.ListLiteral()
+		if len(ll.List) > math.MaxUint16 {
+			return c.compileErr(ll.LBracket, "list literal too large: %d", len(ll.List))
+		}
 		saved := c.nextReg
-		base := c.allocBlockRegs(uint16(len(ll.List)))
+		base, err := c.allocBlockRegs(len(ll.List), ll.LBracket)
+		if err != nil {
+			return err
+		}
 		for i, elem := range ll.List {
 			if err := c.compileExpr(elem, base+uint16(i)); err != nil {
 				return err
 			}
 		}
 		c.emit(EncodeABC(OpNewList, dst, uint16(len(ll.List)), base, 0), ll.LBracket)
-		c.nextReg = saved
+		c.restoreTemp(saved)
 		return nil
 
 	case ast.TypeMapLiteral:
 		ml := node.MapLiteral()
-		saved := c.nextReg
 		n := len(ml.KeyValeList)
-		base := c.allocBlockRegs(uint16(n * 2))
+		if n > math.MaxUint16 {
+			return c.compileErr(ml.LBrace, "map literal too large: %d", n)
+		}
+		saved := c.nextReg
+		base, err := c.allocBlockRegs(n*2, ml.LBrace)
+		if err != nil {
+			return err
+		}
 		for i, kv := range ml.KeyValeList {
 			if err := c.compileExpr(kv[0], base+uint16(i*2)); err != nil {
 				return err
@@ -971,7 +1407,7 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 			}
 		}
 		c.emit(EncodeABC(OpNewMap, dst, uint16(n), base, 0), ml.LBrace)
-		c.nextReg = saved
+		c.restoreTemp(saved)
 		return nil
 
 	case ast.TypeIndexExpr:
@@ -980,18 +1416,34 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 			c.emit(EncodeABC(OpLoadNil, dst, 0, 0, 0), node.StartPos())
 			return nil
 		}
+		if len(ie.Index) == 0 {
+			return c.compileIdentifier(ie.Obj, dst)
+		}
+		// Evaluate container into a fresh temp register and write into dst only on
+		// the final OpIndexGet so self-referential assignments (`i = a[i]`,
+		// `k = m[k]`, `i = a[i][i]`) never clobber dst before reading index exprs.
 		saved := c.nextReg
-		if err := c.compileIdentifier(ie.Obj, dst); err != nil {
+		curReg, err := c.allocReg(ie.Obj.Start)
+		if err != nil {
+			return err
+		}
+		if err := c.compileIdentifier(ie.Obj, curReg); err != nil {
 			return err
 		}
 		for i, idxNode := range ie.Index {
-			kReg := c.allocReg()
-			if err := c.compileExpr(idxNode, kReg); err != nil {
+			idxSaved := c.nextReg
+			kReg, err := c.compileExprToReg(idxNode)
+			if err != nil {
 				return err
 			}
-			c.emit(EncodeABC(OpIndexGet, dst, dst, kReg, 0), ie.LBracket[i])
+			target := curReg
+			if i == len(ie.Index)-1 {
+				target = dst
+			}
+			c.emit(EncodeABC(OpIndexGet, target, curReg, kReg, 0), ie.LBracket[i])
+			c.restoreTemp(idxSaved)
 		}
-		c.nextReg = saved
+		c.restoreTemp(saved)
 		return nil
 
 	case ast.TypeSliceExpr:
@@ -1020,10 +1472,13 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 				return err
 			}
 		}
+		if len(c.prog.SliceSpecs) > math.MaxUint16 {
+			return c.compileErr(se.LBracket, "slice spec limit exceeded")
+		}
 		specID := uint16(len(c.prog.SliceSpecs))
 		c.prog.SliceSpecs = append(c.prog.SliceSpecs, spec)
 		c.emit(EncodeABC(OpSlice, dst, objReg, specID, 0), se.LBracket)
-		c.nextReg = saved
+		c.restoreTemp(saved)
 		return nil
 
 	case ast.TypeAssignmentExpr:
@@ -1054,6 +1509,9 @@ func (c *compiler) compileCall(expr *ast.CallExpr, retBase uint16, retCount uint
 	}
 
 	argc := len(expr.Param)
+	if argc > math.MaxUint8 {
+		return c.compileErr(expr.NamePos, "func `%s` has too many args: %d (max %d)", expr.Name, argc, math.MaxUint8)
+	}
 	if argc < int(spec.MinArgs) {
 		return c.compileErr(expr.NamePos, "func `%s` expects at least %d args, got %d", expr.Name, spec.MinArgs, argc)
 	}
@@ -1062,13 +1520,36 @@ func (c *compiler) compileCall(expr *ast.CallExpr, retBase uint16, retCount uint
 	}
 
 	saved := c.nextReg
-	argBase := c.allocBlockRegs(uint16(argc))
+	argBase, err := c.allocBlockRegs(argc, expr.NamePos)
+	if err != nil {
+		return err
+	}
+	var argNames []string
 	for i, arg := range expr.Param {
+		if arg != nil && arg.NodeType == ast.TypeAssignmentExpr {
+			// Named argument (`f(a=1)`): compile only the value expression into the
+			// argument register without allocating a local variable in caller scope.
+			ae := arg.AssignmentExpr()
+			if ae.Op != ast.EQ || len(ae.LHS) != 1 || len(ae.RHS) != 1 || ae.LHS[0].NodeType != ast.TypeIdentifier {
+				return c.compileErr(ae.OpPos, "invalid named argument in call to `%s`", expr.Name)
+			}
+			if argNames == nil {
+				argNames = make([]string, argc)
+			}
+			argNames[i] = ae.LHS[0].Identifier().Name
+			if err := c.compileExpr(ae.RHS[0], argBase+uint16(i)); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := c.compileExpr(arg, argBase+uint16(i)); err != nil {
 			return err
 		}
 	}
 
+	if len(c.prog.CallSites) > math.MaxUint16 {
+		return c.compileErr(expr.NamePos, "call site limit exceeded")
+	}
 	siteID := uint16(len(c.prog.CallSites))
 	c.prog.CallSites = append(c.prog.CallSites, CallSite{
 		Name:     expr.Name,
@@ -1076,10 +1557,11 @@ func (c *compiler) compileCall(expr *ast.CallExpr, retBase uint16, retCount uint
 		RetBase:  retBase,
 		RetCount: retCount,
 		ArgCount: uint8(argc),
+		ArgNames: argNames,
 		RawExpr:  expr,
 	})
 
 	c.emit(EncodeABC(OpCallBuiltin, argBase, builtinID, siteID, uint8(argc)), expr.NamePos)
-	c.nextReg = saved
+	c.restoreTemp(saved)
 	return nil
 }
