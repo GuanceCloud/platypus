@@ -26,6 +26,18 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func parseAndCheckRD(t *testing.T, src string) (ast.Stmts, error) {
+	t.Helper()
+	want, err := ParsePipeline("", src)
+	got, rdErr := ParsePipelineRD("", src)
+	if err != nil {
+		assert.Error(t, rdErr, "RD parser accepted %q", src)
+	} else if assert.NoError(t, rdErr, "RD parser rejected %q", src) {
+		assert.Equal(t, want, got, "AST mismatch for %q", src)
+	}
+	return want, err
+}
+
 func TestExprSeparation(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -374,7 +386,7 @@ func TestExprSeparation(t *testing.T) {
 	// for idx := len(cases) - 1; idx >= 0; idx-- {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			Stmts, err := ParsePipeline("", tc.in)
+			Stmts, err := parseAndCheckRD(t, tc.in)
 
 			if !tc.fail {
 				assert.Equal(t, err, nil)
@@ -576,7 +588,7 @@ func TestParserFor(t *testing.T) {
 	// for idx := len(cases) - 1; idx >= 0; idx-- {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			Stmts, err := ParsePipeline("", tc.in)
+			Stmts, err := parseAndCheckRD(t, tc.in)
 
 			if !tc.fail {
 				assert.Nil(t, err)
@@ -1628,7 +1640,7 @@ multiline-string
 	// for idx := len(cases) - 1; idx >= 0; idx-- {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			Stmts, err := ParsePipeline("", tc.in)
+			Stmts, err := parseAndCheckRD(t, tc.in)
 
 			if !tc.fail {
 				assert.Nil(t, err)
@@ -1745,7 +1757,7 @@ func(a, b, c)[func(a, b, c):b]
 	}
 
 	for _, v := range cases {
-		stmts, err := ParsePipeline("", v)
+		stmts, err := parseAndCheckRD(t, v)
 		if err != nil {
 			t.Fatal(err)
 		}

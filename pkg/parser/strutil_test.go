@@ -157,3 +157,20 @@ string"""`,
 		})
 	}
 }
+
+func TestUnquoteMultilineDelimiters(t *testing.T) {
+	for _, input := range []string{`"""'''`, `'''"""`, `"''''"`, "abcdef", "'''\xff'''"} {
+		if _, err := UnquoteMultiline(input); err != ErrSyntax {
+			t.Errorf("UnquoteMultiline(%q) returned %v, want ErrSyntax", input, err)
+		}
+	}
+
+	const body = "中\n\\n'''\n文"
+	allocs := testing.AllocsPerRun(100, func() {
+		got, err := UnquoteMultiline(`"""` + body + `"""`)
+		if err != nil || got != body {
+			t.Fatalf("got %q, %v", got, err)
+		}
+	})
+	assert.Zero(t, allocs)
+}

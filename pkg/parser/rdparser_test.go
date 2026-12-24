@@ -11,13 +11,13 @@ import (
 	"testing"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
+	"github.com/GuanceCloud/platypus/pkg/token"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 // assertStmtsIsomorphic recursively compares two AST statement lists for exact
-// structural, semantic, and token-position isomorphism (ignoring only legacy
-// goyacc's lookahead-position quirk on ForStmt.ForPos and AttrExpr.Start).
+// structural, semantic, and token-position isomorphism.
 func assertStmtsIsomorphic(t *testing.T, path string, want, got ast.Stmts) {
 	t.Helper()
 	require.Equal(t, len(want), len(got), "%s: statement count mismatch", path)
@@ -71,6 +71,7 @@ func assertNodeIsomorphic(t *testing.T, path string, want, got *ast.Node) {
 		assertNodeIsomorphic(t, path+".Param", wp.Param, gp.Param)
 	case ast.TypeAttrExpr:
 		wa, ga := want.AttrExpr(), got.AttrExpr()
+		assert.Equal(t, wa.Start, ga.Start, path+".Start")
 		assertNodeIsomorphic(t, path+".Obj", wa.Obj, ga.Obj)
 		assertNodeIsomorphic(t, path+".Attr", wa.Attr, ga.Attr)
 	case ast.TypeIndexExpr:
@@ -150,6 +151,7 @@ func assertNodeIsomorphic(t *testing.T, path string, want, got *ast.Node) {
 		assertBlockIsomorphic(t, path+".Else", wi.Else, gi.Else)
 	case ast.TypeForStmt:
 		wf, gf := want.ForStmt(), got.ForStmt()
+		assert.Equal(t, wf.ForPos, gf.ForPos, path+".ForPos")
 		assertNodeIsomorphic(t, path+".Init", wf.Init, gf.Init)
 		assertNodeIsomorphic(t, path+".Cond", wf.Cond, gf.Cond)
 		assertNodeIsomorphic(t, path+".Loop", wf.Loop, gf.Loop)
@@ -184,6 +186,10 @@ func TestRDParserIsomorphicToGoyacc(t *testing.T) {
 		name string
 		src  string
 	}{
+		{"escaped_bytes", `x = "\x41\u4e2d\000\U0001f600"`},
+		{"multiline_quotes", `a = """中'''文"""
+b = '''a"""b'''`},
+		{"mixed_case_keywords", `IF TRUE { 值 = FaLsE } ElSe { 值 = NuLl }`},
 		{"empty_and_comments", "\n\n# comment only\n   \n"},
 		{"semicolons_only", ";;;\n;\n"},
 		{"literals_and_unary_fold", "a = -42\nb = +3.14\nc = !false\nd = nil\ne = null\nf = 'hello'\ng = \"\"\"multi\nline\"\"\""},
@@ -226,6 +232,10 @@ default_time(time)
 		name string
 		src  string
 	}{
+		{"invalid_utf8", "x = '\xff'"},
+		{"invalid_utf8_multiline", "x = '''\xff'''"},
+		{"mismatched_triple_quotes", `x = """'''`},
+		{"unmatched_bracket", "x = 1]"},
 		{"div_by_zero", "x = 1 / 0"},
 		{"mod_by_zero", "x = 1 % 0"},
 		{"invalid_slice_float", "x = a[1.5:2]"},
@@ -317,4 +327,38 @@ func BenchmarkParseRDPratt(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func TestParserPoolCleanup(t *testing.T) {
+	// Test the pre-Put reset directly. sync.Pool may discard a value at any time.
+	const src = "a = 1\nb = f(a)"
+	errs := ParseErrors{{Query: src}}
+	yacc := newParser(src)
+	yacc.InjectItem(START_STMTS)
+	yacc.yyParser.Parse(yacc)
+	require.Len(t, yacc.parseResult, 2)
+	yacc.errs = errs
+	yacc.resetForPool()
+	assert.Equal(t, token.InvalidLnColPos, yacc.posCache.LnCol(0))
+	assert.Equal(t, parser{posCache: yacc.posCache}, *yacc)
+
+	rd := rdParser{lex: *Lex(src), errs: errs}
+	rd.posCache.Reset(src)
+	rd.nextTokenRaw(&rd.cur)
+	rd.peekToken()
+	rd.resetForPool()
+	assert.Equal(t, token.InvalidLnColPos, rd.posCache.LnCol(0))
+	assert.Equal(t, rdParser{posCache: rd.posCache}, rd)
+}
+
+func TestExpressionStartPositions(t *testing.T) {
+	stmts, err := parseAndCheckRD(t, "  .[0].key in values")
+	require.NoError(t, err)
+	require.Len(t, stmts, 1)
+	want := token.LnColPos{Pos: 3, Ln: 1, Col: 4}
+	assert.Equal(t, want, stmts[0].StartPos())
+	attr := stmts[0].InExpr().LHS
+	assert.Equal(t, want, attr.StartPos())
+	assert.Equal(t, want, attr.AttrExpr().Obj.StartPos())
+	assert.Equal(t, token.InvalidLnColPos, ast.WrapIndexExpr(&ast.IndexExpr{}).StartPos())
 }

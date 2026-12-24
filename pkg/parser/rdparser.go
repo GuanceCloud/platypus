@@ -64,7 +64,7 @@ type rdParser struct {
 	minABI  LanguageABI
 	fnDepth int
 
-	// 2-token lookahead buffer (cur + peek).
+	// Scan directly into these slots to avoid allocating an Item per token.
 	cur     Item
 	peek    Item
 	hasPeek bool
@@ -117,15 +117,10 @@ func ParsePipelineWithOptions(name, input string, opts ParseOptions) ParseResult
 		p = &rdParser{}
 	}
 	defer func() {
-		p.errs = p.errs[:0]
-		p.lex = Lexer{}
-		p.hasPeek = false
-		p.fnDepth = 0
+		p.resetForPool()
 		rdParserPool.Put(p)
 	}()
 
-	p.errs = p.errs[:0]
-	p.hasPeek = false
 	p.langABI = abi
 	p.minABI = LanguageABILegacy
 	p.fnDepth = 0
@@ -133,8 +128,8 @@ func ParsePipelineWithOptions(name, input string, opts ParseOptions) ParseResult
 		input: input,
 		state: lexStatements,
 	}
-	p.posCache = *plToken.NewPosCache(input)
-	p.cur = p.nextTokenRaw()
+	p.posCache.Reset(input)
+	p.nextTokenRaw(&p.cur)
 
 	stmts := p.parseTopLevel()
 	if len(p.errs) > 0 {
@@ -157,10 +152,14 @@ func (p *rdParser) markWave1() {
 	}
 }
 
-func (p *rdParser) nextTokenRaw() Item {
-	var it Item
+func (p *rdParser) resetForPool() {
+	p.posCache.Release()
+	*p = rdParser{posCache: p.posCache}
+}
+
+func (p *rdParser) nextTokenRaw(it *Item) {
 	for {
-		p.lex.NextItem(&it)
+		p.lex.NextItem(it)
 		if it.Typ != COMMENT {
 			break
 		}
@@ -173,7 +172,6 @@ func (p *rdParser) nextTokenRaw() Item {
 		p.addErr(pos, errors.New(it.Val))
 		it.Typ = EOF
 	}
-	return it
 }
 
 func (p *rdParser) advance() Item {
@@ -182,14 +180,14 @@ func (p *rdParser) advance() Item {
 		p.cur = p.peek
 		p.hasPeek = false
 	} else {
-		p.cur = p.nextTokenRaw()
+		p.nextTokenRaw(&p.cur)
 	}
 	return prev
 }
 
 func (p *rdParser) peekToken() Item {
 	if !p.hasPeek {
-		p.peek = p.nextTokenRaw()
+		p.nextTokenRaw(&p.peek)
 		p.hasPeek = true
 	}
 	return p.peek
@@ -1000,7 +998,7 @@ func (p *rdParser) parsePostfix() *ast.Node {
 			// Wave 1 namespace-qualified call: `ns.fn(args...)`.
 			// Plain `obj.field` (no `(` after member ident) remains an unmodified AttrExpr!
 			if p.langABI >= LanguageABIWave1 && node.NodeType == ast.TypeIdentifier && p.peekToken().Typ == ID {
-				dotTk := p.advance()
+				p.advance()
 				memberTk := p.advance()
 				if p.cur.Typ == LEFT_PAREN {
 					p.markWave1()
@@ -1027,26 +1025,17 @@ func (p *rdParser) parsePostfix() *ast.Node {
 					Attr:  memberNode,
 					Start: node.StartPos(),
 				})
-				_ = dotTk
 				continue
 			}
-			dotTk := p.advance()
-			attr := p.parseAttrMember(dotTk)
+			p.advance()
+			attr := p.parseAttrMember()
 			if attr == nil {
 				return nil
-			}
-			startPos := p.posCache.LnCol(dotTk.Pos)
-			if node.NodeType == ast.TypeIndexExpr && node.IndexExpr().Obj == nil {
-				if len(node.IndexExpr().LBracket) > 0 {
-					startPos = node.IndexExpr().LBracket[0]
-				}
-			} else {
-				startPos = node.StartPos()
 			}
 			node = ast.WrapAttrExpr(&ast.AttrExpr{
 				Obj:   node,
 				Attr:  attr,
-				Start: startPos,
+				Start: node.StartPos(),
 			})
 
 		default:
@@ -1058,7 +1047,7 @@ func (p *rdParser) parsePostfix() *ast.Node {
 // parseAttrMember parses the right-hand side of `.` in `a.b` or `a.b[0][1]`,
 // keeping the exact AST shape required by legacy fn_json / fn_delete:
 // AttrExpr{Obj: a, Attr: IndexExpr{Obj: b, Index: [0, 1]}}.
-func (p *rdParser) parseAttrMember(dotTk Item) *ast.Node {
+func (p *rdParser) parseAttrMember() *ast.Node {
 	if p.cur.Typ != ID && p.cur.Typ != QUOTED_STRING {
 		p.addErrAt(p.cur, "unexpected: %s after '.', expected identifier", p.cur.desc())
 		return nil
