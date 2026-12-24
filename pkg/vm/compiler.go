@@ -302,7 +302,7 @@ func (c *compiler) compileStmt(node *ast.Node) error {
 }
 
 func (c *compiler) compileIfElse(stmt *ast.IfelseStmt) error {
-	var endJumps []int
+	endJumps := make([]int, 0, len(stmt.IfList))
 	c.pushScope(false)
 
 	for _, branch := range stmt.IfList {
