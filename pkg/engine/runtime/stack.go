@@ -6,11 +6,13 @@
 package runtime
 
 import (
-	"fmt"
+	"errors"
 
 	"github.com/GuanceCloud/grok"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 )
+
+var errStackNotFound = errors.New("not found")
 
 type Varb struct {
 	Value any
@@ -105,7 +107,7 @@ func (stack *Stack) Get(key string) (*Varb, error) {
 		}
 	}
 
-	return nil, fmt.Errorf("not found")
+	return nil, errStackNotFound
 }
 
 func (stack *Stack) Clear() {

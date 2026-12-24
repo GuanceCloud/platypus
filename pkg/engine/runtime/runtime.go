@@ -448,13 +448,13 @@ func RunUnaryExpr(ctx *Task, expr *ast.UnaryExpr) (any, ast.DType, *errchain.PlE
 				if val {
 					return int64(-1), ast.Int, nil
 				} else {
-					return 0, ast.Int, nil
+					return int64(0), ast.Int, nil
 				}
 			} else {
 				if val {
 					return int64(1), ast.Int, nil
 				} else {
-					return 0, ast.Int, nil
+					return int64(0), ast.Int, nil
 				}
 			}
 		case ast.Float:
@@ -1095,23 +1095,40 @@ func RunSliceExpr(ctx *Task, expr *ast.SliceExpr) (any, ast.DType, *errchain.PlE
 	case ast.String:
 		str := obj.(string)
 		if stepInt > 0 {
-			result := ""
 			if startInt < 0 {
 				startInt = 0
 			}
-			for i := startInt; i < endInt && i < length; i += stepInt {
-				result += string(str[i])
+			if endInt > length {
+				endInt = length
 			}
-			return result, ast.String, nil
+			if startInt >= endInt {
+				return "", ast.String, nil
+			}
+			if stepInt == 1 {
+				return str[startInt:endInt], ast.String, nil
+			}
+			n := (endInt - startInt + stepInt - 1) / stepInt
+			buf := make([]byte, 0, n)
+			for i := startInt; i < endInt; i += stepInt {
+				buf = append(buf, str[i])
+			}
+			return string(buf), ast.String, nil
 		} else {
-			result := ""
 			if startInt > length-1 {
 				startInt = length - 1
 			}
-			for i := startInt; i > endInt && i >= 0; i += stepInt {
-				result += string(str[i])
+			if endInt < -1 {
+				endInt = -1
 			}
-			return result, ast.String, nil
+			if startInt <= endInt {
+				return "", ast.String, nil
+			}
+			n := (startInt - endInt - stepInt - 1) / (-stepInt)
+			buf := make([]byte, 0, n)
+			for i := startInt; i > endInt; i += stepInt {
+				buf = append(buf, str[i])
+			}
+			return string(buf), ast.String, nil
 		}
 	default:
 		list := obj.([]any)
@@ -1122,6 +1139,9 @@ func RunSliceExpr(ctx *Task, expr *ast.SliceExpr) (any, ast.DType, *errchain.PlE
 			if endInt > length {
 				endInt = length
 			}
+			if startInt >= endInt {
+				return []any{}, ast.List, nil
+			}
 			result := make([]any, 0, (endInt-startInt+stepInt-1)/stepInt)
 			for i := startInt; i < endInt; i += stepInt {
 				result = append(result, list[i])
@@ -1131,8 +1151,11 @@ func RunSliceExpr(ctx *Task, expr *ast.SliceExpr) (any, ast.DType, *errchain.PlE
 			if startInt > length-1 {
 				startInt = length - 1
 			}
-			if endInt < 0 {
+			if endInt < -1 {
 				endInt = -1
+			}
+			if startInt <= endInt {
+				return []any{}, ast.List, nil
 			}
 			result := make([]any, 0, (startInt-endInt-stepInt-1)/(-stepInt))
 			for i := startInt; i > endInt; i += stepInt {
@@ -1160,14 +1183,26 @@ func condOp(lhs, rhs any, lhsT, rhsT ast.DType, op ast.Op) (any, ast.DType, erro
 			default:
 				return false, ast.Bool, nil
 			}
+			if lhsT == ast.Int && rhsT == ast.Int {
+				if l, okL := lhs.(int64); okL {
+					if r, okR := rhs.(int64); okR {
+						return l == r, ast.Bool, nil
+					}
+				}
+			}
 			dtype := typePromotion(lhsT, rhsT)
 			if dtype == ast.Float {
 				return cast.ToFloat64(lhs) == cast.ToFloat64(rhs), ast.Bool, nil
 			}
-			return cast.ToFloat64(lhs) == cast.ToFloat64(rhs), ast.Bool, nil
+			return cast.ToInt64(lhs) == cast.ToInt64(rhs), ast.Bool, nil
 		case ast.String:
 			if rhsT != ast.String {
 				return false, ast.Bool, nil
+			}
+			if l, okL := lhs.(string); okL {
+				if r, okR := rhs.(string); okR {
+					return l == r, ast.Bool, nil
+				}
 			}
 			return cast.ToString(lhs) == cast.ToString(rhs), ast.Bool, nil
 		case ast.Nil:
@@ -1187,14 +1222,26 @@ func condOp(lhs, rhs any, lhsT, rhsT ast.DType, op ast.Op) (any, ast.DType, erro
 			default:
 				return true, ast.Bool, nil
 			}
+			if lhsT == ast.Int && rhsT == ast.Int {
+				if l, okL := lhs.(int64); okL {
+					if r, okR := rhs.(int64); okR {
+						return l != r, ast.Bool, nil
+					}
+				}
+			}
 			dtype := typePromotion(lhsT, rhsT)
 			if dtype == ast.Float {
 				return cast.ToFloat64(lhs) != cast.ToFloat64(rhs), ast.Bool, nil
 			}
-			return cast.ToFloat64(lhs) != cast.ToFloat64(rhs), ast.Bool, nil
+			return cast.ToInt64(lhs) != cast.ToInt64(rhs), ast.Bool, nil
 		case ast.String:
 			if rhsT != ast.String {
 				return true, ast.Bool, nil
+			}
+			if l, okL := lhs.(string); okL {
+				if r, okR := rhs.(string); okR {
+					return l != r, ast.Bool, nil
+				}
 			}
 			return cast.ToString(lhs) != cast.ToString(rhs), ast.Bool, nil
 		case ast.Nil:
@@ -1227,29 +1274,57 @@ func condOp(lhs, rhs any, lhsT, rhsT ast.DType, op ast.Op) (any, ast.DType, erro
 		}
 
 	case ast.LT:
+		if lhsT == ast.Int && rhsT == ast.Int {
+			if l, okL := lhs.(int64); okL {
+				if r, okR := rhs.(int64); okR {
+					return l < r, ast.Bool, nil
+				}
+			}
+		}
 		dtype := typePromotion(lhsT, rhsT)
 		if dtype == ast.Float {
 			return cast.ToFloat64(lhs) < cast.ToFloat64(rhs), ast.Bool, nil
 		}
-		return cast.ToInt(lhs) < cast.ToInt(rhs), ast.Bool, nil
+		return cast.ToInt64(lhs) < cast.ToInt64(rhs), ast.Bool, nil
 	case ast.LTE:
+		if lhsT == ast.Int && rhsT == ast.Int {
+			if l, okL := lhs.(int64); okL {
+				if r, okR := rhs.(int64); okR {
+					return l <= r, ast.Bool, nil
+				}
+			}
+		}
 		dtype := typePromotion(lhsT, rhsT)
 		if dtype == ast.Float {
 			return cast.ToFloat64(lhs) <= cast.ToFloat64(rhs), ast.Bool, nil
 		}
-		return cast.ToInt(lhs) <= cast.ToInt(rhs), ast.Bool, nil
+		return cast.ToInt64(lhs) <= cast.ToInt64(rhs), ast.Bool, nil
 	case ast.GT:
+		if lhsT == ast.Int && rhsT == ast.Int {
+			if l, okL := lhs.(int64); okL {
+				if r, okR := rhs.(int64); okR {
+					return l > r, ast.Bool, nil
+				}
+			}
+		}
 		dtype := typePromotion(lhsT, rhsT)
 		if dtype == ast.Float {
 			return cast.ToFloat64(lhs) > cast.ToFloat64(rhs), ast.Bool, nil
 		}
-		return cast.ToInt(lhs) > cast.ToInt(rhs), ast.Bool, nil
+		return cast.ToInt64(lhs) > cast.ToInt64(rhs), ast.Bool, nil
 	case ast.GTE:
+		if lhsT == ast.Int && rhsT == ast.Int {
+			if l, okL := lhs.(int64); okL {
+				if r, okR := rhs.(int64); okR {
+					return l >= r, ast.Bool, nil
+				}
+			}
+		}
 		dtype := typePromotion(lhsT, rhsT)
 		if dtype == ast.Float {
 			return cast.ToFloat64(lhs) >= cast.ToFloat64(rhs), ast.Bool, nil
 		}
-		return cast.ToInt(lhs) >= cast.ToInt(rhs), ast.Bool, nil
+		return cast.ToInt64(lhs) >= cast.ToInt64(rhs), ast.Bool, nil
 	default:
 		return nil, ast.Invalid, fmt.Errorf("op error")
 	}

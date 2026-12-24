@@ -1143,24 +1143,44 @@ func RunSliceExpr(ctx *Task, expr *ast.SliceExpr) *errchain.PlError {
 	case ast.String:
 		str := obj.V.(string)
 		if stepInt > 0 {
-			result := ""
 			if startInt < 0 {
 				startInt = 0
 			}
-			for i := startInt; i < endInt && i < length; i += stepInt {
-				result += string(str[i])
+			if endInt > length {
+				endInt = length
 			}
-			ctx.Regs.ReturnAppend(V{result, ast.String})
+			if startInt >= endInt {
+				ctx.Regs.ReturnAppend(V{"", ast.String})
+				return nil
+			}
+			if stepInt == 1 {
+				ctx.Regs.ReturnAppend(V{str[startInt:endInt], ast.String})
+				return nil
+			}
+			n := (endInt - startInt + stepInt - 1) / stepInt
+			buf := make([]byte, 0, n)
+			for i := startInt; i < endInt; i += stepInt {
+				buf = append(buf, str[i])
+			}
+			ctx.Regs.ReturnAppend(V{string(buf), ast.String})
 			return nil
 		} else {
-			result := ""
 			if startInt > length-1 {
 				startInt = length - 1
 			}
-			for i := startInt; i > endInt && i >= 0; i += stepInt {
-				result += string(str[i])
+			if endInt < -1 {
+				endInt = -1
 			}
-			ctx.Regs.ReturnAppend(V{result, ast.String})
+			if startInt <= endInt {
+				ctx.Regs.ReturnAppend(V{"", ast.String})
+				return nil
+			}
+			n := (startInt - endInt - stepInt - 1) / (-stepInt)
+			buf := make([]byte, 0, n)
+			for i := startInt; i > endInt; i += stepInt {
+				buf = append(buf, str[i])
+			}
+			ctx.Regs.ReturnAppend(V{string(buf), ast.String})
 			return nil
 		}
 	default:
@@ -1172,6 +1192,10 @@ func RunSliceExpr(ctx *Task, expr *ast.SliceExpr) *errchain.PlError {
 			if endInt > length {
 				endInt = length
 			}
+			if startInt >= endInt {
+				ctx.Regs.ReturnAppend(V{[]any{}, ast.List})
+				return nil
+			}
 			result := make([]any, 0, (endInt-startInt+stepInt-1)/stepInt)
 			for i := startInt; i < endInt; i += stepInt {
 				result = append(result, list[i])
@@ -1182,8 +1206,12 @@ func RunSliceExpr(ctx *Task, expr *ast.SliceExpr) *errchain.PlError {
 			if startInt > length-1 {
 				startInt = length - 1
 			}
-			if endInt < 0 {
+			if endInt < -1 {
 				endInt = -1
+			}
+			if startInt <= endInt {
+				ctx.Regs.ReturnAppend(V{[]any{}, ast.List})
+				return nil
 			}
 			result := make([]any, 0, (startInt-endInt-stepInt-1)/(-stepInt))
 			for i := startInt; i > endInt; i += stepInt {
@@ -1212,14 +1240,26 @@ func condOp(lhs, rhs V, op ast.Op) (any, ast.DType, error) {
 			default:
 				return false, ast.Bool, nil
 			}
+			if lhs.T == ast.Int && rhs.T == ast.Int {
+				if l, okL := lhs.V.(int64); okL {
+					if r, okR := rhs.V.(int64); okR {
+						return l == r, ast.Bool, nil
+					}
+				}
+			}
 			dtype := typePromotion(lhs.T, rhs.T)
 			if dtype == ast.Float {
 				return cast.ToFloat64(lhs.V) == cast.ToFloat64(rhs.V), ast.Bool, nil
 			}
-			return cast.ToFloat64(lhs.V) == cast.ToFloat64(rhs.V), ast.Bool, nil
+			return cast.ToInt64(lhs.V) == cast.ToInt64(rhs.V), ast.Bool, nil
 		case ast.String:
 			if rhs.T != ast.String {
 				return false, ast.Bool, nil
+			}
+			if l, okL := lhs.V.(string); okL {
+				if r, okR := rhs.V.(string); okR {
+					return l == r, ast.Bool, nil
+				}
 			}
 			return cast.ToString(lhs.V) == cast.ToString(rhs.V), ast.Bool, nil
 		case ast.Nil:
@@ -1239,14 +1279,26 @@ func condOp(lhs, rhs V, op ast.Op) (any, ast.DType, error) {
 			default:
 				return true, ast.Bool, nil
 			}
+			if lhs.T == ast.Int && rhs.T == ast.Int {
+				if l, okL := lhs.V.(int64); okL {
+					if r, okR := rhs.V.(int64); okR {
+						return l != r, ast.Bool, nil
+					}
+				}
+			}
 			dtype := typePromotion(lhs.T, rhs.T)
 			if dtype == ast.Float {
 				return cast.ToFloat64(lhs.V) != cast.ToFloat64(rhs.V), ast.Bool, nil
 			}
-			return cast.ToFloat64(lhs.V) != cast.ToFloat64(rhs.V), ast.Bool, nil
+			return cast.ToInt64(lhs.V) != cast.ToInt64(rhs.V), ast.Bool, nil
 		case ast.String:
 			if rhs.T != ast.String {
 				return true, ast.Bool, nil
+			}
+			if l, okL := lhs.V.(string); okL {
+				if r, okR := rhs.V.(string); okR {
+					return l != r, ast.Bool, nil
+				}
 			}
 			return cast.ToString(lhs.V) != cast.ToString(rhs.V), ast.Bool, nil
 		case ast.Nil:
@@ -1279,29 +1331,57 @@ func condOp(lhs, rhs V, op ast.Op) (any, ast.DType, error) {
 		}
 
 	case ast.LT:
+		if lhs.T == ast.Int && rhs.T == ast.Int {
+			if l, okL := lhs.V.(int64); okL {
+				if r, okR := rhs.V.(int64); okR {
+					return l < r, ast.Bool, nil
+				}
+			}
+		}
 		dtype := typePromotion(lhs.T, rhs.T)
 		if dtype == ast.Float {
 			return cast.ToFloat64(lhs.V) < cast.ToFloat64(rhs.V), ast.Bool, nil
 		}
-		return cast.ToInt(lhs.V) < cast.ToInt(rhs.V), ast.Bool, nil
+		return cast.ToInt64(lhs.V) < cast.ToInt64(rhs.V), ast.Bool, nil
 	case ast.LTE:
+		if lhs.T == ast.Int && rhs.T == ast.Int {
+			if l, okL := lhs.V.(int64); okL {
+				if r, okR := rhs.V.(int64); okR {
+					return l <= r, ast.Bool, nil
+				}
+			}
+		}
 		dtype := typePromotion(lhs.T, rhs.T)
 		if dtype == ast.Float {
 			return cast.ToFloat64(lhs.V) <= cast.ToFloat64(rhs.V), ast.Bool, nil
 		}
-		return cast.ToInt(lhs.V) <= cast.ToInt(rhs.V), ast.Bool, nil
+		return cast.ToInt64(lhs.V) <= cast.ToInt64(rhs.V), ast.Bool, nil
 	case ast.GT:
+		if lhs.T == ast.Int && rhs.T == ast.Int {
+			if l, okL := lhs.V.(int64); okL {
+				if r, okR := rhs.V.(int64); okR {
+					return l > r, ast.Bool, nil
+				}
+			}
+		}
 		dtype := typePromotion(lhs.T, rhs.T)
 		if dtype == ast.Float {
 			return cast.ToFloat64(lhs.V) > cast.ToFloat64(rhs.V), ast.Bool, nil
 		}
-		return cast.ToInt(lhs.V) > cast.ToInt(rhs.V), ast.Bool, nil
+		return cast.ToInt64(lhs.V) > cast.ToInt64(rhs.V), ast.Bool, nil
 	case ast.GTE:
+		if lhs.T == ast.Int && rhs.T == ast.Int {
+			if l, okL := lhs.V.(int64); okL {
+				if r, okR := rhs.V.(int64); okR {
+					return l >= r, ast.Bool, nil
+				}
+			}
+		}
 		dtype := typePromotion(lhs.T, rhs.T)
 		if dtype == ast.Float {
 			return cast.ToFloat64(lhs.V) >= cast.ToFloat64(rhs.V), ast.Bool, nil
 		}
-		return cast.ToInt(lhs.V) >= cast.ToInt(rhs.V), ast.Bool, nil
+		return cast.ToInt64(lhs.V) >= cast.ToInt64(rhs.V), ast.Bool, nil
 	default:
 		return nil, ast.Invalid, fmt.Errorf("op error")
 	}

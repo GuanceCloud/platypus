@@ -26,8 +26,10 @@ type Task struct {
 
 	Regs PlReg
 
-	stackHeader *Stack
-	stackCur    *Stack
+	stackHeader    *Stack
+	stackCur       *Stack
+	stackFree      *Stack
+	stackFreeCount int
 
 	funcCall  map[string]FuncCall
 	funcCheck map[string]FuncCheck
@@ -55,6 +57,14 @@ var (
 	ErrNilKey           = errors.New("key is nil")
 	ErrKeyNotComparable = errors.New("key is not comparable")
 	ErrKeyExists        = errors.New("key exists")
+
+	errKeyNotFound = errors.New("key not found")
+	errNilValue    = errors.New("nil")
+)
+
+const (
+	maxCachedStacks    = 16
+	maxCachedStackVars = 64
 )
 
 func (ctx *Task) PValue(k string) (any, bool) {
@@ -91,8 +101,13 @@ func InitCtx(ctx *Task, input Input, script *Script, signal Signal) *Task {
 }
 
 func InitCtxForCheck(ctx *Task, script *Script, checkFn map[string]FuncCheck) *Task {
-	ctx.stackHeader = &Stack{
-		Data: map[string]*Varb{},
+	if ctx.stackHeader == nil {
+		ctx.stackHeader = &Stack{
+			Data: make(map[string]*Varb, 8),
+		}
+	} else {
+		ctx.stackHeader.Clear()
+		ctx.stackHeader.Before = nil
 	}
 	ctx.stackCur = ctx.stackHeader
 
@@ -146,7 +161,7 @@ func (ctx *Task) GetKey(key string) (*Varb, error) {
 		}, nil
 	}
 
-	return nil, fmt.Errorf("key not found")
+	return nil, errKeyNotFound
 }
 
 func (ctx *Task) GetKeyConv2Str(key string) (string, error) {
@@ -162,7 +177,7 @@ func (ctx *Task) GetKeyConv2Str(key string) (string, error) {
 		return Conv2String(v, t)
 	}
 
-	return "", fmt.Errorf("nil")
+	return "", errNilValue
 }
 
 func (ctx *Task) GetFuncCall(key string) (FuncCall, bool) {
@@ -182,19 +197,43 @@ func (ctx *Task) GetFuncCheck(key string) (FuncCheck, bool) {
 }
 
 func (ctx *Task) StackEnterNew() {
-	next := &Stack{
-		Data:   map[string]*Varb{},
-		Before: ctx.stackCur,
+	var next *Stack
+	if ctx.stackFree != nil {
+		next = ctx.stackFree
+		ctx.stackFree = next.Before
+		ctx.stackFreeCount--
+		next.Before = ctx.stackCur
+	} else {
+		next = &Stack{
+			Data:   make(map[string]*Varb, 4),
+			Before: ctx.stackCur,
+		}
 	}
 
 	ctx.stackCur = next
 }
 
 func (ctx *Task) StackExitCur() {
-	ctx.stackCur.Data = nil
-	ctx.stackCur.CheckPattern = nil
+	cur := ctx.stackCur
+	if cur == nil {
+		return
+	}
+	ctx.stackCur = cur.Before
+	cur.Before = nil
+	cur.CheckPattern = nil
 
-	ctx.stackCur = ctx.stackCur.Before
+	if cur != ctx.stackHeader && ctx.stackFreeCount < maxCachedStacks &&
+		cur.Data != nil && len(cur.Data) <= maxCachedStackVars {
+		for k := range cur.Data {
+			delete(cur.Data, k)
+		}
+		cur.Before = ctx.stackFree
+		ctx.stackFree = cur
+		ctx.stackFreeCount++
+		return
+	}
+
+	cur.Data = nil
 }
 
 func (ctx *Task) StackClear() {
@@ -237,22 +276,62 @@ func (ctx *Task) ProcExit() bool {
 
 var ctxPool sync.Pool = sync.Pool{
 	New: func() any {
-		return &Task{}
+		header := &Stack{
+			Data: make(map[string]*Varb, 8),
+		}
+		return &Task{
+			stackHeader: header,
+			stackCur:    header,
+		}
 	},
 }
 
 func GetContext() *Task {
 	ctx, _ := ctxPool.Get().(*Task)
-
-	ctx.stackHeader = &Stack{
-		Data: map[string]*Varb{},
+	if ctx.stackHeader == nil {
+		ctx.stackHeader = &Stack{
+			Data: make(map[string]*Varb, 8),
+		}
 	}
 	ctx.stackCur = ctx.stackHeader
 	return ctx
 }
 
 func PutContext(ctx *Task) {
-	*ctx = Task{}
+	if ctx == nil {
+		return
+	}
+
+	// Unwind any unpopped frames left by early runtime errors.
+	for ctx.stackCur != nil && ctx.stackCur != ctx.stackHeader {
+		ctx.StackExitCur()
+	}
+
+	if ctx.stackHeader != nil {
+		ctx.stackHeader.Before = nil
+		ctx.stackHeader.CheckPattern = nil
+		if ctx.stackHeader.Data == nil || len(ctx.stackHeader.Data) > maxCachedStackVars {
+			ctx.stackHeader.Data = make(map[string]*Varb, 8)
+		} else {
+			for k := range ctx.stackHeader.Data {
+				delete(ctx.stackHeader.Data, k)
+			}
+		}
+	}
+	ctx.stackCur = ctx.stackHeader
+
+	ctx.private = nil
+	ctx.Regs.Reset()
+	ctx.funcCall = nil
+	ctx.funcCheck = nil
+	ctx.input = nil
+	ctx.loopBreak = false
+	ctx.loopContinue = false
+	ctx.signal = nil
+	ctx.procExit = false
+	ctx.callRef = nil
+	ctx.name = ""
+
 	ctxPool.Put(ctx)
 }
 

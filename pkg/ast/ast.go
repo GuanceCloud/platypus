@@ -431,7 +431,14 @@ func NodeStartPos(node *Node) token.LnColPos {
 		return node.AttrExpr().Start
 
 	case TypeIndexExpr:
-		return node.IndexExpr().Obj.Start
+		idx := node.IndexExpr()
+		if idx.Obj != nil {
+			return idx.Obj.Start
+		}
+		if len(idx.LBracket) > 0 {
+			return idx.LBracket[0]
+		}
+		return token.InvalidLnColPos
 
 	case TypeUnaryExpr:
 		return node.UnaryExpr().OpPos
