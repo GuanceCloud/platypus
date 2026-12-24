@@ -31,12 +31,10 @@ import (
 	"github.com/GuanceCloud/platypus/internal/logger"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
-	"go.uber.org/zap"
-
 	plToken "github.com/GuanceCloud/platypus/pkg/token"
 )
 
-var log logger.Logger = logger.NewStdoutLogger("iploc", zap.DebugLevel)
+var log logger.Logger
 
 func InitLog(logger logger.Logger) {
 	log = logger
@@ -64,12 +62,16 @@ type parser struct {
 
 func (p *parser) InjectItem(typ ItemType) {
 	if p.injecting {
-		log.Warnf("current inject is %v, new inject is %v", p.inject, typ)
+		if log != nil {
+			log.Warnf("current inject is %v, new inject is %v", p.inject, typ)
+		}
 		panic("cannot inject multiple Items into the token stream")
 	}
 
 	if typ != 0 && (typ <= startSymbolsStart || typ >= startSymbolsEnd) {
-		log.Warnf("current inject is %v", typ)
+		if log != nil {
+			log.Warnf("current inject is %v", typ)
+		}
 		panic("cannot inject symbol that isn't start symbol")
 	}
 	p.inject = typ
@@ -281,16 +283,14 @@ func (p *parser) newContinueStmt(pos plToken.Pos) *ast.Node {
 	})
 }
 
-func (p *parser) newForStmt(initExpr *ast.Node, condExpr *ast.Node, loopExpr *ast.Node, body *ast.BlockStmt) *ast.Node {
-	pos := p.yyParser.lval.item.PositionRange()
-
+func (p *parser) newForStmt(forTk Item, initExpr *ast.Node, condExpr *ast.Node, loopExpr *ast.Node, body *ast.BlockStmt) *ast.Node {
 	return ast.WrapForStmt(&ast.ForStmt{
 		Init: initExpr,
 		Loop: loopExpr,
 		Cond: condExpr,
 		Body: body,
 
-		ForPos: p.posCache.LnCol(pos.Start),
+		ForPos: p.posCache.LnCol(forTk.Pos),
 	})
 }
 
@@ -456,12 +456,10 @@ func (p *parser) newArithmeticExpr(l, r *ast.Node, op Item) *ast.Node {
 }
 
 func (p *parser) newAttrExpr(obj, attr *ast.Node) *ast.Node {
-	pos := p.yyParser.lval.item.PositionRange()
-
 	return ast.WrapAttrExpr(&ast.AttrExpr{
 		Obj:   obj,
 		Attr:  attr,
-		Start: p.posCache.LnCol(pos.Start),
+		Start: obj.StartPos(),
 	})
 }
 
@@ -609,20 +607,26 @@ func newParser(input string) *parser {
 		return nil
 	}
 
-	p.injecting = false
-	p.errs = nil
-	p.parseResult = nil
 	p.lex = Lexer{
 		input: input,
 		state: lexStatements,
 	}
-	p.posCache = *plToken.NewPosCache(input)
+	p.posCache.Reset(input)
 	return p
+}
+
+func (p *parser) resetForPool() {
+	// The yacc stack, lexer and diagnostics can all reference the source.
+	p.posCache.Release()
+	*p = parser{posCache: p.posCache}
 }
 
 func ParsePipeline(name, input string) (res ast.Stmts, err error) {
 	p := newParser(input)
-	defer parserPool.Put(p)
+	defer func() {
+		p.resetForPool()
+		parserPool.Put(p)
+	}()
 	defer p.recover(&err)
 
 	p.InjectItem(START_STMTS)

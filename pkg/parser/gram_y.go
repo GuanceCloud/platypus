@@ -1073,49 +1073,49 @@ yydefault:
 		yyDollar = yyS[yypt-7 : yypt+1]
 //line gram.y:302
 		{
-			yyVAL.node = yylex.(*parser).newForStmt(yyDollar[2].node, yyDollar[4].node, yyDollar[6].node, yyDollar[7].astblock)
+			yyVAL.node = yylex.(*parser).newForStmt(yyDollar[1].item, yyDollar[2].node, yyDollar[4].node, yyDollar[6].node, yyDollar[7].astblock)
 		}
 	case 56:
 		yyDollar = yyS[yypt-6 : yypt+1]
 //line gram.y:306
 		{
-			yyVAL.node = yylex.(*parser).newForStmt(yyDollar[2].node, yyDollar[4].node, nil, yyDollar[6].astblock)
+			yyVAL.node = yylex.(*parser).newForStmt(yyDollar[1].item, yyDollar[2].node, yyDollar[4].node, nil, yyDollar[6].astblock)
 		}
 	case 57:
 		yyDollar = yyS[yypt-6 : yypt+1]
 //line gram.y:310
 		{
-			yyVAL.node = yylex.(*parser).newForStmt(nil, yyDollar[3].node, yyDollar[5].node, yyDollar[6].astblock)
+			yyVAL.node = yylex.(*parser).newForStmt(yyDollar[1].item, nil, yyDollar[3].node, yyDollar[5].node, yyDollar[6].astblock)
 		}
 	case 58:
 		yyDollar = yyS[yypt-5 : yypt+1]
 //line gram.y:314
 		{
-			yyVAL.node = yylex.(*parser).newForStmt(nil, yyDollar[3].node, nil, yyDollar[5].astblock)
+			yyVAL.node = yylex.(*parser).newForStmt(yyDollar[1].item, nil, yyDollar[3].node, nil, yyDollar[5].astblock)
 		}
 	case 59:
 		yyDollar = yyS[yypt-6 : yypt+1]
 //line gram.y:318
 		{
-			yyVAL.node = yylex.(*parser).newForStmt(yyDollar[2].node, nil, yyDollar[5].node, yyDollar[6].astblock)
+			yyVAL.node = yylex.(*parser).newForStmt(yyDollar[1].item, yyDollar[2].node, nil, yyDollar[5].node, yyDollar[6].astblock)
 		}
 	case 60:
 		yyDollar = yyS[yypt-5 : yypt+1]
 //line gram.y:322
 		{
-			yyVAL.node = yylex.(*parser).newForStmt(yyDollar[2].node, nil, nil, yyDollar[5].astblock)
+			yyVAL.node = yylex.(*parser).newForStmt(yyDollar[1].item, yyDollar[2].node, nil, nil, yyDollar[5].astblock)
 		}
 	case 61:
 		yyDollar = yyS[yypt-5 : yypt+1]
 //line gram.y:326
 		{
-			yyVAL.node = yylex.(*parser).newForStmt(nil, nil, yyDollar[4].node, yyDollar[5].astblock)
+			yyVAL.node = yylex.(*parser).newForStmt(yyDollar[1].item, nil, nil, yyDollar[4].node, yyDollar[5].astblock)
 		}
 	case 62:
 		yyDollar = yyS[yypt-4 : yypt+1]
 //line gram.y:330
 		{
-			yyVAL.node = yylex.(*parser).newForStmt(nil, nil, nil, yyDollar[4].astblock)
+			yyVAL.node = yylex.(*parser).newForStmt(yyDollar[1].item, nil, nil, nil, yyDollar[4].astblock)
 		}
 	case 65:
 		yyDollar = yyS[yypt-1 : yypt+1]
