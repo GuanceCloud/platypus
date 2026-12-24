@@ -83,8 +83,30 @@ func CompileAST(name string, stmts ast.Stmts, opts CompileOptions) (*Program, er
 			if _, exists := c.userFns[decl.Name]; exists {
 				return nil, c.compileErr(decl.NamePos, "duplicate fn declaration: %s", decl.Name)
 			}
+			if len(decl.Params) > math.MaxUint16 {
+				return nil, c.compileErr(decl.NamePos, "fn `%s` has too many parameters: %d", decl.Name, len(decl.Params))
+			}
+			if len(decl.ReturnTypes) > 0x0f {
+				return nil, c.compileErr(decl.NamePos, "fn `%s` has too many return types: %d (max 15)", decl.Name, len(decl.ReturnTypes))
+			}
+			for _, rt := range decl.ReturnTypes {
+				if rt != "" {
+					if _, ok := typeNameToKind(rt); !ok {
+						return nil, c.compileErr(decl.NamePos, "unknown return type: %s", rt)
+					}
+				}
+			}
+			seenParams := make(map[string]struct{}, len(decl.Params))
 			minArgs := 0
 			for _, param := range decl.Params {
+				pName := param.Name
+				if c.prog.Profile == ProfilePipelineV1 && pName == "_" {
+					pName = "message"
+				}
+				if _, dup := seenParams[pName]; dup {
+					return nil, c.compileErr(param.NamePos, "duplicate parameter name: %s", param.Name)
+				}
+				seenParams[pName] = struct{}{}
 				if param.Default == nil {
 					minArgs++
 				}
@@ -185,6 +207,11 @@ func (c *compiler) compileFnDecl(info *userFnInfo) (FunctionProto, error) {
 
 	// Bind parameters directly to registers 0..NumParams-1 (sliding register window!).
 	for _, param := range decl.Params {
+		if param.Default != nil && c.prog.Profile == ProfileArbiterV2 {
+			if err := c.validateArbiterDefaultExpr(param.Default); err != nil {
+				return FunctionProto{}, err
+			}
+		}
 		slot, err := c.declareOrResolveVar(param.Name, param.NamePos)
 		if err != nil {
 			return FunctionProto{}, err
@@ -203,6 +230,9 @@ func (c *compiler) compileFnDecl(info *userFnInfo) (FunctionProto, error) {
 			return FunctionProto{}, err
 		}
 	}
+	if len(decl.ReturnTypes) > 0 && (decl.Body == nil || !stmtsAlwaysReturn(decl.Body.Stmts)) {
+		return FunctionProto{}, c.compileErr(decl.FnPos, "fn `%s` missing return statement", decl.Name)
+	}
 	c.emit(EncodeABC(OpReturn, 0, 0, 0, 0), decl.FnPos)
 	c.curFn = nil
 
@@ -214,6 +244,222 @@ func (c *compiler) compileFnDecl(info *userFnInfo) (FunctionProto, error) {
 		NumIters:   c.maxIters,
 		LocalNames: c.localNames,
 	}, nil
+}
+
+func stmtsAlwaysReturn(stmts ast.Stmts) bool {
+	for _, st := range stmts {
+		if stmtAlwaysReturns(st) {
+			return true
+		}
+	}
+	return false
+}
+
+func stmtAlwaysReturns(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	switch node.NodeType {
+	case ast.TypeReturnStmt:
+		return true
+	case ast.TypeBlockStmt:
+		return stmtsAlwaysReturn(node.BlockStmt().Stmts)
+	case ast.TypeIfelseStmt:
+		ie := node.IfelseStmt()
+		if ie.Else == nil {
+			return false
+		}
+		for _, br := range ie.IfList {
+			if br.Block == nil || !stmtsAlwaysReturn(br.Block.Stmts) {
+				return false
+			}
+		}
+		return stmtsAlwaysReturn(ie.Else.Stmts)
+	case ast.TypeForStmt:
+		fs := node.ForStmt()
+		return fs.Cond == nil && (fs.Body == nil || !stmtsContainBreak(fs.Body.Stmts))
+	case ast.TypeWhileStmt:
+		ws := node.WhileStmt()
+		cond := unwrapParens(ws.Cond)
+		if cond != nil && cond.NodeType == ast.TypeBoolLiteral && cond.BoolLiteral().Val {
+			return ws.Body == nil || !stmtsContainBreak(ws.Body.Stmts)
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// stmtsContainBreak reports whether stmts contains a break targeting the
+// immediately enclosing loop (not inside nested loops).
+func stmtsContainBreak(stmts ast.Stmts) bool {
+	for _, st := range stmts {
+		if st == nil {
+			continue
+		}
+		switch st.NodeType {
+		case ast.TypeBreakStmt:
+			return true
+		case ast.TypeBlockStmt:
+			if stmtsContainBreak(st.BlockStmt().Stmts) {
+				return true
+			}
+		case ast.TypeIfelseStmt:
+			ie := st.IfelseStmt()
+			for _, br := range ie.IfList {
+				if br.Block != nil && stmtsContainBreak(br.Block.Stmts) {
+					return true
+				}
+			}
+			if ie.Else != nil && stmtsContainBreak(ie.Else.Stmts) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// validateArbiterDefaultExpr ensures default parameter expressions in strict
+// ArbiterV2 mode cannot reference any local/undeclared variables even if a
+// function is never invoked with omitted arguments.
+func (c *compiler) validateArbiterDefaultExpr(node *ast.Node) error {
+	if node == nil {
+		return nil
+	}
+	switch node.NodeType {
+	case ast.TypeIdentifier:
+		id := node.Identifier()
+		return c.compileErr(id.Start, "undefined variable: %s", id.Name)
+	case ast.TypeIndexExpr:
+		ie := node.IndexExpr()
+		if ie.Obj != nil {
+			return c.compileErr(ie.Obj.Start, "undefined variable: %s", ie.Obj.Name)
+		}
+		for _, idx := range ie.Index {
+			if err := c.validateArbiterDefaultExpr(idx); err != nil {
+				return err
+			}
+		}
+	case ast.TypeParenExpr:
+		return c.validateArbiterDefaultExpr(node.ParenExpr().Param)
+	case ast.TypeUnaryExpr:
+		return c.validateArbiterDefaultExpr(node.UnaryExpr().RHS)
+	case ast.TypeArithmeticExpr:
+		ae := node.ArithmeticExpr()
+		if err := c.validateArbiterDefaultExpr(ae.LHS); err != nil {
+			return err
+		}
+		return c.validateArbiterDefaultExpr(ae.RHS)
+	case ast.TypeConditionalExpr:
+		ce := node.ConditionalExpr()
+		if err := c.validateArbiterDefaultExpr(ce.LHS); err != nil {
+			return err
+		}
+		return c.validateArbiterDefaultExpr(ce.RHS)
+	case ast.TypeInExpr:
+		ie := node.InExpr()
+		if err := c.validateArbiterDefaultExpr(ie.LHS); err != nil {
+			return err
+		}
+		return c.validateArbiterDefaultExpr(ie.RHS)
+	case ast.TypeNullCoalesceExpr:
+		nc := node.NullCoalesceExpr()
+		if err := c.validateArbiterDefaultExpr(nc.LHS); err != nil {
+			return err
+		}
+		return c.validateArbiterDefaultExpr(nc.RHS)
+	case ast.TypeSubscriptExpr:
+		se := node.SubscriptExpr()
+		if err := c.validateArbiterDefaultExpr(se.Obj); err != nil {
+			return err
+		}
+		return c.validateArbiterDefaultExpr(se.Index)
+	case ast.TypeSliceExpr:
+		se := node.SliceExpr()
+		for _, sub := range []*ast.Node{se.Obj, se.Start, se.End, se.Step} {
+			if err := c.validateArbiterDefaultExpr(sub); err != nil {
+				return err
+			}
+		}
+	case ast.TypeListLiteral:
+		for _, elem := range node.ListLiteral().List {
+			if err := c.validateArbiterDefaultExpr(elem); err != nil {
+				return err
+			}
+		}
+	case ast.TypeMapLiteral:
+		for _, kv := range node.MapLiteral().KeyValeList {
+			if err := c.validateArbiterDefaultExpr(kv[0]); err != nil {
+				return err
+			}
+			if err := c.validateArbiterDefaultExpr(kv[1]); err != nil {
+				return err
+			}
+		}
+	case ast.TypeCallExpr:
+		for _, arg := range node.CallExpr().Param {
+			if arg != nil && arg.NodeType == ast.TypeAssignmentExpr {
+				for _, rhs := range arg.AssignmentExpr().RHS {
+					if err := c.validateArbiterDefaultExpr(rhs); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if err := c.validateArbiterDefaultExpr(arg); err != nil {
+				return err
+			}
+		}
+	case ast.TypeQualifiedCallExpr:
+		for _, arg := range node.QualifiedCallExpr().Param {
+			if arg != nil && arg.NodeType == ast.TypeAssignmentExpr {
+				for _, rhs := range arg.AssignmentExpr().RHS {
+					if err := c.validateArbiterDefaultExpr(rhs); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if err := c.validateArbiterDefaultExpr(arg); err != nil {
+				return err
+			}
+		}
+	case ast.TypeAssignmentExpr:
+		ae := node.AssignmentExpr()
+		for _, lhs := range ae.LHS {
+			if err := c.validateArbiterDefaultExpr(lhs); err != nil {
+				return err
+			}
+		}
+		for _, rhs := range ae.RHS {
+			if err := c.validateArbiterDefaultExpr(rhs); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// compileInIsolatedScope compiles node with an empty local variable environment
+// so default parameter expressions can never capture caller local variables.
+func (c *compiler) compileInIsolatedScope(node *ast.Node, dst uint16) error {
+	savedScopes := c.scopes
+	savedMaybeUnbound := c.maybeUnbound
+	savedLocalHigh := c.localHigh
+	savedLocalNames := c.localNames
+	savedCurFn := c.curFn
+	c.scopes = nil
+	c.maybeUnbound = make(map[uint16]bool)
+	c.localNames = nil
+	c.curFn = nil
+	c.pushScope(false)
+	err := c.compileExpr(node, dst)
+	c.scopes = savedScopes
+	c.maybeUnbound = savedMaybeUnbound
+	c.localHigh = savedLocalHigh
+	c.localNames = savedLocalNames
+	c.curFn = savedCurFn
+	return err
 }
 
 type constKey struct {
@@ -253,12 +499,13 @@ type compiler struct {
 
 	loops []loopContext
 
-	constIndex map[constKey]uint16
-	keyIndex   map[string]uint16
-	builtinIDs map[string]uint16
-	inputSet   map[string]struct{}
-	userFns    map[string]*userFnInfo
-	curFn      *ast.FnDecl
+	constIndex       map[constKey]uint16
+	keyIndex         map[string]uint16
+	builtinIDs       map[string]uint16
+	inputSet         map[string]struct{}
+	userFns          map[string]*userFnInfo
+	compilingDefault map[string]bool
+	curFn            *ast.FnDecl
 }
 
 func (c *compiler) compileErr(pos token.LnColPos, format string, args ...any) error {
@@ -911,6 +1158,10 @@ func (c *compiler) compileReturn(stmt *ast.ReturnStmt) error {
 		return c.compileErr(stmt.Start, "return outside fn declaration")
 	}
 	n := len(stmt.Values)
+	if len(c.curFn.ReturnTypes) > 0 && n != len(c.curFn.ReturnTypes) {
+		return c.compileErr(stmt.Start, "fn `%s` expects %d return value(s), got %d",
+			c.curFn.Name, len(c.curFn.ReturnTypes), n)
+	}
 	if n == 0 {
 		c.emit(EncodeABC(OpReturn, 0, 0, 0, 0), stmt.Start)
 		return nil
@@ -1648,16 +1899,27 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 	case ast.TypeNullCoalesceExpr:
 		c.markWave1()
 		nc := node.NullCoalesceExpr()
-		if err := c.compileExpr(nc.LHS, dst); err != nil {
+		// Evaluate LHS into a fresh temp register so self-referential assignments
+		// (`x = nil ?? (x + 1)`) never clobber dst before evaluating RHS.
+		saved := c.nextReg
+		tmp, err := c.allocReg(nc.OpPos)
+		if err != nil {
 			return err
 		}
-		jNotNil := c.emit(EncodeABC(OpJumpIfNotNil, dst, 0, 0, 0), nc.OpPos)
-		if err := c.compileExpr(nc.RHS, dst); err != nil {
+		if err := c.compileExpr(nc.LHS, tmp); err != nil {
+			return err
+		}
+		jNotNil := c.emit(EncodeABC(OpJumpIfNotNil, tmp, 0, 0, 0), nc.OpPos)
+		if err := c.compileExpr(nc.RHS, tmp); err != nil {
 			return err
 		}
 		if err := c.patchJump(jNotNil, len(c.prog.Code), nc.OpPos); err != nil {
 			return err
 		}
+		if dst != tmp {
+			c.emit(EncodeABC(OpMove, dst, tmp, 0, 0), nc.OpPos)
+		}
+		c.restoreTemp(saved)
 		return nil
 
 	case ast.TypeSubscriptExpr:
@@ -1759,6 +2021,12 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 
 	case ast.TypeSliceExpr:
 		se := node.SliceExpr()
+		if se.Obj != nil {
+			switch se.Obj.NodeType {
+			case ast.TypeIndexExpr, ast.TypeSubscriptExpr, ast.TypeQualifiedCallExpr, ast.TypeParenExpr:
+				c.markWave1()
+			}
+		}
 		saved := c.nextReg
 		objReg, err := c.compileExprToReg(se.Obj)
 		if err != nil {
@@ -1826,10 +2094,21 @@ func (c *compiler) compileCall(expr *ast.CallExpr, retBase uint16, retCount uint
 				return err
 			}
 		}
-		for i := argc; i < totalParams; i++ {
-			if err := c.compileExpr(info.decl.Params[i].Default, argBase+uint16(i)); err != nil {
-				return err
+		if argc < totalParams {
+			if c.compilingDefault[info.decl.Name] {
+				return c.compileErr(expr.NamePos, "cyclic default parameter expression in fn `%s`", info.decl.Name)
 			}
+			if c.compilingDefault == nil {
+				c.compilingDefault = make(map[string]bool)
+			}
+			c.compilingDefault[info.decl.Name] = true
+			for i := argc; i < totalParams; i++ {
+				if err := c.compileInIsolatedScope(info.decl.Params[i].Default, argBase+uint16(i)); err != nil {
+					delete(c.compilingDefault, info.decl.Name)
+					return err
+				}
+			}
+			delete(c.compilingDefault, info.decl.Name)
 		}
 		rb := retBase
 		if rb == NoReg {

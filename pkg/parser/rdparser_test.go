@@ -362,3 +362,140 @@ func TestExpressionStartPositions(t *testing.T) {
 	assert.Equal(t, want, attr.AttrExpr().Obj.StartPos())
 	assert.Equal(t, token.InvalidLnColPos, ast.WrapIndexExpr(&ast.IndexExpr{}).StartPos())
 }
+
+func TestWave1ForMultiAssignVsForInKV(t *testing.T) {
+	legacyLoops := []struct {
+		name string
+		src  string
+	}{
+		{"multi_init", "for i, j = 0, 10; i < j; i += 1 {}"},
+		{"multi_init_and_post", "for i, j = 0, 10; i < j; i, j = i + 1, j - 1 {}"},
+		{"triple_init", "for a, b, c = 1, 2, 3; a < b; a += 1 {}"},
+	}
+	for _, tc := range legacyLoops {
+		t.Run(tc.name, func(t *testing.T) {
+			want, wantErr := ParsePipeline(tc.name+".p", tc.src)
+			require.NoError(t, wantErr)
+
+			res := ParsePipelineWithOptions(tc.name+".p", tc.src, ParseOptions{LanguageABI: LanguageABIWave1})
+			require.Empty(t, res.Errors)
+			assert.Equal(t, LanguageABILegacy, res.MinLanguageABI, "legacy multi-assign for loop must keep MinLanguageABI=Legacy")
+			assertStmtsIsomorphic(t, tc.name, want, res.Stmts)
+		})
+	}
+
+	t.Run("for_kv_in_wave1", func(t *testing.T) {
+		for _, src := range []string{
+			"for k, v in items {}",
+			"for `k`, `v` in items {}",
+		} {
+			res := ParsePipelineWithOptions("kv.p", src, ParseOptions{LanguageABI: LanguageABIWave1})
+			require.Empty(t, res.Errors, "source: %s", src)
+			assert.Equal(t, LanguageABIWave1, res.MinLanguageABI)
+			require.Len(t, res.Stmts, 1)
+			require.Equal(t, ast.TypeForInStmt, res.Stmts[0].NodeType)
+			fi := res.Stmts[0].ForInStmt()
+			require.NotNil(t, fi.Varb)
+			require.NotNil(t, fi.ValVarb)
+			assert.Equal(t, "k", fi.Varb.Identifier().Name)
+			assert.Equal(t, "v", fi.ValVarb.Identifier().Name)
+		}
+	})
+
+	t.Run("for_kv_in_rejected_in_legacy", func(t *testing.T) {
+		_, err := ParsePipelineRD("kv_legacy.p", "for k, v in items {}")
+		assert.Error(t, err)
+	})
+}
+
+func TestWave1ContextualFnDisambiguation(t *testing.T) {
+	t.Run("top_level_fn_not_in", func(t *testing.T) {
+		res := ParsePipelineWithOptions("fn_not_in.p", "fn not in [1, 2]", ParseOptions{LanguageABI: LanguageABIWave1})
+		require.Empty(t, res.Errors)
+		assert.Equal(t, LanguageABIWave1, res.MinLanguageABI)
+		require.Len(t, res.Stmts, 1)
+		require.Equal(t, ast.TypeInExpr, res.Stmts[0].NodeType)
+		ie := res.Stmts[0].InExpr()
+		assert.True(t, ie.Negated)
+		require.Equal(t, ast.TypeIdentifier, ie.LHS.NodeType)
+		assert.Equal(t, "fn", ie.LHS.Identifier().Name)
+		require.Equal(t, ast.TypeListLiteral, ie.RHS.NodeType)
+	})
+
+	t.Run("top_level_fn_call_remains_legacy", func(t *testing.T) {
+		const src = `fn("a")`
+		want, wantErr := ParsePipeline("fn_call.p", src)
+		require.NoError(t, wantErr)
+
+		res := ParsePipelineWithOptions("fn_call.p", src, ParseOptions{LanguageABI: LanguageABIWave1})
+		require.Empty(t, res.Errors)
+		assert.Equal(t, LanguageABILegacy, res.MinLanguageABI)
+		assertStmtsIsomorphic(t, "fn_call", want, res.Stmts)
+	})
+
+	t.Run("top_level_fn_assign_remains_legacy", func(t *testing.T) {
+		const src = `fn = 1`
+		want, wantErr := ParsePipeline("fn_assign.p", src)
+		require.NoError(t, wantErr)
+
+		res := ParsePipelineWithOptions("fn_assign.p", src, ParseOptions{LanguageABI: LanguageABIWave1})
+		require.Empty(t, res.Errors)
+		assert.Equal(t, LanguageABILegacy, res.MinLanguageABI)
+		assertStmtsIsomorphic(t, "fn_assign", want, res.Stmts)
+	})
+
+	t.Run("fn_named_not_still_parses_as_decl", func(t *testing.T) {
+		res := ParsePipelineWithOptions("fn_not_decl.p", "fn not(x) { return !x }", ParseOptions{LanguageABI: LanguageABIWave1})
+		require.Empty(t, res.Errors)
+		assert.Equal(t, LanguageABIWave1, res.MinLanguageABI)
+		require.Len(t, res.Stmts, 1)
+		require.Equal(t, ast.TypeFnDecl, res.Stmts[0].NodeType)
+		assert.Equal(t, "not", res.Stmts[0].FnDecl().Name)
+	})
+
+	t.Run("malformed_fn_without_lparen_errors", func(t *testing.T) {
+		res := ParsePipelineWithOptions("fn_bad.p", "fn foo { a = 1 }", ParseOptions{LanguageABI: LanguageABIWave1})
+		assert.NotEmpty(t, res.Errors)
+	})
+}
+
+func TestWave1BuildSliceNodeTargets(t *testing.T) {
+	wave1Cases := []struct {
+		name    string
+		src     string
+		objType ast.NodeType
+	}{
+		{"index_expr", "x = rows[0][1:3]", ast.TypeIndexExpr},
+		{"subscript_expr", "x = f()[0][1:3]", ast.TypeSubscriptExpr},
+		{"paren_expr", "x = (a + b)[1:3]", ast.TypeParenExpr},
+		{"qualified_call", "x = ns.fn()[1:3]", ast.TypeQualifiedCallExpr},
+	}
+	for _, tc := range wave1Cases {
+		t.Run("wave1_"+tc.name, func(t *testing.T) {
+			res := ParsePipelineWithOptions(tc.name+".p", tc.src, ParseOptions{LanguageABI: LanguageABIWave1})
+			require.Empty(t, res.Errors)
+			assert.Equal(t, LanguageABIWave1, res.MinLanguageABI)
+			require.Len(t, res.Stmts, 1)
+			rhs := res.Stmts[0].AssignmentExpr().RHS[0]
+			require.Equal(t, ast.TypeSliceExpr, rhs.NodeType)
+			assert.Equal(t, tc.objType, rhs.SliceExpr().Obj.NodeType)
+		})
+	}
+
+	// Legacy mode must still reject new Wave 1 slice targets identically to goyacc.
+	for _, src := range []string{"x = rows[0][1:3]", "x = (a + b)[1:3]"} {
+		_, yaccErr := ParsePipeline("legacy_slice.p", src)
+		_, rdErr := ParsePipelineRD("legacy_slice.p", src)
+		assert.Error(t, yaccErr, "goyacc should reject %s", src)
+		assert.Error(t, rdErr, "legacy RD parser should reject %s", src)
+	}
+
+	// Legacy slice targets must keep MinLanguageABI=Legacy and exact AST shape under Wave 1.
+	const legacySlices = "x1 = a[1:3]\nx2 = [1, 2, 3][1:2]\nx3 = \"abcd\"[::-1]\nx4 = f()[0:2]"
+	want, wantErr := ParsePipeline("legacy_slices.p", legacySlices)
+	require.NoError(t, wantErr)
+	res := ParsePipelineWithOptions("legacy_slices.p", legacySlices, ParseOptions{LanguageABI: LanguageABIWave1})
+	require.Empty(t, res.Errors)
+	assert.Equal(t, LanguageABILegacy, res.MinLanguageABI)
+	assertStmtsIsomorphic(t, "legacy_slices", want, res.Stmts)
+}

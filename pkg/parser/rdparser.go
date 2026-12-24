@@ -66,8 +66,8 @@ type rdParser struct {
 
 	// Scan directly into these slots to avoid allocating an Item per token.
 	cur     Item
-	peek    Item
-	hasPeek bool
+	peekBuf [3]Item
+	peekLen uint8
 
 	errs ParseErrors
 }
@@ -176,9 +176,13 @@ func (p *rdParser) nextTokenRaw(it *Item) {
 
 func (p *rdParser) advance() Item {
 	prev := p.cur
-	if p.hasPeek {
-		p.cur = p.peek
-		p.hasPeek = false
+	if p.peekLen > 0 {
+		p.cur = p.peekBuf[0]
+		p.peekLen--
+		for i := uint8(0); i < p.peekLen; i++ {
+			p.peekBuf[i] = p.peekBuf[i+1]
+		}
+		p.peekBuf[p.peekLen] = Item{}
 	} else {
 		p.nextTokenRaw(&p.cur)
 	}
@@ -186,11 +190,17 @@ func (p *rdParser) advance() Item {
 }
 
 func (p *rdParser) peekToken() Item {
-	if !p.hasPeek {
-		p.nextTokenRaw(&p.peek)
-		p.hasPeek = true
+	return p.peekTokenAt(0)
+}
+
+// peekTokenAt returns the i-th lookahead token after cur (0 = next token,
+// 1 = two tokens ahead, 2 = three tokens ahead).
+func (p *rdParser) peekTokenAt(i int) Item {
+	for int(p.peekLen) <= i {
+		p.nextTokenRaw(&p.peekBuf[p.peekLen])
+		p.peekLen++
 	}
-	return p.peek
+	return p.peekBuf[i]
 }
 
 func (p *rdParser) addErr(pr *PositionRange, err error) {
@@ -372,10 +382,13 @@ func (p *rdParser) parseStmt() *ast.Node {
 	}
 }
 
-// isTopLevelFnDecl checks the contextual `fn <ident>` pattern without turning
-// `fn` into a hard keyword (so `fn(...)` and `fn = 1` remain 100% valid).
+// isTopLevelFnDecl checks the contextual `fn <ident>(` pattern without turning
+// `fn` into a hard keyword (so `fn(...)`, `fn = 1`, and `fn not in [...]` remain valid).
 func (p *rdParser) isTopLevelFnDecl() bool {
-	return p.cur.Typ == ID && strings.EqualFold(p.cur.Val, "fn") && p.peekToken().Typ == ID
+	return p.cur.Typ == ID &&
+		strings.EqualFold(p.cur.Val, "fn") &&
+		p.peekTokenAt(0).Typ == ID &&
+		p.peekTokenAt(1).Typ == LEFT_PAREN
 }
 
 func (p *rdParser) parseTypeKeyword() (string, bool) {
@@ -596,6 +609,23 @@ func (p *rdParser) parseIfElseStmt() *ast.Node {
 	})
 }
 
+// isForInKV checks for the Wave 1 dual-variable `for k, v in expr` header
+// `(ID|QUOTED_STRING) COMMA (ID|QUOTED_STRING) IN` without breaking legacy
+// multi-assignment `for i, j = 0, 10; ...` loops.
+func (p *rdParser) isForInKV() bool {
+	if p.cur.Typ != ID && p.cur.Typ != QUOTED_STRING {
+		return false
+	}
+	if p.peekTokenAt(0).Typ != COMMA {
+		return false
+	}
+	second := p.peekTokenAt(1).Typ
+	if second != ID && second != QUOTED_STRING {
+		return false
+	}
+	return p.peekTokenAt(2).Typ == IN
+}
+
 func (p *rdParser) parseForOrForInStmt() *ast.Node {
 	forTk := p.advance() // FOR
 
@@ -606,20 +636,18 @@ func (p *rdParser) parseForOrForInStmt() *ast.Node {
 	}
 
 	// Wave 1 dual-variable `for k, v in iter { ... }`:
-	if p.langABI >= LanguageABIWave1 && (p.cur.Typ == ID || p.cur.Typ == QUOTED_STRING) && p.peekToken().Typ == COMMA {
+	if p.langABI >= LanguageABIWave1 && p.isForInKV() {
 		p.markWave1()
 		kVar := p.parseIdentifier()
+		if kVar == nil {
+			return nil
+		}
 		p.advance() // COMMA
-		p.skipEOLs()
-		if p.cur.Typ != ID && p.cur.Typ != QUOTED_STRING {
-			p.addErrAt(p.cur, "expected loop value identifier after ',' in for-in")
-			return nil
-		}
 		vVar := p.parseIdentifier()
-		inTk, ok := p.expect(IN, "for-in statement")
-		if !ok {
+		if vVar == nil {
 			return nil
 		}
+		inTk := p.advance() // IN
 		p.skipEOLs()
 		iterExpr := p.parseExpr(precLowest)
 		if iterExpr == nil {
@@ -1416,6 +1444,12 @@ func (p *rdParser) buildSliceNode(obj, start, end, step *ast.Node, colon2 bool, 
 	case ast.TypeIdentifier, ast.TypeIntegerLiteral, ast.TypeFloatLiteral,
 		ast.TypeBoolLiteral, ast.TypeStringLiteral, ast.TypeNilLiteral,
 		ast.TypeListLiteral, ast.TypeSliceExpr, ast.TypeCallExpr:
+	case ast.TypeIndexExpr, ast.TypeSubscriptExpr, ast.TypeQualifiedCallExpr, ast.TypeParenExpr:
+		if p.langABI < LanguageABIWave1 {
+			p.addErrAt(lb, "invalid slice object type %s", obj.NodeType)
+			return nil
+		}
+		p.markWave1()
 	default:
 		p.addErrAt(lb, "invalid slice object type %s", obj.NodeType)
 		return nil
