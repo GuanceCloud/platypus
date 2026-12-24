@@ -1,0 +1,186 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the MIT License.
+// This product includes software developed at Guance Cloud (https://www.guance.com/).
+// Copyright 2021-present Guance, Inc.
+
+package vm
+
+import (
+	"github.com/GuanceCloud/platypus/pkg/ast"
+	"github.com/GuanceCloud/platypus/pkg/token"
+)
+
+// EvalProfile selects the language semantic profile executed by the unified VM.
+type EvalProfile uint8
+
+const (
+	// ProfilePipelineV1 matches legacy runtime (Pipeline) semantics:
+	// '_' maps to "message" on variable/input fallback, undefined variables fall
+	// back to Input then Nil, '+=' on undefined is a silent no-op, obj.field
+	// evaluates to nil.
+	ProfilePipelineV1 EvalProfile = iota
+	// ProfileArbiterV2 matches legacy runtimev2 (Arbiter) semantics:
+	// strict undefined variable errors, multi-return unpacking, no '_' rewrite.
+	ProfileArbiterV2
+)
+
+// OpCode is an 8-bit VM instruction opcode.
+type OpCode uint8
+
+const (
+	OpNop OpCode = iota
+	OpHalt
+	OpExit
+
+	// Loads and moves
+	OpLoadConst   // R[A] = Consts[B]
+	OpLoadIntImm  // R[A] = int64(int32(B|C))
+	OpLoadNil     // R[A] = Nil
+	OpLoadBool    // R[A] = Bool(B != 0)
+	OpLoadUnbound // R[A] = Unbound
+	OpMove        // R[A] = R[B]
+
+	// Input fallback & variable guards
+	OpLoadVarOrInput // if R[A] == Unbound -> R[A] = Input.Get(Keys[B]) or Nil; dst=C
+	OpRequireBound   // if R[A] == Unbound -> error("key not found")
+
+	// Arithmetic & unary
+	OpAdd       // R[A] = R[B] + R[C]
+	OpAddIntImm // R[A] = R[B] + int64(int16(C))  (fast int64 path, falls back on non-int)
+	OpSub       // R[A] = R[B] - R[C]
+	OpMul       // R[A] = R[B] * R[C]
+	OpDiv       // R[A] = R[B] / R[C]
+	OpMod       // R[A] = R[B] % R[C]
+	OpNeg       // R[A] = -R[B]
+	OpPos       // R[A] = +R[B]
+	OpNot       // R[A] = !Truthy(R[B])
+
+	// Comparisons
+	OpEq  // R[A] = (R[B] == R[C])
+	OpNeq // R[A] = (R[B] != R[C])
+	OpLt  // R[A] = (R[B] < R[C])
+	OpLte // R[A] = (R[B] <= R[C])
+	OpGt  // R[A] = (R[B] > R[C])
+	OpGte // R[A] = (R[B] >= R[C])
+	OpIn  // R[A] = (R[B] in R[C])
+
+	// Fused compare-and-jump-if-false superinstructions:
+	// jump to PC=C when comparison fails.
+	OpCmpLtJumpFalse  // if !(R[A] < R[B])  -> PC = C
+	OpCmpLteJumpFalse // if !(R[A] <= R[B]) -> PC = C
+	OpCmpGtJumpFalse  // if !(R[A] > R[B])  -> PC = C
+	OpCmpGteJumpFalse // if !(R[A] >= R[B]) -> PC = C
+	OpCmpEqJumpFalse  // if !(R[A] == R[B]) -> PC = C
+	OpCmpNeqJumpFalse // if !(R[A] != R[B]) -> PC = C
+
+	// Control flow & sandbox
+	OpJump        // PC = C
+	OpJumpIfFalse // if !Truthy(R[A]) -> PC = C
+	OpJumpIfTrue  // if Truthy(R[A])  -> PC = C
+	OpCheckFuel   // consume fuel and check signal cancellation
+
+	// Containers, indexing & slicing
+	OpNewList    // R[A] = new list of B elements starting at R[C]
+	OpNewMap     // R[A] = new map of B k/v pairs starting at R[C]
+	OpIndexGet   // R[A] = R[B][R[C]]
+	OpIndexSet   // R[A][R[B]] = R[C]
+	OpSlice      // R[A] = slice(R[B], spec=SliceSpecs[C])
+	OpForIterNew // iterSlot=A, iterVal=R[B]
+	OpForIterNxt // iterSlot=A, dstVar=R[B], endPC=C
+
+	// Builtin & user-function calls (sliding register window)
+	OpCallBuiltin // argBase=A, builtinID=B, callSiteID=C, argc=Aux
+	OpCallFn      // argBase=A, fnID=B, retBase=C, packed(argc:4|retCount:4)=Aux
+	OpReturn      // retBase=A, retCount=B
+)
+
+// Inst is a fixed 64-bit register bytecode instruction:
+// bits [0..7]=Op, [8..15]=Aux, [16..31]=A, [32..47]=B, [48..63]=C.
+type Inst uint64
+
+func EncodeABC(op OpCode, a, b, c uint16, aux uint8) Inst {
+	return Inst(op) |
+		Inst(aux)<<8 |
+		Inst(a)<<16 |
+		Inst(b)<<32 |
+		Inst(c)<<48
+}
+
+func EncodeABx(op OpCode, a uint16, bx uint32, aux uint8) Inst {
+	return Inst(op) |
+		Inst(aux)<<8 |
+		Inst(a)<<16 |
+		Inst(bx)<<32
+}
+
+func (in Inst) Op() OpCode { return OpCode(in & 0xff) }
+func (in Inst) Aux() uint8 { return uint8((in >> 8) & 0xff) }
+func (in Inst) A() uint16  { return uint16((in >> 16) & 0xffff) }
+func (in Inst) B() uint16  { return uint16((in >> 32) & 0xffff) }
+func (in Inst) C() uint16  { return uint16((in >> 48) & 0xffff) }
+func (in Inst) Bx() uint32 { return uint32(in >> 32) }
+func (in Inst) SBx() int32 { return int32(uint32(in >> 32)) }
+func (in Inst) SetC(c uint16) Inst {
+	return (in &^ (Inst(0xffff) << 48)) | (Inst(c) << 48)
+}
+
+// SliceSpec encodes register indices for start/end/step (0xFFFF = omitted).
+type SliceSpec struct {
+	StartReg uint16
+	EndReg   uint16
+	StepReg  uint16
+}
+
+const NoReg uint16 = 0xffff
+
+// CallSite stores compile-time metadata for a builtin call instruction.
+type CallSite struct {
+	Name      string
+	Pos       token.LnColPos
+	RetBase   uint16
+	RetCount  uint8
+	ArgCount  uint8
+	RawExpr   *ast.CallExpr
+	ConstData any
+}
+
+// FunctionProto describes either the top-level script (FnID=0) or a user-defined
+// function compiled into the same immutable Program.
+type FunctionProto struct {
+	Name       string
+	StartPC    uint32
+	NumParams  uint16
+	MaxRegs    uint16
+	NumIters   uint16
+	LocalNames []string
+}
+
+// Program is an immutable, concurrency-safe compiled bytecode artifact.
+type Program struct {
+	Name             string
+	Profile          EvalProfile
+	CompatFloatIntEq bool
+
+	Code       []Inst
+	Positions  []token.LnColPos
+	Consts     []Value
+	Keys       []string // static key table (for Input fallback & InputProjection)
+	SliceSpecs []SliceSpec
+	CallSites  []CallSite
+	Builtins   []*FunctionSpec
+	Functions  []FunctionProto
+
+	Effects   EffectFlags
+	InputKeys []string // static set of external input keys referenced
+}
+
+// CallFrame is a 24-byte pointer-free activation record (Go GC noscan).
+type CallFrame struct {
+	FnID      uint32 // 4B
+	PC        uint32 // 4B
+	Base      uint32 // 4B — register window offset in vm.regs
+	RetBase   uint32 // 4B — destination offset in caller frame
+	SavedHigh uint32 // 4B — high-water mark to clear on frame exit
+	RetCount  uint16 // 2B
+	Flags     uint16 // 2B
+}
