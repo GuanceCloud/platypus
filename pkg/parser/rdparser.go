@@ -25,8 +25,6 @@ const (
 	precCompare = 4 // == != < <= > >=
 	precSum     = 5 // + -
 	precProduct = 6 // * / %
-	precUnary   = 7 // ! + -
-	precPostfix = 8 // () [] .
 )
 
 const maxRDParserErrors = 16
