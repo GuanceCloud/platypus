@@ -53,7 +53,7 @@ type BuiltinFunc func(vm *VM, site *CallSite, args []Value, dst []Value) (int, e
 type RawBuiltinFunc func(vm *VM, site *CallSite) (int, error)
 
 const (
-	legacyKindNone uint8 = iota
+	_ uint8 = iota
 	legacyKindV1
 	legacyKindV2
 )
