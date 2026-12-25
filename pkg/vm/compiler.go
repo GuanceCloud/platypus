@@ -1266,6 +1266,200 @@ func (c *compiler) compileIfElse(stmt *ast.IfelseStmt) error {
 	return nil
 }
 
+func (c *compiler) normalizeVarName(name string) string {
+	if c.prog.Profile == ProfilePipelineV1 && name == "_" {
+		return "message"
+	}
+	return name
+}
+
+func (c *compiler) finishLoop(endPC, continuePC int, pos token.LnColPos) error {
+	loop := c.loops[len(c.loops)-1]
+	c.loops = c.loops[:len(c.loops)-1]
+	for _, bpc := range loop.breaks {
+		if err := c.patchJump(bpc, endPC, pos); err != nil {
+			return err
+		}
+	}
+	for _, cpc := range loop.continues {
+		if err := c.patchJump(cpc, continuePC, pos); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *compiler) matchForLoopStep(loopNode *ast.Node, varName string) (int64, bool) {
+	u := unwrapParens(loopNode)
+	if u == nil || u.NodeType != ast.TypeAssignmentExpr {
+		return 0, false
+	}
+	ae := u.AssignmentExpr()
+	if len(ae.LHS) != 1 || len(ae.RHS) != 1 || ae.LHS[0] == nil || ae.LHS[0].NodeType != ast.TypeIdentifier {
+		return 0, false
+	}
+	if c.normalizeVarName(ae.LHS[0].Identifier().Name) != varName {
+		return 0, false
+	}
+	var step int64
+	switch ae.Op {
+	case ast.ADDEQ:
+		sv, ok := tryEvalConstScalar(ae.RHS[0])
+		if !ok || sv.Kind != KindInt {
+			return 0, false
+		}
+		step = sv.Int()
+	case ast.SUBEQ:
+		sv, ok := tryEvalConstScalar(ae.RHS[0])
+		if !ok || sv.Kind != KindInt || sv.Int() == math.MinInt64 {
+			return 0, false
+		}
+		step = -sv.Int()
+	case ast.EQ:
+		rhs := unwrapParens(ae.RHS[0])
+		if rhs == nil || rhs.NodeType != ast.TypeArithmeticExpr {
+			return 0, false
+		}
+		arith := rhs.ArithmeticExpr()
+		switch arith.Op {
+		case ast.ADD:
+			lhsNode := unwrapParens(arith.LHS)
+			rhsNode := unwrapParens(arith.RHS)
+			if lhsNode != nil && lhsNode.NodeType == ast.TypeIdentifier && c.normalizeVarName(lhsNode.Identifier().Name) == varName {
+				sv, ok := tryEvalConstScalar(rhsNode)
+				if !ok || sv.Kind != KindInt {
+					return 0, false
+				}
+				step = sv.Int()
+			} else if rhsNode != nil && rhsNode.NodeType == ast.TypeIdentifier && c.normalizeVarName(rhsNode.Identifier().Name) == varName {
+				sv, ok := tryEvalConstScalar(lhsNode)
+				if !ok || sv.Kind != KindInt {
+					return 0, false
+				}
+				step = sv.Int()
+			} else {
+				return 0, false
+			}
+		case ast.SUB:
+			lhsNode := unwrapParens(arith.LHS)
+			if lhsNode == nil || lhsNode.NodeType != ast.TypeIdentifier || c.normalizeVarName(lhsNode.Identifier().Name) != varName {
+				return 0, false
+			}
+			sv, ok := tryEvalConstScalar(arith.RHS)
+			if !ok || sv.Kind != KindInt || sv.Int() == math.MinInt64 {
+				return 0, false
+			}
+			step = -sv.Int()
+		default:
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	if step < forLoopMinStep || step > forLoopMaxStep {
+		return 0, false
+	}
+	return step, true
+}
+
+func (c *compiler) tryCompileFusedIntFor(stmt *ast.ForStmt, loopScopeDepth int) (bool, error) {
+	if stmt.Cond == nil || stmt.Loop == nil {
+		return false, nil
+	}
+	condNode := unwrapParens(stmt.Cond)
+	if condNode == nil || condNode.NodeType != ast.TypeConditionalExpr {
+		return false, nil
+	}
+	ce := condNode.ConditionalExpr()
+	var cmpKind uint8
+	var entryCmpOp OpCode
+	switch ce.Op {
+	case ast.LT:
+		cmpKind, entryCmpOp = forLoopCmpLt, OpCmpLtJumpFalse
+	case ast.LTE:
+		cmpKind, entryCmpOp = forLoopCmpLte, OpCmpLteJumpFalse
+	case ast.GT:
+		cmpKind, entryCmpOp = forLoopCmpGt, OpCmpGtJumpFalse
+	case ast.GTE:
+		cmpKind, entryCmpOp = forLoopCmpGte, OpCmpGteJumpFalse
+	default:
+		return false, nil
+	}
+	lhsNode := unwrapParens(ce.LHS)
+	if lhsNode == nil || lhsNode.NodeType != ast.TypeIdentifier {
+		return false, nil
+	}
+	varName := c.normalizeVarName(lhsNode.Identifier().Name)
+	idxSlot, ok := c.resolveVar(varName)
+	if !ok || c.maybeUnbound[idxSlot] {
+		return false, nil
+	}
+	step, ok := c.matchForLoopStep(stmt.Loop, varName)
+	if !ok {
+		return false, nil
+	}
+
+	var limitReg uint16
+	if limConst, isConst := tryEvalConstScalar(ce.RHS); isConst && limConst.Kind == KindInt {
+		reg, err := c.allocReg(ce.RHS.StartPos())
+		if err != nil {
+			return false, err
+		}
+		cur := &c.scopes[len(c.scopes)-1]
+		cur.varList = append(cur.varList, reg)
+		if reg+1 > c.localHigh {
+			c.localHigh = reg + 1
+		}
+		val := limConst.Int()
+		if val >= math.MinInt32 && val <= math.MaxInt32 {
+			c.emit(EncodeABx(OpLoadIntImm, reg, uint32(int32(val)), 0), ce.RHS.StartPos())
+		} else {
+			k, err := c.internConst(limConst, ce.RHS.StartPos())
+			if err != nil {
+				return false, err
+			}
+			c.emit(EncodeABC(OpLoadConst, reg, k, 0, 0), ce.RHS.StartPos())
+		}
+		limitReg = reg
+	} else if rhsNode := unwrapParens(ce.RHS); rhsNode != nil && rhsNode.NodeType == ast.TypeIdentifier {
+		limSlot, found := c.resolveVar(rhsNode.Identifier().Name)
+		if !found || c.maybeUnbound[limSlot] || limSlot == idxSlot {
+			return false, nil
+		}
+		limitReg = limSlot
+	} else {
+		return false, nil
+	}
+
+	c.loops = append(c.loops, loopContext{scopeDepth: loopScopeDepth})
+	// Entry guard: check fuel & signal immediately (Aux=1), then check initial bound.
+	c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 1), stmt.ForPos)
+	exitJumpPC := c.emit(EncodeABC(entryCmpOp, idxSlot, limitReg, 0, 0), ce.OpPos)
+
+	bodyPC := len(c.prog.Code)
+	if bodyPC > math.MaxUint16 {
+		return false, c.compileErr(stmt.ForPos, "jump target out of range: %d", bodyPC)
+	}
+	if stmt.Body != nil {
+		c.pushScope(false)
+		if err := c.compileStmts(stmt.Body.Stmts); err != nil {
+			return false, err
+		}
+		c.popScope(true, stmt.Body.RBracePos)
+	}
+
+	postPC := len(c.prog.Code)
+	c.emit(EncodeABC(OpForLoopInt, idxSlot, limitReg, uint16(bodyPC), encodeForLoopAux(cmpKind, step)), stmt.Loop.StartPos())
+	endPC := len(c.prog.Code)
+	if err := c.patchJump(exitJumpPC, endPC, stmt.ForPos); err != nil {
+		return false, err
+	}
+	if err := c.finishLoop(endPC, postPC, stmt.ForPos); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (c *compiler) compileFor(stmt *ast.ForStmt) error {
 	c.pushScope(true)
 	loopScopeDepth := len(c.scopes) // body scopes start strictly deeper than this
@@ -1274,6 +1468,13 @@ func (c *compiler) compileFor(stmt *ast.ForStmt) error {
 		if err := c.compileStmt(stmt.Init); err != nil {
 			return err
 		}
+	}
+
+	if fused, err := c.tryCompileFusedIntFor(stmt, loopScopeDepth); err != nil {
+		return err
+	} else if fused {
+		c.popScope(true, stmt.ForPos)
+		return nil
 	}
 
 	// Pre-declare identifiers assigned in stmt.Loop within the loop scope (marked
@@ -1338,17 +1539,8 @@ func (c *compiler) compileFor(stmt *ast.ForStmt) error {
 		}
 	}
 
-	loop := c.loops[len(c.loops)-1]
-	c.loops = c.loops[:len(c.loops)-1]
-	for _, bpc := range loop.breaks {
-		if err := c.patchJump(bpc, endPC, stmt.ForPos); err != nil {
-			return err
-		}
-	}
-	for _, cpc := range loop.continues {
-		if err := c.patchJump(cpc, postPC, stmt.ForPos); err != nil {
-			return err
-		}
+	if err := c.finishLoop(endPC, postPC, stmt.ForPos); err != nil {
+		return err
 	}
 
 	c.popScope(true, stmt.ForPos)
@@ -1468,17 +1660,8 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 		return err
 	}
 
-	loop := c.loops[len(c.loops)-1]
-	c.loops = c.loops[:len(c.loops)-1]
-	for _, bpc := range loop.breaks {
-		if err := c.patchJump(bpc, endPC, stmt.ForPos); err != nil {
-			return err
-		}
-	}
-	for _, cpc := range loop.continues {
-		if err := c.patchJump(cpc, loopPC, stmt.ForPos); err != nil {
-			return err
-		}
+	if err := c.finishLoop(endPC, loopPC, stmt.ForPos); err != nil {
+		return err
 	}
 
 	c.nextIter--
@@ -1517,17 +1700,8 @@ func (c *compiler) compileWhile(stmt *ast.WhileStmt) error {
 		return err
 	}
 
-	loop := c.loops[len(c.loops)-1]
-	c.loops = c.loops[:len(c.loops)-1]
-	for _, bpc := range loop.breaks {
-		if err := c.patchJump(bpc, endPC, stmt.WhilePos); err != nil {
-			return err
-		}
-	}
-	for _, cpc := range loop.continues {
-		if err := c.patchJump(cpc, condPC, stmt.WhilePos); err != nil {
-			return err
-		}
+	if err := c.finishLoop(endPC, condPC, stmt.WhilePos); err != nil {
+		return err
 	}
 
 	c.popScope(true, stmt.WhilePos)
@@ -1598,22 +1772,35 @@ func (c *compiler) compileCondJumpFalse(cond *ast.Node) (int, error) {
 	if cond != nil && cond.NodeType == ast.TypeConditionalExpr {
 		ce := cond.ConditionalExpr()
 		var fusedOp OpCode
+		var immCmp uint8
 		switch ce.Op {
 		case ast.LT:
-			fusedOp = OpCmpLtJumpFalse
+			fusedOp, immCmp = OpCmpLtJumpFalse, forLoopCmpLt
 		case ast.LTE:
-			fusedOp = OpCmpLteJumpFalse
+			fusedOp, immCmp = OpCmpLteJumpFalse, forLoopCmpLte
 		case ast.GT:
-			fusedOp = OpCmpGtJumpFalse
+			fusedOp, immCmp = OpCmpGtJumpFalse, forLoopCmpGt
 		case ast.GTE:
-			fusedOp = OpCmpGteJumpFalse
+			fusedOp, immCmp = OpCmpGteJumpFalse, forLoopCmpGte
 		case ast.EQEQ:
-			fusedOp = OpCmpEqJumpFalse
+			fusedOp, immCmp = OpCmpEqJumpFalse, cmpImmEq
 		case ast.NEQ:
-			fusedOp = OpCmpNeqJumpFalse
+			fusedOp, immCmp = OpCmpNeqJumpFalse, cmpImmNeq
 		}
 		if fusedOp != OpNop {
 			saved := c.nextReg
+			if rv, ok := tryEvalConstScalar(ce.RHS); ok && rv.Kind == KindInt {
+				val := rv.Int()
+				if val >= math.MinInt16 && val <= math.MaxInt16 {
+					lReg, err := c.compileExprToReg(ce.LHS)
+					if err != nil {
+						return 0, err
+					}
+					jpc := c.emit(EncodeABC(OpCmpIntImmJumpFalse, lReg, uint16(int16(val)), 0, immCmp), ce.OpPos)
+					c.restoreTemp(saved)
+					return jpc, nil
+				}
+			}
 			allowConstList := ce.Op == ast.EQEQ || ce.Op == ast.NEQ
 			lReg, err := c.compileOperandToReg(ce.LHS, allowConstList)
 			if err != nil {
@@ -2208,16 +2395,27 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 	case ast.TypeArithmeticExpr:
 		ae := node.ArithmeticExpr()
 		saved := c.nextReg
-		if ae.Op == ast.ADD && ae.RHS.NodeType == ast.TypeIntegerLiteral {
+		if ae.RHS != nil && ae.RHS.NodeType == ast.TypeIntegerLiteral {
 			val := ae.RHS.IntegerLiteral().Val
 			if val >= math.MinInt16 && val <= math.MaxInt16 {
-				lReg, err := c.compileExprToReg(ae.LHS)
-				if err != nil {
-					return err
+				var immOp OpCode
+				switch ae.Op {
+				case ast.ADD:
+					immOp = OpAddIntImm
+				case ast.MUL:
+					immOp = OpMulIntImm
+				case ast.MOD:
+					immOp = OpModIntImm
 				}
-				c.emit(EncodeABC(OpAddIntImm, dst, lReg, uint16(int16(val)), 0), ae.OpPos)
-				c.restoreTemp(saved)
-				return nil
+				if immOp != OpNop {
+					lReg, err := c.compileExprToReg(ae.LHS)
+					if err != nil {
+						return err
+					}
+					c.emit(EncodeABC(immOp, dst, lReg, uint16(int16(val)), 0), ae.OpPos)
+					c.restoreTemp(saved)
+					return nil
+				}
 			}
 		}
 		lReg, err := c.compileExprToReg(ae.LHS)
@@ -2678,6 +2876,7 @@ func (c *compiler) compileCall(expr *ast.CallExpr, retBase uint16, retCount uint
 			if !ok {
 				return c.compileErr(expr.NamePos, "invalid use script reference: %q", refName)
 			}
+			c.prog.HasHostCalls = true
 			c.emit(EncodeABC(OpCallRef, refID, 0, 0, 0), expr.NamePos)
 			if retBase != NoReg && retCount > 0 && retCount != MultiBufRetCount {
 				c.emit(EncodeABC(OpLoadNil, retBase, 0, 0, 0), expr.NamePos)
@@ -2911,6 +3110,7 @@ func (c *compiler) compileBuiltinCall(name string, pos token.LnColPos, rawExpr *
 			ConstData: constData,
 		})
 		c.hasRawBuiltins = true
+		c.prog.HasHostCalls = true
 		c.emit(EncodeABC(OpCallRawBuiltin, 0, builtinID, siteID, 0), pos)
 		return nil
 	}
@@ -2967,6 +3167,7 @@ func (c *compiler) compileBuiltinCall(name string, pos token.LnColPos, rawExpr *
 		ConstData: constData,
 	})
 
+	c.prog.HasHostCalls = true
 	c.emit(EncodeABC(OpCallBuiltin, argBase, builtinID, siteID, uint8(argc)), pos)
 	c.restoreTemp(saved)
 	return nil

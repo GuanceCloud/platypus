@@ -616,6 +616,7 @@ func (v *VM) effectiveLegacyV1Funcs() map[string]runtime.FuncCall {
 		}
 	}
 	v.mergedV1Funcs = merged
+	v.hasColdState = true
 	return merged
 }
 
@@ -645,6 +646,7 @@ func (v *VM) effectiveLegacyV2Funcs() map[string]*runtimev2.Fn {
 		}
 	}
 	v.mergedV2Funcs = merged
+	v.hasColdState = true
 	return merged
 }
 

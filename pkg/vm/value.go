@@ -154,74 +154,73 @@ func ExternalRefValue(ref uint32) Value {
 	return Value{Kind: KindExternal, Ref: ref}
 }
 
-// SetInt mutates v in place without triggering a GC write barrier unless v
-// previously held a string.
+// SetInt mutates v in place without triggering a GC write barrier when v
+// already holds an int, and clears any stale string/container fields on kind change.
 func (v *Value) SetInt(n int64) {
-	if v.Kind == KindString {
-		v.Str = ""
+	if v.Kind == KindInt {
+		v.Bits = uint64(n)
+		return
 	}
-	v.Bits = uint64(n)
-	v.Ref = 0
-	v.Kind = KindInt
-	v.Flags = 0
-	v.Aux = 0
+	*v = Value{Bits: uint64(n), Kind: KindInt}
+}
+
+func (v *Value) setFloatBits(bits uint64) {
+	if v.Kind == KindFloat {
+		v.Bits = bits
+		return
+	}
+	*v = Value{Bits: bits, Kind: KindFloat}
 }
 
 func (v *Value) SetFloat(f float64) {
-	if v.Kind == KindString {
-		v.Str = ""
+	bits := math.Float64bits(f)
+	if v.Kind == KindFloat {
+		v.Bits = bits
+		return
 	}
-	v.Bits = math.Float64bits(f)
-	v.Ref = 0
-	v.Kind = KindFloat
-	v.Flags = 0
-	v.Aux = 0
+	*v = Value{Bits: bits, Kind: KindFloat}
+}
+
+func (v *Value) setBoolBits(bits uint64) {
+	if v.Kind == KindBool {
+		v.Bits = bits
+		return
+	}
+	*v = Value{Bits: bits, Kind: KindBool}
 }
 
 func (v *Value) SetBool(b bool) {
-	if v.Kind == KindString {
-		v.Str = ""
-	}
+	var bits uint64
 	if b {
-		v.Bits = 1
-	} else {
-		v.Bits = 0
+		bits = 1
 	}
-	v.Ref = 0
-	v.Kind = KindBool
-	v.Flags = 0
-	v.Aux = 0
+	if v.Kind == KindBool {
+		v.Bits = bits
+		return
+	}
+	*v = Value{Bits: bits, Kind: KindBool}
 }
 
 func (v *Value) SetNil() {
-	if v.Kind == KindString {
-		v.Str = ""
+	if v.Kind == KindNil {
+		return
 	}
-	v.Bits = 0
-	v.Ref = 0
-	v.Kind = KindNil
-	v.Flags = 0
-	v.Aux = 0
+	*v = Value{Kind: KindNil}
 }
 
 func (v *Value) SetUnbound() {
-	if v.Kind == KindString {
-		v.Str = ""
+	if v.Kind == KindUnbound {
+		return
 	}
-	v.Bits = 0
-	v.Ref = 0
-	v.Kind = KindUnbound
-	v.Flags = 0
-	v.Aux = 0
+	*v = Value{}
 }
 
 func (v *Value) SetString(s string) {
-	v.Str = s
-	v.Bits = 0
-	v.Ref = 0
-	v.Kind = KindString
-	v.Flags = 0
-	v.Aux = 0
+	if v.Kind == KindString {
+		v.Str = s
+		return
+	}
+	*v = Value{Str: s, Kind: KindString}
 }
 
 func (v Value) Int() int64     { return int64(v.Bits) }
@@ -261,10 +260,12 @@ func (v Value) AsInt() int64 {
 }
 
 const (
-	maxPooledListSlots = 128
-	maxPooledMapSlots  = 128
-	maxPooledExtSlots  = 64
-	maxContainerDepth  = 256
+	maxPooledListSlots  = 128
+	maxPooledMapSlots   = 128
+	maxPooledExtSlots   = 64
+	maxPooledFreeMaps   = 8
+	maxPooledMapEntries = 16
+	maxContainerDepth   = 256
 )
 
 type objKey struct {
@@ -284,10 +285,13 @@ type eqPair struct {
 // ObjectStore owns heap containers referenced by Value.Ref (1-based).
 // Containers are released on VM.Reset with bounded capacity guards.
 type ObjectStore struct {
-	Lists      [][]Value
-	Maps       []map[string]Value
-	Externals  []any
-	ConstLists [][]Value // read-only view of Program.ConstLists during execution
+	Lists       [][]Value
+	Maps        []map[string]Value
+	Externals   []any
+	ConstLists  [][]Value // read-only view of Program.ConstLists during execution
+	freeMaps    []map[string]Value
+	mapPoolable uint64 // bit i marks Maps[i] (i < 64) eligible for cleared reuse on Reset
+	dirty       bool
 }
 
 // ListSlice returns the backing slice for a KindList Value, supporting both
@@ -310,6 +314,7 @@ func (s *ObjectStore) AllocList(initCap int) (uint32, []Value) {
 		list = []Value{}
 	}
 	s.Lists = append(s.Lists, list)
+	s.dirty = true
 	return uint32(len(s.Lists)), list
 }
 
@@ -318,6 +323,7 @@ func (s *ObjectStore) PutList(list []Value) uint32 {
 		list = []Value{}
 	}
 	s.Lists = append(s.Lists, list)
+	s.dirty = true
 	return uint32(len(s.Lists))
 }
 
@@ -335,20 +341,51 @@ func (s *ObjectStore) SetList(ref uint32, list []Value) {
 }
 
 func (s *ObjectStore) AllocMap(initCap int) (uint32, map[string]Value) {
-	m := make(map[string]Value, initCap)
+	var m map[string]Value
+	if initCap <= maxPooledMapEntries && len(s.freeMaps) > 0 {
+		last := len(s.freeMaps) - 1
+		m = s.freeMaps[last]
+		s.freeMaps[last] = nil
+		s.freeMaps = s.freeMaps[:last]
+	} else {
+		m = make(map[string]Value, initCap)
+	}
+	idx := len(s.Maps)
 	s.Maps = append(s.Maps, m)
-	return uint32(len(s.Maps)), m
+	s.dirty = true
+	if initCap <= maxPooledMapEntries && idx < 64 {
+		s.mapPoolable |= uint64(1) << uint(idx)
+	}
+	return uint32(idx + 1), m
 }
 
-func (s *ObjectStore) GetMap(ref uint32) (map[string]Value, bool) {
+func (s *ObjectStore) getMap(ref uint32) (map[string]Value, bool) {
 	if ref == 0 || int(ref) > len(s.Maps) {
 		return nil, false
 	}
 	return s.Maps[ref-1], true
 }
 
+func (s *ObjectStore) markMapUnpoolable(ref uint32) {
+	if ref > 0 && ref <= 64 {
+		s.mapPoolable &^= uint64(1) << uint(ref-1)
+	}
+}
+
+func (s *ObjectStore) GetMap(ref uint32) (map[string]Value, bool) {
+	if ref == 0 || int(ref) > len(s.Maps) {
+		return nil, false
+	}
+	// External callers may mutate beyond bounds or retain the map; opt out of recycling.
+	if ref <= 64 {
+		s.mapPoolable &^= uint64(1) << uint(ref-1)
+	}
+	return s.Maps[ref-1], true
+}
+
 func (s *ObjectStore) AllocExternal(v any) uint32 {
 	s.Externals = append(s.Externals, v)
+	s.dirty = true
 	return uint32(len(s.Externals))
 }
 
@@ -360,34 +397,53 @@ func (s *ObjectStore) GetExternal(ref uint32) (any, bool) {
 }
 
 func (s *ObjectStore) Reset() {
-	if cap(s.Lists) > maxPooledListSlots {
-		s.Lists = nil
-	} else {
-		for i := range s.Lists {
-			s.Lists[i] = nil
+	if len(s.Lists) > 0 || cap(s.Lists) > maxPooledListSlots {
+		if cap(s.Lists) > maxPooledListSlots {
+			s.Lists = nil
+		} else {
+			for i := range s.Lists {
+				s.Lists[i] = nil
+			}
+			s.Lists = s.Lists[:0]
 		}
-		s.Lists = s.Lists[:0]
 	}
 
-	if cap(s.Maps) > maxPooledMapSlots {
-		s.Maps = nil
-	} else {
-		for i := range s.Maps {
-			s.Maps[i] = nil
+	if len(s.Maps) > 0 || cap(s.Maps) > maxPooledMapSlots {
+		if cap(s.Maps) > maxPooledMapSlots {
+			s.Maps = nil
+			s.freeMaps = nil
+		} else {
+			poolable := s.mapPoolable
+			for i, m := range s.Maps {
+				if i < 64 && (poolable&(uint64(1)<<uint(i))) != 0 &&
+					m != nil && len(m) <= maxPooledMapEntries && len(s.freeMaps) < maxPooledFreeMaps {
+					for k := range m {
+						delete(m, k)
+					}
+					s.freeMaps = append(s.freeMaps, m)
+				}
+				s.Maps[i] = nil
+			}
+			s.Maps = s.Maps[:0]
 		}
-		s.Maps = s.Maps[:0]
+		s.mapPoolable = 0
 	}
 
-	if cap(s.Externals) > maxPooledExtSlots {
-		s.Externals = nil
-	} else {
-		for i := range s.Externals {
-			s.Externals[i] = nil
+	if len(s.Externals) > 0 || cap(s.Externals) > maxPooledExtSlots {
+		if cap(s.Externals) > maxPooledExtSlots {
+			s.Externals = nil
+		} else {
+			for i := range s.Externals {
+				s.Externals[i] = nil
+			}
+			s.Externals = s.Externals[:0]
 		}
-		s.Externals = s.Externals[:0]
 	}
 
-	s.ConstLists = nil
+	if s.ConstLists != nil {
+		s.ConstLists = nil
+	}
+	s.dirty = false
 }
 
 type fromAnyKey struct {
@@ -548,7 +604,7 @@ func (s *ObjectStore) toAnyRec(v Value, depth int, seen map[objKey]any) (any, as
 		}
 		return out, ast.List
 	case KindMap:
-		m, ok := s.GetMap(v.Ref)
+		m, ok := s.getMap(v.Ref)
 		if !ok {
 			return map[string]any{}, ast.Map
 		}
@@ -595,7 +651,7 @@ func (s *ObjectStore) Truthy(v Value) bool {
 		list, ok := s.ListSlice(v)
 		return ok && len(list) != 0
 	case KindMap:
-		m, ok := s.GetMap(v.Ref)
+		m, ok := s.getMap(v.Ref)
 		return ok && len(m) != 0
 	default:
 		return false
@@ -691,8 +747,8 @@ func (s *ObjectStore) equalRec(a, b Value, compatFloatIntEq, strict bool, depth 
 		if b.Kind != KindMap {
 			return false
 		}
-		ma, okA := s.GetMap(a.Ref)
-		mb, okB := s.GetMap(b.Ref)
+		ma, okA := s.getMap(a.Ref)
+		mb, okB := s.getMap(b.Ref)
 		if !okA || !okB || len(ma) != len(mb) {
 			return false
 		}

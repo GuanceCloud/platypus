@@ -176,6 +176,9 @@ func linkBundleDFS(name string, prog *Program, sPath *bundleSearchPath, state *b
 			prog.Refs[refID] = childProg
 		}
 		prog.Effects |= childProg.Effects
+		if childProg.HasHostCalls {
+			prog.HasHostCalls = true
+		}
 		if err := mergeChildKeys(prog, childProg); err != nil {
 			linkErr := errchain.NewErr(prog.Name, site.Pos, err.Error())
 			state.failed[name] = linkErr

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"reflect"
 	"strings"
 	"sync"
@@ -30,7 +31,20 @@ const (
 	maxPooledIterKeys     = 256
 	maxPooledMultiBuf     = 64
 	maxPooledRefProgs     = 32
+	signalCheckStride     = 64 // power of 2: batch Signal/SignalV2 checks on loop back-edges
 	runeErrorStr          = string(utf8.RuneError)
+)
+
+const (
+	optFlagInput uint16 = 1 << iota
+	optFlagSlotInput
+	optFlagHostPoint
+	optFlagSignal
+	optFlagSignalV2
+	optFlagPrivate
+	optFlagPrivateV2
+	optFlagLegacyV1
+	optFlagLegacyV2
 )
 
 var (
@@ -104,41 +118,45 @@ func (st *iterState) reset() {
 // A single VM must not be used concurrently by multiple goroutines; use Run()
 // or Acquire()/Release() for concurrency-safe pooling.
 type VM struct {
-	Objects ObjectStore
-
-	regs    []Value
-	regHigh int
-	frames  []CallFrame
-	iters   []iterState
-
+	// Hot per-execution state grouped together for cache locality.
+	regs           []Value
+	regHigh        int
+	frames         []CallFrame
 	prog           *Program
 	input          runtime.Input
 	slotInput      SlotInput
 	hostPoint      any
 	signal         runtime.Signal
 	signalV2       runtimev2.Signal
-	private        map[string]any
-	privateV2      map[runtimev2.TaskP]any
-	legacyV1Funcs  map[string]runtime.FuncCall
-	legacyV2Funcs  map[string]*runtimev2.Fn
 	fuel           int64
-	fuelEnabled    bool
 	maxCallDepth   int
 	maxStringBytes int
+	optMask        uint16
+	fuelEnabled    bool
 	exited         bool
 	frameExited    bool
 	dirty          bool
+	hasColdState   bool
+	inHostCall     bool
+	hostCallPC     uint32
+
+	Objects ObjectStore
+	iters   []iterState
+
+	// Cold / optional state cleared only when touched (tracked by optMask / hasColdState).
+	private       map[string]any
+	privateV2     map[runtimev2.TaskP]any
+	legacyV1Funcs map[string]runtime.FuncCall
+	legacyV2Funcs map[string]*runtimev2.Fn
 
 	refProgs     []*Program
 	dynLocals    []map[string]dynLocalEntry
 	hasDynLocals bool
 
-	multiBuf     []Value
-	multiMarks   []int
-	multiScratch [16]Value
-
-	inHostCall bool
-	hostCallPC uint32
+	multiBuf          []Value
+	multiMarks        []int
+	multiScratchDirty bool
+	multiScratch      [16]Value
 
 	inputMapCache  map[uintptr]uint32
 	inputMapBack   map[uint32]map[string]any
@@ -291,6 +309,7 @@ func (v *VM) acquireBridgeV1() (*runtime.Task, bool) {
 	if !v.bridgeV1Busy {
 		if v.bridgeV1 == nil {
 			v.bridgeV1 = runtime.GetContext()
+			v.hasColdState = true
 		}
 		v.bridgeV1Busy = true
 		return v.bridgeV1, false
@@ -310,6 +329,7 @@ func (v *VM) acquireBridgeV2() (*runtimev2.Task, bool) {
 	if !v.bridgeV2Busy {
 		if v.bridgeV2 == nil {
 			v.bridgeV2 = runtimev2.GetTask("", nil)
+			v.hasColdState = true
 		}
 		v.bridgeV2Busy = true
 		return v.bridgeV2, false
@@ -442,6 +462,7 @@ func (v *VM) SetLocal(name string, val Value) {
 		m[name] = dynLocalEntry{val: val, startPC: startPC, endPC: endPC}
 	}
 	v.hasDynLocals = true
+	v.hasColdState = true
 }
 
 // ResolveKey walks active lexical scopes of the current frame innermost to
@@ -511,6 +532,7 @@ func (v *VM) boxInputRec(raw any, dt ast.DType, depth int) Value {
 			v.inputMapBack = make(map[uint32]map[string]any, 4)
 		}
 		v.inputMapBack[ref] = goMap
+		v.hasColdState = true
 		for k, elem := range goMap {
 			ev, edt := ast.DectDataType(elem)
 			vmMap[k] = v.boxInputRec(ev, edt, depth+1)
@@ -548,6 +570,7 @@ func (v *VM) boxInputRec(raw any, dt ast.DType, depth int) Value {
 			v.inputListBack = make(map[uint32][]any, 4)
 		}
 		v.inputListBack[ref] = goList
+		v.hasColdState = true
 		for i, elem := range goList {
 			ev, edt := ast.DectDataType(elem)
 			vmList[i] = v.boxInputRec(ev, edt, depth+1)
@@ -579,7 +602,7 @@ func (v *VM) toAnyForHostWrite(val Value, depth int, seen map[objKey]any) any {
 				return goMap
 			}
 		}
-		vmMap, ok := v.Objects.GetMap(val.Ref)
+		vmMap, ok := v.Objects.getMap(val.Ref)
 		if !ok {
 			return map[string]any{}
 		}
@@ -592,6 +615,7 @@ func (v *VM) toAnyForHostWrite(val Value, depth int, seen map[objKey]any) any {
 			v.inputMapBack = make(map[uint32]map[string]any, 4)
 		}
 		v.inputMapBack[val.Ref] = out
+		v.hasColdState = true
 		if ptr := reflect.ValueOf(out).Pointer(); ptr != 0 {
 			if v.inputMapCache == nil {
 				v.inputMapCache = make(map[uintptr]uint32, 4)
@@ -623,6 +647,7 @@ func (v *VM) toAnyForHostWrite(val Value, depth int, seen map[objKey]any) any {
 			v.inputListBack = make(map[uint32][]any, 4)
 		}
 		v.inputListBack[val.Ref] = out
+		v.hasColdState = true
 		if len(out) > 0 {
 			if ptr := reflect.ValueOf(out).Pointer(); ptr != 0 {
 				if v.inputListCache == nil {
@@ -695,6 +720,7 @@ func (v *VM) SetCallResult(site *CallSite, idx int, val Value) bool {
 	}
 	if site.RetCount == MultiBufRetCount {
 		v.multiBuf = append(v.multiBuf, val)
+		v.hasColdState = true
 		return true
 	}
 	if site.RetBase == NoReg || idx >= int(site.RetCount) {
@@ -717,6 +743,7 @@ func (v *VM) WriteCallResults(site *CallSite, vals []Value) int {
 	}
 	if site.RetCount == MultiBufRetCount {
 		v.multiBuf = append(v.multiBuf, vals...)
+		v.hasColdState = true
 		return len(vals)
 	}
 	if site.RetBase == NoReg || site.RetCount == 0 {
@@ -803,8 +830,14 @@ func (v *VM) pushRefFrame(childProg *Program, curPC uint32, saveCallerPC uint32)
 	}
 
 	v.refProgs = append(v.refProgs, v.prog)
+	v.hasColdState = true
 	v.prog = childProg
-	v.Objects.ConstLists = childProg.ConstLists
+	if len(childProg.ConstLists) > 0 {
+		v.Objects.ConstLists = childProg.ConstLists
+		v.Objects.dirty = true
+	} else {
+		v.Objects.ConstLists = nil
+	}
 
 	v.frames = append(v.frames, CallFrame{
 		FnID:      0,
@@ -817,6 +850,22 @@ func (v *VM) pushRefFrame(childProg *Program, curPC uint32, saveCallerPC uint32)
 		Flags:     FrameFlagRefRun,
 	})
 	return nil
+}
+
+func clearRegRange(regs []Value, start, end int) {
+	for i := start; i < end; i++ {
+		r := &regs[i]
+		if r.Kind != KindUnbound {
+			if r.Kind == KindString {
+				r.Str = ""
+			}
+			r.Bits = 0
+			r.Ref = 0
+			r.Kind = KindUnbound
+			r.Flags = 0
+			r.Aux = 0
+		}
+	}
 }
 
 func (v *VM) popSingleFrame(frameIdx int, preserveRet bool) {
@@ -836,16 +885,10 @@ func (v *VM) popSingleFrame(frameIdx int, preserveRet bool) {
 	retStart := int(callee.RetBase)
 	retEnd := retStart + int(callee.RetCount)
 	if !preserveRet || callee.RetCount == 0 || retEnd <= clearStart || retStart >= clearEnd {
-		for i := clearStart; i < clearEnd; i++ {
-			regs[i] = Value{}
-		}
+		clearRegRange(regs, clearStart, clearEnd)
 	} else {
-		for i := clearStart; i < retStart; i++ {
-			regs[i] = Value{}
-		}
-		for i := retEnd; i < clearEnd; i++ {
-			regs[i] = Value{}
-		}
+		clearRegRange(regs, clearStart, retStart)
+		clearRegRange(regs, retEnd, clearEnd)
 	}
 
 	if calleeProto.NumIters > 0 {
@@ -981,9 +1024,7 @@ func (v *VM) Reset() {
 		if limit > len(v.regs) {
 			limit = len(v.regs)
 		}
-		for i := 0; i < limit; i++ {
-			v.regs[i] = Value{}
-		}
+		clearRegRange(v.regs, 0, limit)
 	}
 	v.regHigh = 0
 
@@ -993,24 +1034,80 @@ func (v *VM) Reset() {
 		v.frames = v.frames[:0]
 	}
 
-	if cap(v.iters) > maxPooledIters {
-		v.iters = make([]iterState, 0, 4)
-	} else {
-		for i := range v.iters {
-			v.iters[i].reset()
-		}
-		v.iters = v.iters[:0]
+	if v.Objects.dirty {
+		v.Objects.Reset()
 	}
 
-	v.Objects.Reset()
-	if cap(v.refProgs) > maxPooledRefProgs {
-		v.refProgs = nil
-	} else {
-		for i := range v.refProgs {
-			v.refProgs[i] = nil
-		}
-		v.refProgs = v.refProgs[:0]
+	if v.hasColdState {
+		v.resetColdState()
 	}
+
+	if mask := v.optMask; mask != 0 {
+		if mask&optFlagInput != 0 {
+			v.input = nil
+		}
+		if mask&optFlagSlotInput != 0 {
+			v.slotInput = nil
+		}
+		if mask&optFlagHostPoint != 0 {
+			v.hostPoint = nil
+		}
+		if mask&optFlagSignal != 0 {
+			v.signal = nil
+		}
+		if mask&optFlagSignalV2 != 0 {
+			v.signalV2 = nil
+		}
+		if mask&optFlagPrivate != 0 {
+			v.private = nil
+		}
+		if mask&optFlagPrivateV2 != 0 {
+			v.privateV2 = nil
+		}
+		if mask&optFlagLegacyV1 != 0 {
+			v.legacyV1Funcs = nil
+		}
+		if mask&optFlagLegacyV2 != 0 {
+			v.legacyV2Funcs = nil
+		}
+		v.optMask = 0
+	}
+
+	v.prog = nil
+	v.fuel = 0
+	v.fuelEnabled = false
+	v.maxCallDepth = 0
+	v.maxStringBytes = 0
+	v.exited = false
+	v.frameExited = false
+	v.inHostCall = false
+	v.hostCallPC = 0
+	v.dirty = false
+}
+
+func (v *VM) resetColdState() {
+	if len(v.iters) > 0 || cap(v.iters) > maxPooledIters {
+		if cap(v.iters) > maxPooledIters {
+			v.iters = make([]iterState, 0, 4)
+		} else {
+			for i := range v.iters {
+				v.iters[i].reset()
+			}
+			v.iters = v.iters[:0]
+		}
+	}
+
+	if len(v.refProgs) > 0 || cap(v.refProgs) > maxPooledRefProgs {
+		if cap(v.refProgs) > maxPooledRefProgs {
+			v.refProgs = nil
+		} else {
+			for i := range v.refProgs {
+				v.refProgs[i] = nil
+			}
+			v.refProgs = v.refProgs[:0]
+		}
+	}
+
 	if v.hasDynLocals {
 		for i := range v.dynLocals {
 			v.dynLocals[i] = nil
@@ -1018,30 +1115,49 @@ func (v *VM) Reset() {
 		v.dynLocals = v.dynLocals[:0]
 		v.hasDynLocals = false
 	}
-	if cap(v.multiBuf) > maxPooledMultiBuf {
-		v.multiBuf = nil
-	} else {
-		for i := range v.multiBuf {
-			v.multiBuf[i] = Value{}
+
+	if len(v.multiBuf) > 0 || cap(v.multiBuf) > maxPooledMultiBuf {
+		if cap(v.multiBuf) > maxPooledMultiBuf {
+			v.multiBuf = nil
+		} else {
+			for i := range v.multiBuf {
+				v.multiBuf[i] = Value{}
+			}
+			v.multiBuf = v.multiBuf[:0]
 		}
-		v.multiBuf = v.multiBuf[:0]
 	}
-	if cap(v.multiMarks) > maxPooledMultiBuf {
-		v.multiMarks = nil
-	} else {
-		v.multiMarks = v.multiMarks[:0]
+
+	if len(v.multiMarks) > 0 || cap(v.multiMarks) > maxPooledMultiBuf {
+		if cap(v.multiMarks) > maxPooledMultiBuf {
+			v.multiMarks = nil
+		} else {
+			v.multiMarks = v.multiMarks[:0]
+		}
 	}
-	for i := range v.multiScratch {
-		v.multiScratch[i] = Value{}
+
+	if v.multiScratchDirty {
+		clearValueSlice(v.multiScratch[:])
+		v.multiScratchDirty = false
 	}
-	v.inHostCall = false
-	v.hostCallPC = 0
-	v.inputMapCache = nil
-	v.inputMapBack = nil
-	v.inputListCache = nil
-	v.inputListBack = nil
-	v.mergedV1Funcs = nil
-	v.mergedV2Funcs = nil
+
+	if v.inputMapCache != nil {
+		v.inputMapCache = nil
+	}
+	if v.inputMapBack != nil {
+		v.inputMapBack = nil
+	}
+	if v.inputListCache != nil {
+		v.inputListCache = nil
+	}
+	if v.inputListBack != nil {
+		v.inputListBack = nil
+	}
+	if v.mergedV1Funcs != nil {
+		v.mergedV1Funcs = nil
+	}
+	if v.mergedV2Funcs != nil {
+		v.mergedV2Funcs = nil
+	}
 	if v.bridgeV1 != nil {
 		runtime.PutContext(v.bridgeV1)
 		v.bridgeV1 = nil
@@ -1052,24 +1168,7 @@ func (v *VM) Reset() {
 		v.bridgeV2 = nil
 		v.bridgeV2Busy = false
 	}
-
-	v.prog = nil
-	v.input = nil
-	v.slotInput = nil
-	v.hostPoint = nil
-	v.signal = nil
-	v.signalV2 = nil
-	v.private = nil
-	v.privateV2 = nil
-	v.legacyV1Funcs = nil
-	v.legacyV2Funcs = nil
-	v.fuel = 0
-	v.fuelEnabled = false
-	v.maxCallDepth = 0
-	v.maxStringBytes = 0
-	v.exited = false
-	v.frameExited = false
-	v.dirty = false
+	v.hasColdState = false
 }
 
 func (v *VM) ensureRegs(needed int) {
@@ -1090,6 +1189,7 @@ func (v *VM) ensureRegs(needed int) {
 }
 
 func (v *VM) ensureIters(needed int) {
+	v.hasColdState = true
 	if needed <= len(v.iters) {
 		return
 	}
@@ -1123,6 +1223,39 @@ func (v *VM) runErr(pc uint32, msg string) error {
 
 // Execute runs a compiled Program from its entry function (FnID=0).
 func (v *VM) Execute(prog *Program, opts ExecOptions) error {
+	return v.executeOpts(prog, &opts)
+}
+
+// ExecuteBatch runs prog count times on v without per-record sync.Pool churn.
+// Before each execution i in [0, count), if bind != nil it may populate
+// per-record fields on opts (such as Input, SlotInput, HostPoint, or Private).
+// Execution stops at the first error returned.
+func (v *VM) ExecuteBatch(prog *Program, baseOpts ExecOptions, count int, bind func(i int, opts *ExecOptions)) error {
+	if prog == nil || len(prog.Code) == 0 || count <= 0 {
+		if v.dirty {
+			v.Reset()
+		}
+		return nil
+	}
+	if bind == nil {
+		for i := 0; i < count; i++ {
+			if err := v.executeOpts(prog, &baseOpts); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for i := 0; i < count; i++ {
+		opts := baseOpts
+		bind(i, &opts)
+		if err := v.executeOpts(prog, &opts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (v *VM) executeOpts(prog *Program, opts *ExecOptions) error {
 	if prog == nil || len(prog.Code) == 0 {
 		if v.dirty {
 			v.Reset()
@@ -1135,20 +1268,55 @@ func (v *VM) Execute(prog *Program, opts ExecOptions) error {
 	v.dirty = true
 
 	v.prog = prog
-	v.Objects.ConstLists = prog.ConstLists
-	v.input = opts.Input
+	if len(prog.ConstLists) > 0 {
+		v.Objects.ConstLists = prog.ConstLists
+		v.Objects.dirty = true
+	}
+
+	var mask uint16
+	if opts.Input != nil {
+		v.input = opts.Input
+		mask |= optFlagInput
+	}
 	if opts.SlotInput != nil {
 		v.slotInput = opts.SlotInput
-	} else if si, ok := opts.Input.(SlotInput); ok {
-		v.slotInput = si
+		mask |= optFlagSlotInput
+	} else if opts.Input != nil {
+		if si, ok := opts.Input.(SlotInput); ok {
+			v.slotInput = si
+			mask |= optFlagSlotInput
+		}
 	}
-	v.hostPoint = opts.HostPoint
-	v.signal = opts.Signal
-	v.signalV2 = opts.SignalV2
-	v.private = opts.Private
-	v.privateV2 = opts.PrivateV2
-	v.legacyV1Funcs = opts.LegacyV1Funcs
-	v.legacyV2Funcs = opts.LegacyV2Funcs
+	if opts.HostPoint != nil {
+		v.hostPoint = opts.HostPoint
+		mask |= optFlagHostPoint
+	}
+	if opts.Signal != nil {
+		v.signal = opts.Signal
+		mask |= optFlagSignal
+	}
+	if opts.SignalV2 != nil {
+		v.signalV2 = opts.SignalV2
+		mask |= optFlagSignalV2
+	}
+	if opts.Private != nil {
+		v.private = opts.Private
+		mask |= optFlagPrivate
+	}
+	if opts.PrivateV2 != nil {
+		v.privateV2 = opts.PrivateV2
+		mask |= optFlagPrivateV2
+	}
+	if opts.LegacyV1Funcs != nil {
+		v.legacyV1Funcs = opts.LegacyV1Funcs
+		mask |= optFlagLegacyV1
+	}
+	if opts.LegacyV2Funcs != nil {
+		v.legacyV2Funcs = opts.LegacyV2Funcs
+		mask |= optFlagLegacyV2
+	}
+	v.optMask = mask
+
 	if opts.Fuel > 0 {
 		v.fuel = opts.Fuel
 		v.fuelEnabled = true
@@ -1170,17 +1338,22 @@ func (v *VM) Execute(prog *Program, opts ExecOptions) error {
 		v.ensureIters(int(entry.NumIters))
 	}
 
-	v.frames = append(v.frames, CallFrame{
-		FnID:      0,
-		PC:        entry.StartPC,
-		Base:      0,
-		RetBase:   0,
-		SavedHigh: 0,
-		IterBase:  0,
-		RetCount:  0,
-	})
+	if cap(v.frames) > 0 {
+		v.frames = v.frames[:1]
+		v.frames[0] = CallFrame{PC: entry.StartPC}
+	} else {
+		v.frames = append(v.frames, CallFrame{PC: entry.StartPC})
+	}
 
-	return v.runLoop(0)
+	if !prog.HasHostCalls &&
+		len(prog.Builtins) == 0 && len(prog.Refs) == 0 && len(prog.RefNames) == 0 &&
+		!v.inHostCall {
+		if err := v.runLoopInner(0); err != nil {
+			return v.unwindError(0, err)
+		}
+		return nil
+	}
+	return v.runLoopRecover(0)
 }
 
 func clearValueSlice(s []Value) {
@@ -1189,7 +1362,21 @@ func clearValueSlice(s []Value) {
 	}
 }
 
-func (v *VM) runLoop(minDepth int) (runErr error) {
+func (v *VM) runLoop(minDepth int) error {
+	// Pure scripts without any builtin, raw-builtin, or ref-script calls cannot
+	// set v.inHostCall, so skipping defer recover() preserves exact semantics.
+	if v.prog != nil && !v.prog.HasHostCalls &&
+		len(v.prog.Builtins) == 0 && len(v.prog.Refs) == 0 && len(v.prog.RefNames) == 0 &&
+		!v.inHostCall {
+		if err := v.runLoopInner(minDepth); err != nil {
+			return v.unwindError(minDepth, err)
+		}
+		return nil
+	}
+	return v.runLoopRecover(minDepth)
+}
+
+func (v *VM) runLoopRecover(minDepth int) (runErr error) {
 	prevInHostCall := v.inHostCall
 	prevHostCallPC := v.hostCallPC
 	v.inHostCall = false
@@ -1200,7 +1387,10 @@ func (v *VM) runLoop(minDepth int) (runErr error) {
 				panicPC := v.hostCallPC
 				v.inHostCall = prevInHostCall
 				v.hostCallPC = prevHostCallPC
-				clearValueSlice(v.multiScratch[:])
+				if v.multiScratchDirty {
+					clearValueSlice(v.multiScratch[:])
+					v.multiScratchDirty = false
+				}
 				runErr = v.unwindError(minDepth, v.runErr(panicPC, fmt.Sprintf("builtin panic: %v", r)))
 				return
 			}
@@ -1266,6 +1456,7 @@ func (v *VM) callUserFn(fnID uint32, args []Value) ([]Value, error) {
 	}
 
 	mark := len(v.multiBuf)
+	v.hasColdState = true
 	v.frames = append(v.frames, CallFrame{
 		FnID:      fnID,
 		PC:        fnProto.StartPC,
@@ -1305,7 +1496,11 @@ func (v *VM) runLoopInner(minDepth int) error {
 		iterBase      uint32
 		pc            uint32
 		regs          []Value
+		sigTick       uint32
 	)
+	fuelEnabled := v.fuelEnabled
+	hasSignal := v.signal != nil || v.signalV2 != nil
+	hasGuard := fuelEnabled || hasSignal
 
 reloadFrame:
 	prog = v.prog
@@ -1356,7 +1551,11 @@ reloadFrame:
 			regs[base+uint32(inst.A())].SetNil()
 
 		case OpLoadBool:
-			regs[base+uint32(inst.A())].SetBool(inst.B() != 0)
+			var b uint64
+			if inst.B() != 0 {
+				b = 1
+			}
+			regs[base+uint32(inst.A())].setBoolBits(b)
 
 		case OpLoadUnbound:
 			regs[base+uint32(inst.A())].SetUnbound()
@@ -1427,11 +1626,11 @@ reloadFrame:
 			imm := int64(int16(inst.C()))
 			bv := regs[b]
 			if bv.Kind == KindInt {
-				regs[a].SetInt(bv.Int() + imm)
+				regs[a].SetInt(int64(bv.Bits) + imm)
 				continue
 			}
 			if bv.Kind == KindFloat {
-				regs[a].SetFloat(bv.Float() + float64(imm))
+				regs[a].setFloatBits(math.Float64bits(bv.Float() + float64(imm)))
 				continue
 			}
 			if bv.Kind == KindBool {
@@ -1445,7 +1644,7 @@ reloadFrame:
 			lv := regs[base+uint32(inst.B())]
 			rv := regs[base+uint32(inst.C())]
 			if lv.Kind == KindInt && rv.Kind == KindInt {
-				regs[a].SetInt(lv.Int() + rv.Int())
+				regs[a].SetInt(int64(lv.Bits) + int64(rv.Bits))
 				continue
 			}
 			if lv.Kind == KindString && rv.Kind == KindString {
@@ -1457,7 +1656,7 @@ reloadFrame:
 			}
 			if isNumericKind(lv.Kind) && isNumericKind(rv.Kind) {
 				if lv.Kind == KindFloat || rv.Kind == KindFloat {
-					regs[a].SetFloat(lv.AsFloat() + rv.AsFloat())
+					regs[a].setFloatBits(math.Float64bits(lv.AsFloat() + rv.AsFloat()))
 				} else {
 					regs[a].SetInt(lv.AsInt() + rv.AsInt())
 				}
@@ -1470,12 +1669,12 @@ reloadFrame:
 			lv := regs[base+uint32(inst.B())]
 			rv := regs[base+uint32(inst.C())]
 			if lv.Kind == KindInt && rv.Kind == KindInt {
-				regs[a].SetInt(lv.Int() - rv.Int())
+				regs[a].SetInt(int64(lv.Bits) - int64(rv.Bits))
 				continue
 			}
 			if isNumericKind(lv.Kind) && isNumericKind(rv.Kind) {
 				if lv.Kind == KindFloat || rv.Kind == KindFloat {
-					regs[a].SetFloat(lv.AsFloat() - rv.AsFloat())
+					regs[a].setFloatBits(math.Float64bits(lv.AsFloat() - rv.AsFloat()))
 				} else {
 					regs[a].SetInt(lv.AsInt() - rv.AsInt())
 				}
@@ -1488,12 +1687,12 @@ reloadFrame:
 			lv := regs[base+uint32(inst.B())]
 			rv := regs[base+uint32(inst.C())]
 			if lv.Kind == KindInt && rv.Kind == KindInt {
-				regs[a].SetInt(lv.Int() * rv.Int())
+				regs[a].SetInt(int64(lv.Bits) * int64(rv.Bits))
 				continue
 			}
 			if isNumericKind(lv.Kind) && isNumericKind(rv.Kind) {
 				if lv.Kind == KindFloat || rv.Kind == KindFloat {
-					regs[a].SetFloat(lv.AsFloat() * rv.AsFloat())
+					regs[a].setFloatBits(math.Float64bits(lv.AsFloat() * rv.AsFloat()))
 				} else {
 					regs[a].SetInt(lv.AsInt() * rv.AsInt())
 				}
@@ -1501,16 +1700,34 @@ reloadFrame:
 			}
 			return v.runErr(curPC, formatValueError(ast.MUL, lv.Kind, rv.Kind).Error())
 
+		case OpMulIntImm:
+			a := base + uint32(inst.A())
+			bv := regs[base+uint32(inst.B())]
+			imm := int64(int16(inst.C()))
+			if bv.Kind == KindInt {
+				regs[a].SetInt(int64(bv.Bits) * imm)
+				continue
+			}
+			if bv.Kind == KindFloat {
+				regs[a].setFloatBits(math.Float64bits(bv.Float() * float64(imm)))
+				continue
+			}
+			if bv.Kind == KindBool {
+				regs[a].SetInt(bv.AsInt() * imm)
+				continue
+			}
+			return v.runErr(curPC, formatValueError(ast.MUL, bv.Kind, KindInt).Error())
+
 		case OpDiv:
 			a := base + uint32(inst.A())
 			lv := regs[base+uint32(inst.B())]
 			rv := regs[base+uint32(inst.C())]
 			if lv.Kind == KindInt && rv.Kind == KindInt {
-				d := rv.Int()
+				d := int64(rv.Bits)
 				if d == 0 {
 					return v.runErr(curPC, "integer division by zero")
 				}
-				regs[a].SetInt(lv.Int() / d)
+				regs[a].SetInt(int64(lv.Bits) / d)
 				continue
 			}
 			if isNumericKind(lv.Kind) && isNumericKind(rv.Kind) {
@@ -1519,7 +1736,7 @@ reloadFrame:
 					if d == 0 {
 						return v.runErr(curPC, "float division by zero")
 					}
-					regs[a].SetFloat(lv.AsFloat() / d)
+					regs[a].setFloatBits(math.Float64bits(lv.AsFloat() / d))
 				} else {
 					d := rv.AsInt()
 					if d == 0 {
@@ -1536,11 +1753,11 @@ reloadFrame:
 			lv := regs[base+uint32(inst.B())]
 			rv := regs[base+uint32(inst.C())]
 			if lv.Kind == KindInt && rv.Kind == KindInt {
-				d := rv.Int()
+				d := int64(rv.Bits)
 				if d == 0 {
 					return v.runErr(curPC, "integer modulo by zero")
 				}
-				regs[a].SetInt(lv.Int() % d)
+				regs[a].SetInt(int64(lv.Bits) % d)
 				continue
 			}
 			if isNumericKind(lv.Kind) && isNumericKind(rv.Kind) {
@@ -1555,6 +1772,29 @@ reloadFrame:
 				continue
 			}
 			return v.runErr(curPC, formatValueError(ast.MOD, lv.Kind, rv.Kind).Error())
+
+		case OpModIntImm:
+			a := base + uint32(inst.A())
+			bv := regs[base+uint32(inst.B())]
+			imm := int64(int16(inst.C()))
+			if bv.Kind == KindInt {
+				if imm == 0 {
+					return v.runErr(curPC, "integer modulo by zero")
+				}
+				regs[a].SetInt(int64(bv.Bits) % imm)
+				continue
+			}
+			if bv.Kind == KindFloat {
+				return v.runErr(curPC, "float does not support modulo operations")
+			}
+			if bv.Kind == KindBool {
+				if imm == 0 {
+					return v.runErr(curPC, "integer modulo by zero")
+				}
+				regs[a].SetInt(bv.AsInt() % imm)
+				continue
+			}
+			return v.runErr(curPC, formatValueError(ast.MOD, bv.Kind, KindInt).Error())
 
 		case OpNeg:
 			a := base + uint32(inst.A())
@@ -1595,19 +1835,31 @@ reloadFrame:
 		case OpNot:
 			a := base + uint32(inst.A())
 			rv := regs[base+uint32(inst.B())]
-			regs[a].SetBool(!v.Objects.Truthy(rv))
+			var b uint64
+			if !v.Objects.Truthy(rv) {
+				b = 1
+			}
+			regs[a].setBoolBits(b)
 
 		case OpEq:
 			a := base + uint32(inst.A())
 			lv := regs[base+uint32(inst.B())]
 			rv := regs[base+uint32(inst.C())]
-			regs[a].SetBool(v.Objects.Equal(lv, rv, compatFloatEq))
+			var b uint64
+			if v.Objects.Equal(lv, rv, compatFloatEq) {
+				b = 1
+			}
+			regs[a].setBoolBits(b)
 
 		case OpNeq:
 			a := base + uint32(inst.A())
 			lv := regs[base+uint32(inst.B())]
 			rv := regs[base+uint32(inst.C())]
-			regs[a].SetBool(!v.Objects.Equal(lv, rv, compatFloatEq))
+			var b uint64
+			if !v.Objects.Equal(lv, rv, compatFloatEq) {
+				b = 1
+			}
+			regs[a].setBoolBits(b)
 
 		case OpLt, OpLte, OpGt, OpGte:
 			a := base + uint32(inst.A())
@@ -1617,7 +1869,11 @@ reloadFrame:
 			if err != nil {
 				return v.runErr(curPC, err.Error())
 			}
-			regs[a].SetBool(res)
+			var b uint64
+			if res {
+				b = 1
+			}
+			regs[a].setBoolBits(b)
 
 		case OpCmpLtJumpFalse:
 			lv := regs[base+uint32(inst.A())]
@@ -1713,6 +1969,40 @@ reloadFrame:
 				pc = uint32(inst.C())
 			}
 
+		case OpCmpIntImmJumpFalse:
+			lv := regs[base+uint32(inst.A())]
+			imm := int64(int16(inst.B()))
+			cmpKind := inst.Aux()
+			if lv.Kind == KindInt {
+				lhs := int64(lv.Bits)
+				var ok bool
+				switch cmpKind {
+				case forLoopCmpLt:
+					ok = lhs < imm
+				case forLoopCmpLte:
+					ok = lhs <= imm
+				case forLoopCmpGt:
+					ok = lhs > imm
+				case forLoopCmpGte:
+					ok = lhs >= imm
+				case cmpImmEq:
+					ok = lhs == imm
+				default:
+					ok = lhs != imm
+				}
+				if !ok {
+					pc = uint32(inst.C())
+				}
+				continue
+			}
+			ok, err := v.evalCmpIntImmSlow(lv, imm, cmpKind, compatFloatEq)
+			if err != nil {
+				return v.runErr(curPC, err.Error())
+			}
+			if !ok {
+				pc = uint32(inst.C())
+			}
+
 		case OpIn:
 			a := base + uint32(inst.A())
 			lv := regs[base+uint32(inst.B())]
@@ -1731,7 +2021,7 @@ reloadFrame:
 				if lv.Kind != KindString {
 					return v.runErr(curPC, fmt.Sprintf("unsupported lhs data type: %s", lv.Kind))
 				}
-				m, _ := v.Objects.GetMap(rv.Ref)
+				m, _ := v.Objects.getMap(rv.Ref)
 				_, found = m[lv.Str]
 			case KindString:
 				if lv.Kind != KindString {
@@ -1741,7 +2031,11 @@ reloadFrame:
 			default:
 				return v.runErr(curPC, fmt.Sprintf("unsupported rhs data type: %s", rv.Kind))
 			}
-			regs[a].SetBool(found)
+			var b uint64
+			if found {
+				b = 1
+			}
+			regs[a].setBoolBits(b)
 
 		case OpInConstList:
 			a := base + uint32(inst.A())
@@ -1773,7 +2067,11 @@ reloadFrame:
 					}
 				}
 			}
-			regs[a].SetBool(found)
+			var b uint64
+			if found {
+				b = 1
+			}
+			regs[a].setBoolBits(b)
 
 		case OpJump:
 			pc = uint32(inst.C())
@@ -1835,14 +2133,76 @@ reloadFrame:
 			}
 
 		case OpCheckFuel:
-			if v.fuelEnabled {
-				v.fuel--
-				if v.fuel < 0 {
-					return v.runErr(curPC, ErrFuelExhausted.Error())
+			if hasGuard {
+				if fuelEnabled {
+					v.fuel--
+					if v.fuel < 0 {
+						return v.runErr(curPC, ErrFuelExhausted.Error())
+					}
+				}
+				if hasSignal {
+					if inst.Aux() != 0 {
+						if v.signalTriggered() {
+							v.exited = true
+							return nil
+						}
+					} else {
+						if sigTick&(signalCheckStride-1) == 0 && v.signalTriggered() {
+							v.exited = true
+							return nil
+						}
+						sigTick++
+					}
 				}
 			}
-			if v.signalTriggered() {
-				v.exited = true
+
+		case OpForLoopInt:
+			idxSlot := base + uint32(inst.A())
+			limSlot := base + uint32(inst.B())
+			aux := inst.Aux()
+			step := int64(int8(aux<<2) >> 2)
+			cmpKind := aux >> 6
+			iv := regs[idxSlot]
+			lv := regs[limSlot]
+			if iv.Kind == KindInt && lv.Kind == KindInt {
+				next := int64(iv.Bits) + step
+				regs[idxSlot].Bits = uint64(next)
+				if hasGuard {
+					if fuelEnabled {
+						v.fuel--
+						if v.fuel < 0 {
+							return v.runErr(curPC, ErrFuelExhausted.Error())
+						}
+					}
+					if hasSignal {
+						sigTick++
+						if sigTick&(signalCheckStride-1) == 0 && v.signalTriggered() {
+							v.exited = true
+							return nil
+						}
+					}
+				}
+				lim := int64(lv.Bits)
+				var cont bool
+				switch cmpKind {
+				case forLoopCmpLt:
+					cont = next < lim
+				case forLoopCmpLte:
+					cont = next <= lim
+				case forLoopCmpGt:
+					cont = next > lim
+				default:
+					cont = next >= lim
+				}
+				if cont {
+					pc = uint32(inst.C())
+				}
+				continue
+			}
+			if err := v.execForLoopSlow(curPC, idxSlot, limSlot, step, cmpKind, &pc, uint32(inst.C()), hasGuard, fuelEnabled, hasSignal, &sigTick); err != nil {
+				return err
+			}
+			if v.exited {
 				return nil
 			}
 
@@ -1871,6 +2231,29 @@ reloadFrame:
 			a := base + uint32(inst.A())
 			obj := regs[base+uint32(inst.B())]
 			key := regs[base+uint32(inst.C())]
+			if obj.Kind == KindMap && key.Kind == KindString {
+				if m, ok := v.Objects.getMap(obj.Ref); ok {
+					if val, exists := m[key.Str]; exists {
+						regs[a] = val
+						continue
+					}
+				}
+				if inst.Aux() != 0 {
+					regs[a].SetUnbound()
+				} else {
+					regs[a].SetNil()
+				}
+				continue
+			}
+			if obj.Kind == KindList && key.Kind == KindInt {
+				if list, ok := v.Objects.ListSlice(obj); ok {
+					idx := int(int64(key.Bits))
+					if idx >= 0 && idx < len(list) {
+						regs[a] = list[idx]
+						continue
+					}
+				}
+			}
 			val, err := v.execIndexGet(obj, key, inst.Aux() != 0)
 			if err != nil {
 				return v.runErr(curPC, err.Error())
@@ -1915,7 +2298,7 @@ reloadFrame:
 				list, _ := v.Objects.ListSlice(obj)
 				st.list = list
 			case KindMap:
-				m, _ := v.Objects.GetMap(obj.Ref)
+				m, _ := v.Objects.getMap(obj.Ref)
 				for i := range st.keys {
 					st.keys[i] = ""
 				}
@@ -1926,6 +2309,9 @@ reloadFrame:
 				}
 				for k := range m {
 					st.keys = append(st.keys, k)
+				}
+				if len(st.keys) > 1 {
+					sortStringsInPlace(st.keys)
 				}
 				st.mapVal = m
 			case KindString:
@@ -2046,10 +2432,14 @@ reloadFrame:
 			v.frames[frameIdx].PC = curPC
 			var dst []Value
 			isMultiBuf := site.RetCount == MultiBufRetCount
+			useScratch := false
 			if isMultiBuf {
+				v.hasColdState = true
 				capNeeded := int(site.RetBase)
 				if capNeeded <= len(v.multiScratch) {
 					dst = v.multiScratch[:]
+					useScratch = true
+					v.multiScratchDirty = true
 				} else {
 					dst = make([]Value, capNeeded)
 				}
@@ -2066,18 +2456,27 @@ reloadFrame:
 			if err != nil {
 				if isMultiBuf {
 					clearValueSlice(dst)
+					if useScratch {
+						v.multiScratchDirty = false
+					}
 				}
 				return v.wrapBuiltinErr(curPC, err)
 			}
 			if nRet < 0 {
 				if isMultiBuf {
 					clearValueSlice(dst)
+					if useScratch {
+						v.multiScratchDirty = false
+					}
 				}
 				return v.runErr(curPC, fmt.Sprintf("builtin %q returned negative count %d", spec.FullName(), nRet))
 			}
-			if v.exited || v.signalTriggered() {
+			if v.exited || (hasSignal && v.signalTriggered()) {
 				if isMultiBuf {
 					clearValueSlice(dst)
+					if useScratch {
+						v.multiScratchDirty = false
+					}
 				}
 				v.exited = true
 				return nil
@@ -2086,6 +2485,9 @@ reloadFrame:
 				v.frameExited = false
 				if isMultiBuf {
 					clearValueSlice(dst)
+					if useScratch {
+						v.multiScratchDirty = false
+					}
 				}
 				if v.handleFrameExit(minDepth) {
 					return nil
@@ -2095,6 +2497,9 @@ reloadFrame:
 			if isMultiBuf {
 				if err := v.checkCallRetCount(prog.Profile, site, nRet, curPC); err != nil {
 					clearValueSlice(dst)
+					if useScratch {
+						v.multiScratchDirty = false
+					}
 					return err
 				}
 				if nRet > 0 {
@@ -2107,6 +2512,9 @@ reloadFrame:
 					v.multiBuf = append(v.multiBuf, NilValue())
 				}
 				clearValueSlice(dst)
+				if useScratch {
+					v.multiScratchDirty = false
+				}
 			} else if err := v.checkCallRetCount(prog.Profile, site, nRet, curPC); err != nil {
 				return err
 			}
@@ -2127,7 +2535,7 @@ reloadFrame:
 			if nRet < 0 {
 				return v.runErr(curPC, fmt.Sprintf("builtin %q returned negative count %d", spec.FullName(), nRet))
 			}
-			if v.exited || v.signalTriggered() {
+			if v.exited || (hasSignal && v.signalTriggered()) {
 				v.exited = true
 				return nil
 			}
@@ -2143,6 +2551,7 @@ reloadFrame:
 			}
 			if site.RetCount == MultiBufRetCount && nRet == 0 {
 				v.multiBuf = append(v.multiBuf, NilValue())
+				v.hasColdState = true
 			}
 
 		case OpCallRef:
@@ -2154,7 +2563,7 @@ reloadFrame:
 				}
 				return v.runErr(curPC, fmt.Sprintf("script %s not found", refName))
 			}
-			if v.signalTriggered() {
+			if hasSignal && v.signalTriggered() {
 				v.exited = true
 				return nil
 			}
@@ -2171,15 +2580,20 @@ reloadFrame:
 			if len(v.frames) >= v.maxCallDepth {
 				return v.runErr(curPC, ErrCallDepthExceeded.Error())
 			}
-			if v.fuelEnabled {
-				v.fuel--
-				if v.fuel < 0 {
-					return v.runErr(curPC, ErrFuelExhausted.Error())
+			if hasGuard {
+				if fuelEnabled {
+					v.fuel--
+					if v.fuel < 0 {
+						return v.runErr(curPC, ErrFuelExhausted.Error())
+					}
 				}
-			}
-			if v.signalTriggered() {
-				v.exited = true
-				return nil
+				if hasSignal {
+					if sigTick&(signalCheckStride-1) == 0 && v.signalTriggered() {
+						v.exited = true
+						return nil
+					}
+					sigTick++
+				}
 			}
 			fnID := uint32(inst.B())
 			fnProto := prog.Functions[fnID]
@@ -2243,6 +2657,7 @@ reloadFrame:
 				goto reloadFrame
 			}
 			if callee.Flags&FrameFlagMultiBuf != 0 {
+				v.hasColdState = true
 				if prog.Profile == ProfileArbiterV2 && nRet == 0 {
 					callerPC := v.frames[frameIdx-1].PC
 					if callerPC > 0 {
@@ -2291,7 +2706,15 @@ reloadFrame:
 			if int(callee.RetCount) < copyCount {
 				copyCount = int(callee.RetCount)
 			}
-			if copyCount > 0 {
+			if copyCount == 1 {
+				src := regs[retSrc]
+				dst := &regs[callee.RetBase]
+				if src.Kind == KindInt && dst.Kind == KindInt {
+					dst.Bits = src.Bits
+				} else {
+					*dst = src
+				}
+			} else if copyCount > 1 {
 				copy(regs[callee.RetBase:callee.RetBase+uint32(copyCount)], regs[retSrc:retSrc+uint32(copyCount)])
 			}
 			for i := copyCount; i < int(callee.RetCount); i++ {
@@ -2310,9 +2733,11 @@ reloadFrame:
 
 		case OpMultiMark:
 			v.multiMarks = append(v.multiMarks, len(v.multiBuf))
+			v.hasColdState = true
 
 		case OpMultiPush:
 			v.multiBuf = append(v.multiBuf, regs[base+uint32(inst.A())])
+			v.hasColdState = true
 
 		case OpMultiUnpack:
 			if len(v.multiMarks) == 0 {
@@ -2339,6 +2764,184 @@ reloadFrame:
 		default:
 			return v.runErr(curPC, fmt.Sprintf("unknown opcode: %d", inst.Op()))
 		}
+	}
+}
+
+func (v *VM) evalCmpIntImmSlow(lv Value, imm int64, cmpKind uint8, compatFloatEq bool) (bool, error) {
+	rv := IntValue(imm)
+	switch cmpKind {
+	case forLoopCmpLt:
+		return compareOrdered(lv, rv, OpLt)
+	case forLoopCmpLte:
+		return compareOrdered(lv, rv, OpLte)
+	case forLoopCmpGt:
+		return compareOrdered(lv, rv, OpGt)
+	case forLoopCmpGte:
+		return compareOrdered(lv, rv, OpGte)
+	case cmpImmEq:
+		return v.Objects.Equal(lv, rv, compatFloatEq), nil
+	default:
+		return !v.Objects.Equal(lv, rv, compatFloatEq), nil
+	}
+}
+
+func (v *VM) execForLoopSlow(
+	curPC, idxSlot, limSlot uint32,
+	step int64,
+	cmpKind uint8,
+	pc *uint32,
+	bodyPC uint32,
+	hasGuard, fuelEnabled, hasSignal bool,
+	sigTick *uint32,
+) error {
+	regs := v.regs
+	iv := regs[idxSlot]
+	switch iv.Kind {
+	case KindInt:
+		regs[idxSlot].Bits = uint64(iv.Int() + step)
+	case KindFloat:
+		regs[idxSlot].Bits = math.Float64bits(iv.Float() + float64(step))
+	case KindBool:
+		regs[idxSlot].SetInt(iv.AsInt() + step)
+	default:
+		return v.runErr(curPC, formatValueError(ast.ADD, iv.Kind, KindInt).Error())
+	}
+	if hasGuard {
+		if fuelEnabled {
+			v.fuel--
+			if v.fuel < 0 {
+				return v.runErr(curPC, ErrFuelExhausted.Error())
+			}
+		}
+		if hasSignal {
+			*sigTick++
+			if *sigTick&(signalCheckStride-1) == 0 && v.signalTriggered() {
+				v.exited = true
+				return nil
+			}
+		}
+	}
+	var cmpOp OpCode
+	switch cmpKind {
+	case forLoopCmpLt:
+		cmpOp = OpLt
+	case forLoopCmpLte:
+		cmpOp = OpLte
+	case forLoopCmpGt:
+		cmpOp = OpGt
+	default:
+		cmpOp = OpGte
+	}
+	ok, err := compareOrdered(regs[idxSlot], regs[limSlot], cmpOp)
+	if err != nil {
+		return v.runErr(curPC, err.Error())
+	}
+	if ok {
+		*pc = bodyPC
+	}
+	return nil
+}
+
+// sortStringsInPlace sorts a in ascending lexicographical order with zero heap
+// allocations (no sort.Interface / slice-header boxing) and O(n log n) worst-case
+// complexity via insertion sort for small slices and introsort (median-of-3
+// quicksort with heapsort fallback) for larger slices.
+func sortStringsInPlace(a []string) {
+	if len(a) <= 16 {
+		insertionSortStrings(a)
+		return
+	}
+	maxDepth := 2 * bits.Len(uint(len(a)))
+	introSortStrings(a, maxDepth)
+}
+
+func insertionSortStrings(a []string) {
+	for i := 1; i < len(a); i++ {
+		key := a[i]
+		j := i - 1
+		for j >= 0 && a[j] > key {
+			a[j+1] = a[j]
+			j--
+		}
+		a[j+1] = key
+	}
+}
+
+func introSortStrings(a []string, maxDepth int) {
+	for len(a) > 16 {
+		if maxDepth == 0 {
+			heapSortStrings(a)
+			return
+		}
+		maxDepth--
+		mid := len(a) / 2
+		last := len(a) - 1
+		// Median-of-three pivot selection.
+		if a[mid] < a[0] {
+			a[0], a[mid] = a[mid], a[0]
+		}
+		if a[last] < a[0] {
+			a[0], a[last] = a[last], a[0]
+		}
+		if a[last] < a[mid] {
+			a[mid], a[last] = a[last], a[mid]
+		}
+		pivot := a[mid]
+		// Hoare partition around pivot.
+		i, j := 0, last
+		for {
+			for a[i] < pivot {
+				i++
+			}
+			for a[j] > pivot {
+				j--
+			}
+			if i >= j {
+				break
+			}
+			a[i], a[j] = a[j], a[i]
+			i++
+			j--
+		}
+		left := a[:j+1]
+		right := a[j+1:]
+		// Recurse on smaller half and iterate on larger half for O(log n) stack.
+		if len(left) < len(right) {
+			introSortStrings(left, maxDepth)
+			a = right
+		} else {
+			introSortStrings(right, maxDepth)
+			a = left
+		}
+	}
+	insertionSortStrings(a)
+}
+
+func heapSortStrings(a []string) {
+	n := len(a)
+	for i := n/2 - 1; i >= 0; i-- {
+		siftDownStrings(a, i, n)
+	}
+	for end := n - 1; end > 0; end-- {
+		a[0], a[end] = a[end], a[0]
+		siftDownStrings(a, 0, end)
+	}
+}
+
+func siftDownStrings(a []string, root, limit int) {
+	for {
+		child := 2*root + 1
+		if child >= limit {
+			return
+		}
+		if child+1 < limit && a[child] < a[child+1] {
+			child++
+		}
+		if a[root] >= a[child] {
+			return
+		}
+		a[root], a[child] = a[child], a[root]
+		root = child
 	}
 }
 
@@ -2396,7 +2999,7 @@ func (v *VM) execIndexGet(obj, key Value, intermediate bool) (Value, error) {
 		if key.Kind != KindString {
 			return Value{}, fmt.Errorf("map index must be string, got %s", key.Kind)
 		}
-		m, ok := v.Objects.GetMap(obj.Ref)
+		m, ok := v.Objects.getMap(obj.Ref)
 		if !ok {
 			if intermediate {
 				return UnboundValue(), nil
@@ -2467,11 +3070,14 @@ func (v *VM) execIndexSet(obj, key, val Value) error {
 		if key.Kind != KindString {
 			return fmt.Errorf("map key must be string, got %s", key.Kind)
 		}
-		m, ok := v.Objects.GetMap(obj.Ref)
+		m, ok := v.Objects.getMap(obj.Ref)
 		if !ok {
 			return errors.New("invalid map reference")
 		}
 		m[key.Str] = val
+		if len(m) > maxPooledMapEntries {
+			v.Objects.markMapUnpoolable(obj.Ref)
+		}
 		if v.inputMapBack != nil {
 			if goMap, ok := v.inputMapBack[obj.Ref]; ok {
 				goMap[key.Str] = v.toAnyForHostWrite(val, 0, nil)
