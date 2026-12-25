@@ -77,11 +77,55 @@ func (ctx *CompileContext) SetPattern(name, val string) {
 		top.patterns = make(map[string]string)
 	}
 	top.patterns[name] = val
+	if top.compiledPatterns != nil {
+		delete(top.compiledPatterns, name)
+	}
 	if ctx.c.v1CheckTask != nil {
 		if deP, err := grok.DenormalizePattern(val, ctx.c.v1CheckTask); err == nil {
 			ctx.c.v1CheckTask.SetPattern(name, deP)
 		}
 	}
+}
+
+// SetCompiledPattern stores an already-denormalized *grok.GrokPattern in the
+// current lexical block scope so subsequent redefinitions of referenced names
+// cannot retroactively alter this pattern's expansion or typed captures.
+func (ctx *CompileContext) SetCompiledPattern(name string, gp *grok.GrokPattern) {
+	if len(ctx.c.scopes) == 0 || gp == nil {
+		return
+	}
+	top := &ctx.c.scopes[len(ctx.c.scopes)-1]
+	if top.compiledPatterns == nil {
+		top.compiledPatterns = make(map[string]*grok.GrokPattern)
+	}
+	top.compiledPatterns[name] = gp
+	if top.patterns == nil {
+		top.patterns = make(map[string]string)
+	}
+	top.patterns[name] = gp.Pattern()
+	if ctx.c.v1CheckTask != nil {
+		ctx.c.v1CheckTask.SetPattern(name, gp)
+	}
+}
+
+// GetCompiledPattern resolves a pre-denormalized grok pattern walking lexical
+// scopes innermost to outermost.
+func (ctx *CompileContext) GetCompiledPattern(name string) (*grok.GrokPattern, bool) {
+	for i := len(ctx.c.scopes) - 1; i >= 0; i-- {
+		sc := &ctx.c.scopes[i]
+		if sc.compiledPatterns != nil {
+			if gp, ok := sc.compiledPatterns[name]; ok && gp != nil {
+				return gp, true
+			}
+		}
+		if sc.patterns != nil {
+			if _, ok := sc.patterns[name]; ok {
+				// Inner scope shadowed name with a raw string pattern; stop here.
+				return nil, false
+			}
+		}
+	}
+	return nil, false
 }
 
 // GetPattern resolves a grok pattern walking lexical scopes innermost to outermost.
@@ -637,13 +681,14 @@ type constKey struct {
 }
 
 type lexicalScope struct {
-	vars          map[string]uint16
-	varList       []uint16
-	localIndices  []int
-	scopeIdx      int
-	prevLocalHigh uint16
-	isLoop        bool
-	patterns      map[string]string
+	vars             map[string]uint16
+	varList          []uint16
+	localIndices     []int
+	scopeIdx         int
+	prevLocalHigh    uint16
+	isLoop           bool
+	patterns         map[string]string
+	compiledPatterns map[string]*grok.GrokPattern
 }
 
 type loopContext struct {
@@ -721,7 +766,15 @@ func (c *compiler) ensureV1CheckTask() *runtime.Task {
 		if i > 0 {
 			task.StackEnterNew()
 		}
+		for name, gp := range c.scopes[i].compiledPatterns {
+			if gp != nil {
+				task.SetPattern(name, gp)
+			}
+		}
 		for name, pat := range c.scopes[i].patterns {
+			if _, hasCompiled := c.scopes[i].compiledPatterns[name]; hasCompiled {
+				continue
+			}
 			if deP, err := grok.DenormalizePattern(pat, task); err == nil {
 				task.SetPattern(name, deP)
 			}
