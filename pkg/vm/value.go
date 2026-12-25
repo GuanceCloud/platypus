@@ -390,6 +390,12 @@ func (s *ObjectStore) Reset() {
 	s.ConstLists = nil
 }
 
+type fromAnyKey struct {
+	ptr    uintptr
+	length int
+	isMap  bool
+}
+
 // FromAny converts a Go value + ast.DType into a VM Value (boxing containers
 // into ObjectStore). Cyclic Go containers are memoized and recursion depth is
 // bounded so cycles never cause a stack overflow.
@@ -397,7 +403,7 @@ func (s *ObjectStore) FromAny(val any, dtype ast.DType) Value {
 	return s.fromAnyRec(val, dtype, 0, nil)
 }
 
-func (s *ObjectStore) fromAnyRec(val any, dtype ast.DType, depth int, seen map[uintptr]Value) Value {
+func (s *ObjectStore) fromAnyRec(val any, dtype ast.DType, depth int, seen map[fromAnyKey]Value) Value {
 	if val == nil || dtype == ast.Nil {
 		return NilValue()
 	}
@@ -430,23 +436,26 @@ func (s *ObjectStore) fromAnyRec(val any, dtype ast.DType, depth int, seen map[u
 		if depth >= maxContainerDepth {
 			return NilValue()
 		}
-		var ptr uintptr
+		var key fromAnyKey
 		if len(raw) > 0 {
-			ptr = reflect.ValueOf(raw).Pointer()
-			if seen != nil {
-				if existing, found := seen[ptr]; found {
-					return existing
+			ptr := reflect.ValueOf(raw).Pointer()
+			if ptr != 0 {
+				key = fromAnyKey{ptr: ptr, length: len(raw), isMap: false}
+				if seen != nil {
+					if existing, found := seen[key]; found {
+						return existing
+					}
 				}
 			}
 		}
 		list := make([]Value, len(raw))
 		ref := s.PutList(list)
 		rv := ListRefValue(ref)
-		if ptr != 0 {
+		if key.ptr != 0 {
 			if seen == nil {
-				seen = make(map[uintptr]Value, 4)
+				seen = make(map[fromAnyKey]Value, 4)
 			}
-			seen[ptr] = rv
+			seen[key] = rv
 		}
 		for i, elem := range raw {
 			v, dt := ast.DectDataType(elem)
@@ -461,19 +470,22 @@ func (s *ObjectStore) fromAnyRec(val any, dtype ast.DType, depth int, seen map[u
 		if depth >= maxContainerDepth {
 			return NilValue()
 		}
-		ptr := reflect.ValueOf(raw).Pointer()
-		if ptr != 0 && seen != nil {
-			if existing, found := seen[ptr]; found {
-				return existing
+		var key fromAnyKey
+		if ptr := reflect.ValueOf(raw).Pointer(); ptr != 0 {
+			key = fromAnyKey{ptr: ptr, isMap: true}
+			if seen != nil {
+				if existing, found := seen[key]; found {
+					return existing
+				}
 			}
 		}
 		ref, m := s.AllocMap(len(raw))
 		rv := MapRefValue(ref)
-		if ptr != 0 {
+		if key.ptr != 0 {
 			if seen == nil {
-				seen = make(map[uintptr]Value, 4)
+				seen = make(map[fromAnyKey]Value, 4)
 			}
-			seen[ptr] = rv
+			seen[key] = rv
 		}
 		for k, elem := range raw {
 			v, dt := ast.DectDataType(elem)

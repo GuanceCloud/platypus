@@ -90,8 +90,15 @@ func CompileBundle(scripts map[string]string, opts CompileOptions) (map[string]*
 		retErrs[name] = err
 	}
 
+	compiledNames := make([]string, 0, len(compiled))
+	for name := range compiled {
+		compiledNames = append(compiledNames, name)
+	}
+	sort.Strings(compiledNames)
+
 	failed := make(map[string]error)
-	for name, prog := range compiled {
+	for _, name := range compiledNames {
+		prog := compiled[name]
 		state := bundleLinkState{
 			rootName:  name,
 			rootPos:   token.InvalidLnColPos,
@@ -169,7 +176,12 @@ func linkBundleDFS(name string, prog *Program, sPath *bundleSearchPath, state *b
 			prog.Refs[refID] = childProg
 		}
 		prog.Effects |= childProg.Effects
-		mergeChildKeys(prog, childProg)
+		if err := mergeChildKeys(prog, childProg); err != nil {
+			linkErr := errchain.NewErr(prog.Name, site.Pos, err.Error())
+			state.failed[name] = linkErr
+			sPath.pop()
+			return linkErr, false
+		}
 	}
 
 	state.linked[name] = prog
@@ -180,28 +192,31 @@ func linkBundleDFS(name string, prog *Program, sPath *bundleSearchPath, state *b
 // mergeChildKeys propagates child script Keys/InputKeys/OutputKeys into prog
 // without shifting prog's existing key indices so SlotInput resolves child-only
 // keys through the root Program's key table.
-func mergeChildKeys(prog, child *Program) {
+func mergeChildKeys(prog, child *Program) error {
 	if prog == nil || child == nil {
-		return
+		return nil
 	}
 	if len(child.Keys) > 0 {
 		existing := make(map[string]struct{}, len(prog.Keys))
 		for _, k := range prog.Keys {
 			existing[k] = struct{}{}
 		}
+		toAdd := make([]string, 0, len(child.Keys))
 		for _, k := range child.Keys {
 			if _, ok := existing[k]; ok {
 				continue
 			}
-			if len(prog.Keys) > math.MaxUint16 {
-				break
-			}
 			existing[k] = struct{}{}
-			prog.Keys = append(prog.Keys, k)
+			toAdd = append(toAdd, k)
 		}
+		if len(prog.Keys)+len(toAdd) > math.MaxUint16+1 {
+			return fmt.Errorf("key table overflow linking %q into %q: exceeds %d keys", child.Name, prog.Name, math.MaxUint16+1)
+		}
+		prog.Keys = append(prog.Keys, toAdd...)
 	}
 	prog.InputKeys = mergeSortedUnique(prog.InputKeys, child.InputKeys)
 	prog.OutputKeys = mergeSortedUnique(prog.OutputKeys, child.OutputKeys)
+	return nil
 }
 
 func mergeSortedUnique(dst, src []string) []string {

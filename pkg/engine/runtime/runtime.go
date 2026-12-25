@@ -254,6 +254,7 @@ func RunForInStmt(ctx *Task, stmt *ast.ForInStmt) (any, ast.DType, *errchain.PlE
 
 	ctx.StackEnterNew()
 	defer ctx.StackExitCur()
+	hasValVarb := stmt.ValVarb != nil && stmt.ValVarb.NodeType == ast.TypeIdentifier
 	switch dtype { //nolint:exhaustive
 	case ast.String:
 		iter, ok := iter.(string)
@@ -261,12 +262,19 @@ func RunForInStmt(ctx *Task, stmt *ast.ForInStmt) (any, ast.DType, *errchain.PlE
 			return nil, ast.Invalid, NewRunError(ctx,
 				"inner type error", stmt.Iter.StartPos())
 		}
+		runeIdx := int64(0)
 		for _, x := range iter {
 			char := string(x)
 			if stmt.Varb.NodeType != ast.TypeIdentifier {
 				return nil, ast.Invalid, err
 			}
-			_ = ctx.SetVarb(stmt.Varb.Identifier().Name, char, ast.String)
+			if hasValVarb {
+				_ = ctx.SetVarb(stmt.Varb.Identifier().Name, runeIdx, ast.Int)
+				_ = ctx.SetVarb(stmt.ValVarb.Identifier().Name, char, ast.String)
+			} else {
+				_ = ctx.SetVarb(stmt.Varb.Identifier().Name, char, ast.String)
+			}
+			runeIdx++
 			if stmt.Body != nil {
 				if err := RunStmts(ctx, stmt.Body.Stmts); err != nil {
 					return nil, ast.Invalid, err
@@ -288,9 +296,17 @@ func RunForInStmt(ctx *Task, stmt *ast.ForInStmt) (any, ast.DType, *errchain.PlE
 			return nil, ast.Invalid, NewRunError(ctx,
 				"inner type error", stmt.Iter.StartPos())
 		}
-		for x := range iter {
+		for x, mv := range iter {
 			ctx.frames.Current().Clear()
 			_ = ctx.SetVarb(stmt.Varb.Identifier().Name, x, ast.String)
+			if hasValVarb {
+				v, vt := ast.DectDataType(mv)
+				if vt == ast.Invalid {
+					return nil, ast.Invalid, NewRunError(ctx,
+						"inner type error", stmt.Iter.StartPos())
+				}
+				_ = ctx.SetVarb(stmt.ValVarb.Identifier().Name, v, vt)
+			}
 			if stmt.Body != nil {
 				if err := RunStmts(ctx, stmt.Body.Stmts); err != nil {
 					return nil, ast.Invalid, err
@@ -310,14 +326,19 @@ func RunForInStmt(ctx *Task, stmt *ast.ForInStmt) (any, ast.DType, *errchain.PlE
 			return nil, ast.Invalid, NewRunError(ctx,
 				"inner type error", stmt.Iter.StartPos())
 		}
-		for _, x := range iter {
+		for idx, x := range iter {
 			ctx.frames.Current().Clear()
 			x, dtype := ast.DectDataType(x)
 			if dtype == ast.Invalid {
 				return nil, ast.Invalid, NewRunError(ctx,
 					"inner type error", stmt.Iter.StartPos())
 			}
-			_ = ctx.SetVarb(stmt.Varb.Identifier().Name, x, dtype)
+			if hasValVarb {
+				_ = ctx.SetVarb(stmt.Varb.Identifier().Name, int64(idx), ast.Int)
+				_ = ctx.SetVarb(stmt.ValVarb.Identifier().Name, x, dtype)
+			} else {
+				_ = ctx.SetVarb(stmt.Varb.Identifier().Name, x, dtype)
+			}
 			if stmt.Body != nil {
 				if err := RunStmts(ctx, stmt.Body.Stmts); err != nil {
 					return nil, ast.Invalid, err

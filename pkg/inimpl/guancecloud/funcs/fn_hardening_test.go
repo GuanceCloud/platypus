@@ -32,6 +32,13 @@ strfmt(out, "%v", m)
 	assert.Contains(t, fmt.Sprint(out), "<cyclic map>")
 }
 
+func TestStrfmtAcyclicSubsliceNotMarkedCyclic(t *testing.T) {
+	a := []any{"x", nil}
+	a[1] = a[:1] // acyclic: ["x", ["x"]] sharing backing array pointer with different length
+	sanitized := sanitizeStrfmtArg(a, 0, nil)
+	assert.Equal(t, "[x [x]]", fmt.Sprintf("%v", sanitized))
+}
+
 func TestAddPatternBillionLaughsBounded(t *testing.T) {
 	var sb strings.Builder
 	sb.WriteString(`add_pattern("P00", "abcdefgh")` + "\n")

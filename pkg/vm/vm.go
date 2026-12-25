@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -21,14 +22,15 @@ import (
 )
 
 const (
-	defaultMaxCallDepth = 64
-	maxPooledRegs       = 4096
-	maxPooledFrames     = 64
-	maxPooledIters      = 16
-	maxPooledIterKeys   = 256
-	maxPooledMultiBuf   = 64
-	maxPooledRefProgs   = 32
-	runeErrorStr        = string(utf8.RuneError)
+	defaultMaxCallDepth   = 64
+	defaultMaxStringBytes = 64 << 20 // 64 MiB safety cap against string-doubling DoS
+	maxPooledRegs         = 4096
+	maxPooledFrames       = 64
+	maxPooledIters        = 16
+	maxPooledIterKeys     = 256
+	maxPooledMultiBuf     = 64
+	maxPooledRefProgs     = 32
+	runeErrorStr          = string(utf8.RuneError)
 )
 
 var (
@@ -36,6 +38,8 @@ var (
 	ErrFuelExhausted = errors.New("vm execution fuel exhausted")
 	// ErrCallDepthExceeded is returned when recursion exceeds MaxCallDepth.
 	ErrCallDepthExceeded = errors.New("vm max call depth exceeded")
+	// ErrMemoryLimitExceeded is returned when a script exceeds its string/memory allocation budget.
+	ErrMemoryLimitExceeded = errors.New("vm memory limit exceeded")
 )
 
 // SlotInput is an optional zero-boxing input interface that hosts (such as
@@ -47,17 +51,18 @@ type SlotInput interface {
 
 // ExecOptions provides per-execution host bindings and sandbox budgets.
 type ExecOptions struct {
-	Input         runtime.Input
-	SlotInput     SlotInput // optional zero-boxing fast path; also auto-detected if Input implements SlotInput
-	HostPoint     any       // optional direct host point (e.g. ptinput.PlInputPt / *ptinput.PointView)
-	Signal        runtime.Signal
-	SignalV2      runtimev2.Signal
-	Fuel          int64 // <= 0 means unlimited
-	MaxCallDepth  int   // <= 0 defaults to 64
-	Private       map[string]any
-	PrivateV2     map[runtimev2.TaskP]any
-	LegacyV1Funcs map[string]runtime.FuncCall
-	LegacyV2Funcs map[string]*runtimev2.Fn
+	Input          runtime.Input
+	SlotInput      SlotInput // optional zero-boxing fast path; also auto-detected if Input implements SlotInput
+	HostPoint      any       // optional direct host point (e.g. ptinput.PlInputPt / *ptinput.PointView)
+	Signal         runtime.Signal
+	SignalV2       runtimev2.Signal
+	Fuel           int64 // <= 0 means unlimited
+	MaxCallDepth   int   // <= 0 defaults to 64
+	MaxStringBytes int   // <= 0 defaults to 64 MiB
+	Private        map[string]any
+	PrivateV2      map[runtimev2.TaskP]any
+	LegacyV1Funcs  map[string]runtime.FuncCall
+	LegacyV2Funcs  map[string]*runtimev2.Fn
 }
 
 type dynLocalEntry struct {
@@ -106,22 +111,23 @@ type VM struct {
 	frames  []CallFrame
 	iters   []iterState
 
-	prog          *Program
-	input         runtime.Input
-	slotInput     SlotInput
-	hostPoint     any
-	signal        runtime.Signal
-	signalV2      runtimev2.Signal
-	private       map[string]any
-	privateV2     map[runtimev2.TaskP]any
-	legacyV1Funcs map[string]runtime.FuncCall
-	legacyV2Funcs map[string]*runtimev2.Fn
-	fuel          int64
-	fuelEnabled   bool
-	maxCallDepth  int
-	exited        bool
-	frameExited   bool
-	dirty         bool
+	prog           *Program
+	input          runtime.Input
+	slotInput      SlotInput
+	hostPoint      any
+	signal         runtime.Signal
+	signalV2       runtimev2.Signal
+	private        map[string]any
+	privateV2      map[runtimev2.TaskP]any
+	legacyV1Funcs  map[string]runtime.FuncCall
+	legacyV2Funcs  map[string]*runtimev2.Fn
+	fuel           int64
+	fuelEnabled    bool
+	maxCallDepth   int
+	maxStringBytes int
+	exited         bool
+	frameExited    bool
+	dirty          bool
 
 	refProgs     []*Program
 	dynLocals    []map[string]dynLocalEntry
@@ -133,6 +139,14 @@ type VM struct {
 
 	inHostCall bool
 	hostCallPC uint32
+
+	inputMapCache  map[uintptr]uint32
+	inputMapBack   map[uint32]map[string]any
+	inputListCache map[fromAnyKey]uint32
+	inputListBack  map[uint32][]any
+
+	mergedV1Funcs map[string]runtime.FuncCall
+	mergedV2Funcs map[string]*runtimev2.Fn
 
 	bridgeV1     *runtime.Task
 	bridgeV1Busy bool
@@ -454,10 +468,174 @@ func (v *VM) ResolveKey(name string) (Value, bool) {
 	}
 	if v.input != nil {
 		if raw, dt, err := v.input.Get(name); err == nil {
-			return v.Objects.FromAny(raw, dt), true
+			return v.boxInputValue(raw, dt), true
 		}
 	}
 	return Value{}, false
+}
+
+func (v *VM) boxInputValue(raw any, dt ast.DType) Value {
+	if dt != ast.Map && dt != ast.List {
+		return v.Objects.FromAny(raw, dt)
+	}
+	return v.boxInputRec(raw, dt, 0)
+}
+
+func (v *VM) boxInputRec(raw any, dt ast.DType, depth int) Value {
+	if raw == nil || dt == ast.Nil {
+		return NilValue()
+	}
+	switch dt {
+	case ast.Map:
+		goMap, ok := raw.(map[string]any)
+		if !ok {
+			return NilValue()
+		}
+		if depth >= maxContainerDepth {
+			return NilValue()
+		}
+		ptr := reflect.ValueOf(goMap).Pointer()
+		if ptr != 0 && v.inputMapCache != nil {
+			if ref, exists := v.inputMapCache[ptr]; exists {
+				return MapRefValue(ref)
+			}
+		}
+		ref, vmMap := v.Objects.AllocMap(len(goMap))
+		if ptr != 0 {
+			if v.inputMapCache == nil {
+				v.inputMapCache = make(map[uintptr]uint32, 4)
+			}
+			v.inputMapCache[ptr] = ref
+		}
+		if v.inputMapBack == nil {
+			v.inputMapBack = make(map[uint32]map[string]any, 4)
+		}
+		v.inputMapBack[ref] = goMap
+		for k, elem := range goMap {
+			ev, edt := ast.DectDataType(elem)
+			vmMap[k] = v.boxInputRec(ev, edt, depth+1)
+		}
+		return MapRefValue(ref)
+
+	case ast.List:
+		goList, ok := raw.([]any)
+		if !ok {
+			return NilValue()
+		}
+		if depth >= maxContainerDepth {
+			return NilValue()
+		}
+		var key fromAnyKey
+		if len(goList) > 0 {
+			if ptr := reflect.ValueOf(goList).Pointer(); ptr != 0 {
+				key = fromAnyKey{ptr: ptr, length: len(goList)}
+				if v.inputListCache != nil {
+					if ref, exists := v.inputListCache[key]; exists {
+						return ListRefValue(ref)
+					}
+				}
+			}
+		}
+		vmList := make([]Value, len(goList))
+		ref := v.Objects.PutList(vmList)
+		if key.ptr != 0 {
+			if v.inputListCache == nil {
+				v.inputListCache = make(map[fromAnyKey]uint32, 4)
+			}
+			v.inputListCache[key] = ref
+		}
+		if v.inputListBack == nil {
+			v.inputListBack = make(map[uint32][]any, 4)
+		}
+		v.inputListBack[ref] = goList
+		for i, elem := range goList {
+			ev, edt := ast.DectDataType(elem)
+			vmList[i] = v.boxInputRec(ev, edt, depth+1)
+		}
+		return ListRefValue(ref)
+
+	default:
+		return v.Objects.FromAny(raw, dt)
+	}
+}
+
+func (v *VM) toAnyForHostWrite(val Value, depth int, seen map[objKey]any) any {
+	if val.Kind != KindMap && val.Kind != KindList {
+		goVal, _ := v.Objects.ToAny(val)
+		return goVal
+	}
+	if depth >= maxContainerDepth {
+		return nil
+	}
+	key := objKey{kind: val.Kind, ref: val.Ref, flags: val.Flags}
+	if seen != nil {
+		if prev, ok := seen[key]; ok {
+			return prev
+		}
+	}
+	if val.Kind == KindMap {
+		if v.inputMapBack != nil {
+			if goMap, ok := v.inputMapBack[val.Ref]; ok {
+				return goMap
+			}
+		}
+		vmMap, ok := v.Objects.GetMap(val.Ref)
+		if !ok {
+			return map[string]any{}
+		}
+		out := make(map[string]any, len(vmMap))
+		if seen == nil {
+			seen = make(map[objKey]any, 4)
+		}
+		seen[key] = out
+		if v.inputMapBack == nil {
+			v.inputMapBack = make(map[uint32]map[string]any, 4)
+		}
+		v.inputMapBack[val.Ref] = out
+		if ptr := reflect.ValueOf(out).Pointer(); ptr != 0 {
+			if v.inputMapCache == nil {
+				v.inputMapCache = make(map[uintptr]uint32, 4)
+			}
+			v.inputMapCache[ptr] = val.Ref
+		}
+		for k, elem := range vmMap {
+			out[k] = v.toAnyForHostWrite(elem, depth+1, seen)
+		}
+		return out
+	}
+
+	if val.Flags&ValueFlagConstList == 0 && v.inputListBack != nil {
+		if goList, ok := v.inputListBack[val.Ref]; ok {
+			return goList
+		}
+	}
+	vmList, ok := v.Objects.ListSlice(val)
+	if !ok {
+		return []any{}
+	}
+	out := make([]any, len(vmList))
+	if seen == nil {
+		seen = make(map[objKey]any, 4)
+	}
+	seen[key] = out
+	if val.Flags&ValueFlagConstList == 0 {
+		if v.inputListBack == nil {
+			v.inputListBack = make(map[uint32][]any, 4)
+		}
+		v.inputListBack[val.Ref] = out
+		if len(out) > 0 {
+			if ptr := reflect.ValueOf(out).Pointer(); ptr != 0 {
+				if v.inputListCache == nil {
+					v.inputListCache = make(map[fromAnyKey]uint32, 4)
+				}
+				v.inputListCache[fromAnyKey{ptr: ptr, length: len(out)}] = val.Ref
+			}
+		}
+	}
+	for i, elem := range vmList {
+		out[i] = v.toAnyForHostWrite(elem, depth+1, seen)
+	}
+	return out
 }
 
 func (v *VM) rangeActiveLocals(fn func(name string, val Value)) {
@@ -858,6 +1036,12 @@ func (v *VM) Reset() {
 	}
 	v.inHostCall = false
 	v.hostCallPC = 0
+	v.inputMapCache = nil
+	v.inputMapBack = nil
+	v.inputListCache = nil
+	v.inputListBack = nil
+	v.mergedV1Funcs = nil
+	v.mergedV2Funcs = nil
 	if v.bridgeV1 != nil {
 		runtime.PutContext(v.bridgeV1)
 		v.bridgeV1 = nil
@@ -882,6 +1066,7 @@ func (v *VM) Reset() {
 	v.fuel = 0
 	v.fuelEnabled = false
 	v.maxCallDepth = 0
+	v.maxStringBytes = 0
 	v.exited = false
 	v.frameExited = false
 	v.dirty = false
@@ -912,7 +1097,11 @@ func (v *VM) ensureIters(needed int) {
 		v.iters = v.iters[:needed]
 		return
 	}
-	next := make([]iterState, needed)
+	newCap := cap(v.iters) * 2
+	if newCap < needed {
+		newCap = needed
+	}
+	next := make([]iterState, needed, newCap)
 	copy(next, v.iters)
 	v.iters = next
 }
@@ -969,6 +1158,11 @@ func (v *VM) Execute(prog *Program, opts ExecOptions) error {
 	} else {
 		v.maxCallDepth = defaultMaxCallDepth
 	}
+	if opts.MaxStringBytes > 0 {
+		v.maxStringBytes = opts.MaxStringBytes
+	} else {
+		v.maxStringBytes = defaultMaxStringBytes
+	}
 
 	entry := prog.Functions[0]
 	v.ensureRegs(int(entry.MaxRegs) + 1)
@@ -996,22 +1190,105 @@ func clearValueSlice(s []Value) {
 }
 
 func (v *VM) runLoop(minDepth int) (runErr error) {
+	prevInHostCall := v.inHostCall
+	prevHostCallPC := v.hostCallPC
+	v.inHostCall = false
+	v.hostCallPC = 0
 	defer func() {
 		if r := recover(); r != nil {
 			if v.inHostCall {
-				v.inHostCall = false
+				panicPC := v.hostCallPC
+				v.inHostCall = prevInHostCall
+				v.hostCallPC = prevHostCallPC
 				clearValueSlice(v.multiScratch[:])
-				runErr = v.unwindError(minDepth, v.runErr(v.hostCallPC, fmt.Sprintf("builtin panic: %v", r)))
+				runErr = v.unwindError(minDepth, v.runErr(panicPC, fmt.Sprintf("builtin panic: %v", r)))
 				return
 			}
+			v.inHostCall = prevInHostCall
+			v.hostCallPC = prevHostCallPC
 			panic(r)
 		}
+		v.inHostCall = prevInHostCall
+		v.hostCallPC = prevHostCallPC
 	}()
 	err := v.runLoopInner(minDepth)
 	if err != nil {
 		return v.unwindError(minDepth, err)
 	}
 	return nil
+}
+
+// callUserFn invokes a compiled Wave 1 user-defined function on the current VM
+// (used by legacy bridge adapters when a user function is passed as an argument
+// to a Tier 2 bridged builtin, e.g. len(user_fn())).
+func (v *VM) callUserFn(fnID uint32, args []Value) ([]Value, error) {
+	if v.prog == nil || int(fnID) >= len(v.prog.Functions) || fnID == 0 {
+		return nil, fmt.Errorf("user function %d not found", fnID)
+	}
+	if len(v.frames) >= v.maxCallDepth {
+		return nil, ErrCallDepthExceeded
+	}
+	if v.fuelEnabled {
+		v.fuel--
+		if v.fuel < 0 {
+			return nil, ErrFuelExhausted
+		}
+	}
+	if v.signalTriggered() {
+		v.exited = true
+		return nil, nil
+	}
+
+	fnProto := v.prog.Functions[fnID]
+	if len(args) != int(fnProto.NumParams) {
+		return nil, fmt.Errorf("fn `%s` expects %d args, got %d", fnProto.Name, fnProto.NumParams, len(args))
+	}
+
+	entryDepth := len(v.frames)
+	var calleeIterBase uint32
+	if entryDepth > 0 {
+		caller := v.frames[entryDepth-1]
+		callerProto := v.prog.Functions[caller.FnID]
+		calleeIterBase = uint32(caller.IterBase) + uint32(callerProto.NumIters)
+	}
+	if calleeIterBase+uint32(fnProto.NumIters) > math.MaxUint16 {
+		return nil, errors.New("vm iterator stack overflow")
+	}
+
+	savedHigh := uint32(v.regHigh)
+	calleeBase := savedHigh
+	v.ensureRegs(int(calleeBase) + int(fnProto.MaxRegs) + 1)
+	if fnProto.NumIters > 0 {
+		v.ensureIters(int(calleeIterBase) + int(fnProto.NumIters))
+	}
+	if len(args) > 0 {
+		copy(v.regs[calleeBase:calleeBase+uint32(len(args))], args)
+	}
+
+	mark := len(v.multiBuf)
+	v.frames = append(v.frames, CallFrame{
+		FnID:      fnID,
+		PC:        fnProto.StartPC,
+		Base:      calleeBase,
+		SavedHigh: savedHigh,
+		IterBase:  uint16(calleeIterBase),
+		Flags:     FrameFlagMultiBuf,
+	})
+
+	err := v.runLoop(entryDepth)
+	var rets []Value
+	if len(v.multiBuf) > mark {
+		rets = make([]Value, len(v.multiBuf)-mark)
+		copy(rets, v.multiBuf[mark:])
+		for i := mark; i < len(v.multiBuf); i++ {
+			v.multiBuf[i] = Value{}
+		}
+		v.multiBuf = v.multiBuf[:mark]
+	}
+	if err != nil {
+		return nil, err
+	}
+	return rets, nil
 }
 
 func (v *VM) runLoopInner(minDepth int) error {
@@ -1113,7 +1390,7 @@ reloadFrame:
 				} else if v.input != nil {
 					raw, dt, err := v.input.Get(keys[keyIdx])
 					if err == nil {
-						regs[dst] = v.Objects.FromAny(raw, dt)
+						regs[dst] = v.boxInputValue(raw, dt)
 						continue
 					}
 				}
@@ -1121,7 +1398,7 @@ reloadFrame:
 				if v.input != nil {
 					raw, dt, err := v.input.Get(keys[keyIdx])
 					if err == nil {
-						regs[dst] = v.Objects.FromAny(raw, dt)
+						regs[dst] = v.boxInputValue(raw, dt)
 						continue
 					}
 				} else if v.slotInput != nil {
@@ -1172,6 +1449,9 @@ reloadFrame:
 				continue
 			}
 			if lv.Kind == KindString && rv.Kind == KindString {
+				if v.maxStringBytes > 0 && len(lv.Str) > v.maxStringBytes-len(rv.Str) {
+					return v.runErr(curPC, ErrMemoryLimitExceeded.Error())
+				}
 				regs[a].SetString(lv.Str + rv.Str)
 				continue
 			}
@@ -1977,6 +2257,9 @@ reloadFrame:
 					v.multiBuf = append(v.multiBuf, NilValue())
 				}
 				v.popSingleFrame(frameIdx, false)
+				if len(v.frames) <= minDepth {
+					return nil
+				}
 				frameIdx = len(v.frames) - 1
 				frame = &v.frames[frameIdx]
 				base = frame.Base
@@ -2016,6 +2299,9 @@ reloadFrame:
 			}
 
 			v.popSingleFrame(frameIdx, true)
+			if len(v.frames) <= minDepth {
+				return nil
+			}
 			frameIdx = len(v.frames) - 1
 			frame = &v.frames[frameIdx]
 			base = frame.Base
@@ -2170,6 +2456,11 @@ func (v *VM) execIndexSet(obj, key, val Value) error {
 			return fmt.Errorf("list index out of range: %d", key.Int())
 		}
 		list[idx] = val
+		if v.inputListBack != nil {
+			if goList, ok := v.inputListBack[obj.Ref]; ok && idx < len(goList) {
+				goList[idx] = v.toAnyForHostWrite(val, 0, nil)
+			}
+		}
 		return nil
 
 	case KindMap:
@@ -2181,6 +2472,11 @@ func (v *VM) execIndexSet(obj, key, val Value) error {
 			return errors.New("invalid map reference")
 		}
 		m[key.Str] = val
+		if v.inputMapBack != nil {
+			if goMap, ok := v.inputMapBack[obj.Ref]; ok {
+				goMap[key.Str] = v.toAnyForHostWrite(val, 0, nil)
+			}
+		}
 		return nil
 
 	default:

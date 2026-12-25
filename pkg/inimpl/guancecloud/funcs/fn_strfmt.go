@@ -17,14 +17,20 @@ import (
 
 const maxStrfmtContainerDepth = 32
 
-func sanitizeStrfmtArg(v any, depth int, seen map[uintptr]struct{}) any {
+type strfmtSeenKey struct {
+	ptr    uintptr
+	length int
+	isMap  bool
+}
+
+func sanitizeStrfmtArg(v any, depth int, seen map[strfmtSeenKey]struct{}) any {
 	if !needsStrfmtSanitize(v, depth, nil) {
 		return v
 	}
 	return cloneSanitizedStrfmtArg(v, depth, seen)
 }
 
-func needsStrfmtSanitize(v any, depth int, seen map[uintptr]struct{}) bool {
+func needsStrfmtSanitize(v any, depth int, seen map[strfmtSeenKey]struct{}) bool {
 	switch c := v.(type) {
 	case map[string]any:
 		if depth >= maxStrfmtContainerDepth {
@@ -32,14 +38,15 @@ func needsStrfmtSanitize(v any, depth int, seen map[uintptr]struct{}) bool {
 		}
 		ptr := reflect.ValueOf(c).Pointer()
 		if ptr != 0 {
+			key := strfmtSeenKey{ptr: ptr, isMap: true}
 			if seen == nil {
-				seen = make(map[uintptr]struct{}, 4)
+				seen = make(map[strfmtSeenKey]struct{}, 4)
 			}
-			if _, ok := seen[ptr]; ok {
+			if _, ok := seen[key]; ok {
 				return true
 			}
-			seen[ptr] = struct{}{}
-			defer delete(seen, ptr)
+			seen[key] = struct{}{}
+			defer delete(seen, key)
 		}
 		for _, elem := range c {
 			if needsStrfmtSanitize(elem, depth+1, seen) {
@@ -53,14 +60,15 @@ func needsStrfmtSanitize(v any, depth int, seen map[uintptr]struct{}) bool {
 		}
 		ptr := reflect.ValueOf(c).Pointer()
 		if ptr != 0 && len(c) > 0 {
+			key := strfmtSeenKey{ptr: ptr, length: len(c), isMap: false}
 			if seen == nil {
-				seen = make(map[uintptr]struct{}, 4)
+				seen = make(map[strfmtSeenKey]struct{}, 4)
 			}
-			if _, ok := seen[ptr]; ok {
+			if _, ok := seen[key]; ok {
 				return true
 			}
-			seen[ptr] = struct{}{}
-			defer delete(seen, ptr)
+			seen[key] = struct{}{}
+			defer delete(seen, key)
 		}
 		for _, elem := range c {
 			if needsStrfmtSanitize(elem, depth+1, seen) {
@@ -73,7 +81,7 @@ func needsStrfmtSanitize(v any, depth int, seen map[uintptr]struct{}) bool {
 	}
 }
 
-func cloneSanitizedStrfmtArg(v any, depth int, seen map[uintptr]struct{}) any {
+func cloneSanitizedStrfmtArg(v any, depth int, seen map[strfmtSeenKey]struct{}) any {
 	switch c := v.(type) {
 	case map[string]any:
 		if depth >= maxStrfmtContainerDepth {
@@ -81,14 +89,15 @@ func cloneSanitizedStrfmtArg(v any, depth int, seen map[uintptr]struct{}) any {
 		}
 		ptr := reflect.ValueOf(c).Pointer()
 		if ptr != 0 {
+			key := strfmtSeenKey{ptr: ptr, isMap: true}
 			if seen == nil {
-				seen = make(map[uintptr]struct{}, 4)
+				seen = make(map[strfmtSeenKey]struct{}, 4)
 			}
-			if _, ok := seen[ptr]; ok {
+			if _, ok := seen[key]; ok {
 				return "<cyclic map>"
 			}
-			seen[ptr] = struct{}{}
-			defer delete(seen, ptr)
+			seen[key] = struct{}{}
+			defer delete(seen, key)
 		}
 		cloned := make(map[string]any, len(c))
 		for k, elem := range c {
@@ -101,14 +110,15 @@ func cloneSanitizedStrfmtArg(v any, depth int, seen map[uintptr]struct{}) any {
 		}
 		ptr := reflect.ValueOf(c).Pointer()
 		if ptr != 0 && len(c) > 0 {
+			key := strfmtSeenKey{ptr: ptr, length: len(c), isMap: false}
 			if seen == nil {
-				seen = make(map[uintptr]struct{}, 4)
+				seen = make(map[strfmtSeenKey]struct{}, 4)
 			}
-			if _, ok := seen[ptr]; ok {
+			if _, ok := seen[key]; ok {
 				return "<cyclic list>"
 			}
-			seen[ptr] = struct{}{}
-			defer delete(seen, ptr)
+			seen[key] = struct{}{}
+			defer delete(seen, key)
 		}
 		cloned := make([]any, len(c))
 		for i, elem := range c {

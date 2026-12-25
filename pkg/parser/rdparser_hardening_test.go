@@ -59,3 +59,19 @@ func TestRDParserNestingDepthLimits(t *testing.T) {
 	assert.Empty(t, res.Errors)
 	assert.Len(t, res.Stmts, 1)
 }
+
+func TestRDParserLongChainLimits(t *testing.T) {
+	t.Run("long_left_associative_add_chain", func(t *testing.T) {
+		src := "x = 1" + strings.Repeat(" + 1", 1000)
+		res := ParsePipelineWithOptions("chain_add.p", src, ParseOptions{LanguageABI: LanguageABILegacy})
+		require.NotEmpty(t, res.Errors)
+		assert.Contains(t, res.Errors[0].Error(), "chain length")
+	})
+
+	t.Run("long_postfix_attr_chain", func(t *testing.T) {
+		src := "x = a" + strings.Repeat(".b", 1000)
+		res := ParsePipelineWithOptions("chain_attr.p", src, ParseOptions{LanguageABI: LanguageABILegacy})
+		require.NotEmpty(t, res.Errors)
+		assert.Contains(t, res.Errors[0].Error(), "chain length")
+	})
+}

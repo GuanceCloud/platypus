@@ -87,10 +87,7 @@ func NewLegacyV1FunctionSpec(name string, checkFn runtime.FuncCheck, callFn runt
 		task, isTemp := v.acquireBridgeV1()
 		defer v.releaseBridgeV1(task, isTemp)
 
-		funcs := v.legacyV1Funcs
-		if funcs == nil && v.prog != nil {
-			funcs = v.prog.legacyV1Funcs
-		}
+		funcs := v.effectiveLegacyV1Funcs()
 		task.ResetForBridge(v.progName(), v.bridgeV1Input(), funcs, v.effectiveSignal(), v.private)
 		task.SetHost(v)
 
@@ -111,7 +108,12 @@ func NewLegacyV1FunctionSpec(name string, checkFn runtime.FuncCheck, callFn runt
 			return 0, nil
 		}
 		var retBuf [6]Value
-		rets := retBuf[:count]
+		var rets []Value
+		if count <= len(retBuf) {
+			rets = retBuf[:count]
+		} else {
+			rets = make([]Value, count)
+		}
 		for i := 0; i < count; i++ {
 			rawVal, dt, err := task.Regs.Get(runtime.PlRegRange(i))
 			if err != nil {
@@ -153,10 +155,7 @@ func NewLegacyV2FunctionSpec(name string, checkFn runtimev2.FnCall, callFn runti
 		task, isTemp := v.acquireBridgeV2()
 		defer v.releaseBridgeV2(task, isTemp)
 
-		funcs := v.legacyV2Funcs
-		if funcs == nil && v.prog != nil {
-			funcs = v.prog.legacyV2Funcs
-		}
+		funcs := v.effectiveLegacyV2Funcs()
 		task.ResetForBridge(v.progName(), funcs, v.effectiveSignalV2(), v.privateV2)
 		task.SetHost(v)
 
@@ -212,13 +211,18 @@ type syncedLocal struct {
 	tracked  bool
 }
 
+type sliceIdentity struct {
+	ptr    uintptr
+	length int
+}
+
 type bridgeSyncState struct {
 	orig         map[string]syncedLocal
 	seenToAny    map[objKey]any
 	trackedMaps  map[uint32]map[string]any
 	trackedLists map[uint32][]any
 	mapPtrToRef  map[uintptr]uint32
-	listPtrToRef map[uintptr]uint32
+	listPtrToRef map[sliceIdentity]uint32
 }
 
 func (s *bridgeSyncState) pushVMLocals(v *VM, setVar func(name string, val any, dt ast.DType)) {
@@ -301,9 +305,9 @@ func (s *bridgeSyncState) toAnyTracked(store *ObjectStore, v Value, depth int) (
 			s.trackedLists[v.Ref] = out
 			if len(out) > 0 {
 				if s.listPtrToRef == nil {
-					s.listPtrToRef = make(map[uintptr]uint32, 4)
+					s.listPtrToRef = make(map[sliceIdentity]uint32, 4)
 				}
-				s.listPtrToRef[reflect.ValueOf(out).Pointer()] = v.Ref
+				s.listPtrToRef[sliceIdentity{ptr: reflect.ValueOf(out).Pointer(), length: len(out)}] = v.Ref
 			}
 		}
 		for i := range list {
@@ -335,10 +339,17 @@ func (s *bridgeSyncState) toAnyTracked(store *ObjectStore, v Value, depth int) (
 }
 
 func (s *bridgeSyncState) fromAnyTracked(store *ObjectStore, val any, dt ast.DType) Value {
-	return s.fromAnyRec(store, val, dt, 0, nil)
+	return s.fromAnyRec(store, val, dt, 0, nil, nil)
 }
 
-func (s *bridgeSyncState) fromAnyRec(store *ObjectStore, val any, dt ast.DType, depth int, seenMaps map[uintptr]uint32) Value {
+func (s *bridgeSyncState) fromAnyRec(
+	store *ObjectStore,
+	val any,
+	dt ast.DType,
+	depth int,
+	seenMaps map[uintptr]uint32,
+	seenLists map[sliceIdentity]uint32,
+) Value {
 	if val == nil || dt == ast.Nil {
 		return NilValue()
 	}
@@ -352,24 +363,26 @@ func (s *bridgeSyncState) fromAnyRec(store *ObjectStore, val any, dt ast.DType, 
 			return NilValue()
 		}
 		ptr := reflect.ValueOf(raw).Pointer()
-		if s.mapPtrToRef != nil {
+		if ptr != 0 && s.mapPtrToRef != nil {
 			if ref, exists := s.mapPtrToRef[ptr]; exists {
 				return MapRefValue(ref)
 			}
 		}
-		if seenMaps != nil {
+		if ptr != 0 && seenMaps != nil {
 			if ref, exists := seenMaps[ptr]; exists {
 				return MapRefValue(ref)
 			}
 		}
 		ref, m := store.AllocMap(len(raw))
-		if seenMaps == nil {
-			seenMaps = make(map[uintptr]uint32, 4)
+		if ptr != 0 {
+			if seenMaps == nil {
+				seenMaps = make(map[uintptr]uint32, 4)
+			}
+			seenMaps[ptr] = ref
 		}
-		seenMaps[ptr] = ref
 		for k, elem := range raw {
 			ev, edt := ast.DectDataType(elem)
-			m[k] = s.fromAnyRec(store, ev, edt, depth+1, seenMaps)
+			m[k] = s.fromAnyRec(store, ev, edt, depth+1, seenMaps, seenLists)
 		}
 		return MapRefValue(ref)
 	case ast.List:
@@ -377,17 +390,35 @@ func (s *bridgeSyncState) fromAnyRec(store *ObjectStore, val any, dt ast.DType, 
 		if !ok {
 			return NilValue()
 		}
-		if len(raw) > 0 && s.listPtrToRef != nil {
-			if ref, exists := s.listPtrToRef[reflect.ValueOf(raw).Pointer()]; exists {
-				return ListRefValue(ref)
+		var id sliceIdentity
+		if len(raw) > 0 {
+			if ptr := reflect.ValueOf(raw).Pointer(); ptr != 0 {
+				id = sliceIdentity{ptr: ptr, length: len(raw)}
+				if s.listPtrToRef != nil {
+					if ref, exists := s.listPtrToRef[id]; exists {
+						return ListRefValue(ref)
+					}
+				}
+				if seenLists != nil {
+					if ref, exists := seenLists[id]; exists {
+						return ListRefValue(ref)
+					}
+				}
 			}
 		}
 		list := make([]Value, len(raw))
+		ref := store.PutList(list)
+		if id.ptr != 0 {
+			if seenLists == nil {
+				seenLists = make(map[sliceIdentity]uint32, 4)
+			}
+			seenLists[id] = ref
+		}
 		for i, elem := range raw {
 			ev, edt := ast.DectDataType(elem)
-			list[i] = s.fromAnyRec(store, ev, edt, depth+1, seenMaps)
+			list[i] = s.fromAnyRec(store, ev, edt, depth+1, seenMaps, seenLists)
 		}
-		return ListRefValue(store.PutList(list))
+		return ListRefValue(ref)
 	default:
 		return store.FromAny(val, dt)
 	}
@@ -410,6 +441,18 @@ func (s *bridgeSyncState) pullTaskLocals(v *VM, rangeStack func(fn func(key stri
 			dv, dt := ast.DectDataType(rawV)
 			vmMap[k] = s.fromAnyTracked(&v.Objects, dv, dt)
 		}
+		if v.inputMapBack != nil {
+			if hostMap, exists := v.inputMapBack[ref]; exists {
+				for k := range hostMap {
+					if _, ok := goMap[k]; !ok {
+						delete(hostMap, k)
+					}
+				}
+				for k, rawV := range goMap {
+					hostMap[k] = rawV
+				}
+			}
+		}
 	}
 	for ref, goSlice := range s.trackedLists {
 		vmList, ok := v.Objects.GetList(ref)
@@ -420,6 +463,11 @@ func (s *bridgeSyncState) pullTaskLocals(v *VM, rangeStack func(fn func(key stri
 			for i, rawV := range goSlice {
 				dv, dt := ast.DectDataType(rawV)
 				vmList[i] = s.fromAnyTracked(&v.Objects, dv, dt)
+			}
+			if v.inputListBack != nil {
+				if hostSlice, exists := v.inputListBack[ref]; exists && len(hostSlice) == len(goSlice) {
+					copy(hostSlice, goSlice)
+				}
 			}
 		} else {
 			next := make([]Value, len(goSlice))
@@ -485,40 +533,188 @@ func isUnchangedVarb(orig syncedLocal, cur *runtime.Varb) bool {
 // initLegacyDispatch builds immutable per-Program legacy dispatch tables once at
 // compile time when a Program contains any RawInvoke calls.
 func (p *Program) initLegacyDispatch(reg *FunctionRegistry) {
-	if reg == nil {
-		return
-	}
 	if p.Profile == ProfilePipelineV1 {
-		dispatch := make(map[string]runtime.FuncCall, len(reg.specs))
-		for _, sp := range reg.specs {
-			spec := sp
-			full := spec.FullName()
-			if spec.legacyKind == legacyKindV1 && spec.legacyV1Call != nil {
-				dispatch[full] = spec.legacyV1Call
-			} else if spec.Invoke != nil {
-				dispatch[full] = makeTier1ToV1Adapter(spec)
+		capHint := len(p.Functions)
+		if reg != nil {
+			capHint += len(reg.specs)
+		}
+		dispatch := make(map[string]runtime.FuncCall, capHint)
+		if reg != nil {
+			for _, sp := range reg.specs {
+				spec := sp
+				full := spec.FullName()
+				if spec.legacyKind == legacyKindV1 && spec.legacyV1Call != nil {
+					dispatch[full] = spec.legacyV1Call
+				} else if spec.Invoke != nil {
+					dispatch[full] = makeTier1ToV1Adapter(spec)
+				}
+			}
+		}
+		for i := 1; i < len(p.Functions); i++ {
+			fnName := p.Functions[i].Name
+			if fnName != "" {
+				dispatch[fnName] = makeUserFnToV1Adapter(uint32(i))
 			}
 		}
 		p.legacyV1Funcs = dispatch
 		return
 	}
 
-	dispatch := make(map[string]*runtimev2.Fn, len(reg.specs))
-	for _, sp := range reg.specs {
-		spec := sp
-		full := spec.FullName()
-		if spec.legacyKind == legacyKindV2 && spec.legacyV2Call != nil {
-			dispatch[full] = &runtimev2.Fn{
-				CallCheck: spec.legacyV2Check,
-				Call:      spec.legacyV2Call,
+	capHint := len(p.Functions)
+	if reg != nil {
+		capHint += len(reg.specs)
+	}
+	dispatch := make(map[string]*runtimev2.Fn, capHint)
+	if reg != nil {
+		for _, sp := range reg.specs {
+			spec := sp
+			full := spec.FullName()
+			if spec.legacyKind == legacyKindV2 && spec.legacyV2Call != nil {
+				dispatch[full] = &runtimev2.Fn{
+					CallCheck: spec.legacyV2Check,
+					Call:      spec.legacyV2Call,
+				}
+			} else if spec.Invoke != nil {
+				dispatch[full] = &runtimev2.Fn{
+					Call: makeTier1ToV2Adapter(spec),
+				}
 			}
-		} else if spec.Invoke != nil {
-			dispatch[full] = &runtimev2.Fn{
-				Call: makeTier1ToV2Adapter(spec),
+		}
+	}
+	for i := 1; i < len(p.Functions); i++ {
+		fnName := p.Functions[i].Name
+		if fnName != "" {
+			dispatch[fnName] = &runtimev2.Fn{
+				Call: makeUserFnToV2Adapter(uint32(i)),
 			}
 		}
 	}
 	p.legacyV2Funcs = dispatch
+}
+
+func (v *VM) effectiveLegacyV1Funcs() map[string]runtime.FuncCall {
+	base := v.legacyV1Funcs
+	if base == nil {
+		if v.prog != nil {
+			return v.prog.legacyV1Funcs
+		}
+		return nil
+	}
+	if v.prog == nil || len(v.prog.Functions) <= 1 {
+		return base
+	}
+	if v.mergedV1Funcs != nil {
+		return v.mergedV1Funcs
+	}
+	merged := make(map[string]runtime.FuncCall, len(base)+len(v.prog.Functions)-1)
+	for k, fn := range base {
+		merged[k] = fn
+	}
+	for i := 1; i < len(v.prog.Functions); i++ {
+		if fnName := v.prog.Functions[i].Name; fnName != "" {
+			merged[fnName] = makeUserFnToV1Adapter(uint32(i))
+		}
+	}
+	v.mergedV1Funcs = merged
+	return merged
+}
+
+func (v *VM) effectiveLegacyV2Funcs() map[string]*runtimev2.Fn {
+	base := v.legacyV2Funcs
+	if base == nil {
+		if v.prog != nil {
+			return v.prog.legacyV2Funcs
+		}
+		return nil
+	}
+	if v.prog == nil || len(v.prog.Functions) <= 1 {
+		return base
+	}
+	if v.mergedV2Funcs != nil {
+		return v.mergedV2Funcs
+	}
+	merged := make(map[string]*runtimev2.Fn, len(base)+len(v.prog.Functions)-1)
+	for k, fn := range base {
+		merged[k] = fn
+	}
+	for i := 1; i < len(v.prog.Functions); i++ {
+		if fnName := v.prog.Functions[i].Name; fnName != "" {
+			merged[fnName] = &runtimev2.Fn{
+				Call: makeUserFnToV2Adapter(uint32(i)),
+			}
+		}
+	}
+	v.mergedV2Funcs = merged
+	return merged
+}
+
+func makeUserFnToV1Adapter(fnID uint32) runtime.FuncCall {
+	return func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
+		v, ok := ctx.Host().(*VM)
+		if !ok || v == nil {
+			return runtime.NewRunError(ctx, "missing vm host for user fn call", expr.NamePos)
+		}
+		args := make([]Value, len(expr.Param))
+		for i, param := range expr.Param {
+			val, dt, err := runtime.RunStmt(ctx, param)
+			if err != nil {
+				return err
+			}
+			args[i] = v.Objects.FromAny(val, dt)
+		}
+		rets, err := v.callUserFn(fnID, args)
+		if err != nil {
+			var plErr *errchain.PlError
+			if errors.As(err, &plErr) {
+				return plErr
+			}
+			return runtime.NewRunError(ctx, err.Error(), expr.NamePos)
+		}
+		for _, r := range rets {
+			gv, gdt := v.Objects.ToAny(r)
+			ctx.Regs.ReturnAppend(gv, gdt)
+		}
+		return nil
+	}
+}
+
+func makeUserFnToV2Adapter(fnID uint32) runtimev2.FnCall {
+	return func(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
+		v, ok := ctx.Host().(*VM)
+		if !ok || v == nil {
+			return runtimev2.NewRunError(ctx, "missing vm host for user fn call", expr.NamePos)
+		}
+		args := make([]Value, len(expr.Param))
+		for i, param := range expr.Param {
+			if err := runtimev2.RunExpr(ctx, param); err != nil {
+				return err
+			}
+			rv, errReg := ctx.Regs.GetRet()
+			if errReg != nil {
+				return runtimev2.NewRunError(ctx, errReg.Error(), param.StartPos())
+			}
+			args[i] = v.Objects.FromAny(rv.V, rv.T)
+		}
+		rets, err := v.callUserFn(fnID, args)
+		if err != nil {
+			var plErr *errchain.PlError
+			if errors.As(err, &plErr) {
+				return plErr
+			}
+			return runtimev2.NewRunError(ctx, err.Error(), expr.NamePos)
+		}
+		if len(rets) > 0 {
+			out := make([]runtimev2.V, len(rets))
+			for i, r := range rets {
+				gv, gdt := v.Objects.ToAny(r)
+				out[i] = runtimev2.V{V: gv, T: gdt}
+			}
+			ctx.Regs.ReturnAppend(out...)
+		} else {
+			ctx.Regs.Reset()
+		}
+		return nil
+	}
 }
 
 func makeTier1ToV1Adapter(spec *FunctionSpec) runtime.FuncCall {

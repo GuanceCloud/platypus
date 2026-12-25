@@ -15,6 +15,7 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
+	"github.com/GuanceCloud/platypus/pkg/errchain"
 	"github.com/GuanceCloud/platypus/pkg/parser"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -369,4 +370,271 @@ func TestLegacyRuntimeNotInParity(t *testing.T) {
 	v2b, err := ctx2.GetKey("b")
 	require.NoError(t, err)
 	assert.Equal(t, false, v2b.Value)
+}
+
+func TestFromAnyAcyclicSubsliceNotCorrupted(t *testing.T) {
+	var store ObjectStore
+	a := []any{"x", "y"}
+	v := store.FromAny([]any{a[:1], a}, ast.List)
+	got, dt := store.ToAny(v)
+	require.Equal(t, ast.List, dt)
+	assert.Equal(t, []any{[]any{"x"}, []any{"x", "y"}}, got)
+
+	// Subslice nested inside its parent slice (acyclic: ["x", ["x"]]).
+	s := []any{"x", nil}
+	s[1] = s[:1]
+	v2 := store.FromAny(s, ast.List)
+	got2, dt2 := store.ToAny(v2)
+	require.Equal(t, ast.List, dt2)
+	assert.Equal(t, []any{"x", []any{"x"}}, got2)
+}
+
+type hostMapInput struct {
+	data map[string]any
+}
+
+func (m *hostMapInput) Get(key string) (any, ast.DType, error) {
+	v, ok := m.data[key]
+	if !ok {
+		return nil, ast.Nil, errors.New("not found")
+	}
+	val, dt := ast.DectDataType(v)
+	return val, dt, nil
+}
+
+func TestVMInputContainerWriteThroughMutation(t *testing.T) {
+	hostMap := map[string]any{"x": int64(1)}
+	hostList := []any{int64(10), int64(20)}
+	in := &hostMapInput{data: map[string]any{
+		"m":   hostMap,
+		"arr": hostList,
+	}}
+
+	prog, err := CompileSource("writethrough.p", `
+m["x"] = 2
+y = m["x"]
+m["nested"] = {"k": 1}
+m["nested"]["k"] = 9
+z = m["nested"]["k"]
+arr[0] = 99
+w = arr[0]
+`, CompileOptions{Profile: ProfilePipelineV1})
+	require.NoError(t, err)
+
+	v := Acquire()
+	defer Release(v)
+	require.NoError(t, v.Execute(prog, ExecOptions{Input: in}))
+
+	vy, ok := v.LocalValue("y")
+	require.True(t, ok)
+	assert.Equal(t, int64(2), vy.Int())
+	vz, ok := v.LocalValue("z")
+	require.True(t, ok)
+	assert.Equal(t, int64(9), vz.Int())
+	vw, ok := v.LocalValue("w")
+	require.True(t, ok)
+	assert.Equal(t, int64(99), vw.Int())
+
+	assert.Equal(t, int64(2), hostMap["x"])
+	nested, ok := hostMap["nested"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, int64(9), nested["k"])
+	assert.Equal(t, int64(99), hostList[0])
+}
+
+func TestVMIndexedAssignmentEvalOrderMatchesLegacy(t *testing.T) {
+	var order []string
+	reg := NewRegistryBuilder().
+		MustRegister(&FunctionSpec{
+			Name:    "rec",
+			MinArgs: 2,
+			MaxArgs: 2,
+			Invoke: func(_ *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+				order = append(order, args[0].Str)
+				dst[0] = args[1]
+				return 1, nil
+			},
+		}).
+		Build()
+
+	prog, err := CompileSource("order.p", `
+a = [0, 0]
+a[rec("idx", 1)] = rec("val", 42)
+`, CompileOptions{
+		Profile:  ProfilePipelineV1,
+		Registry: reg,
+	})
+	require.NoError(t, err)
+
+	v := Acquire()
+	defer Release(v)
+	require.NoError(t, v.Execute(prog, ExecOptions{}))
+	assert.Equal(t, []string{"val", "idx"}, order)
+}
+
+func TestVMWave1UserFnInsideLegacyBridgedBuiltin(t *testing.T) {
+	legacyLen := func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
+		val, dt, err := runtime.RunStmt(ctx, expr.Param[0])
+		if err != nil {
+			return err
+		}
+		if dt == ast.List {
+			if l, ok := val.([]any); ok {
+				ctx.Regs.ReturnAppend(int64(len(l)), ast.Int)
+				return nil
+			}
+		}
+		ctx.Regs.ReturnAppend(int64(0), ast.Int)
+		return nil
+	}
+
+	legLenSpec := NewLegacyV1FunctionSpec("legacy_len", nil, legacyLen, 0)
+	reg := NewRegistryBuilder().
+		MustRegister(&legLenSpec).
+		Build()
+
+	src := `
+fn items(a, b) {
+    return [a, b, a + b]
+}
+n = legacy_len(items(10, 20))
+`
+	prog, err := CompileSource("wave1_bridge.p", src, CompileOptions{
+		Profile:     ProfilePipelineV1,
+		LanguageABI: parser.LanguageABIWave1,
+		Registry:    reg,
+	})
+	require.NoError(t, err)
+
+	// Test both default program legacy dispatch and explicit opts.LegacyV1Funcs override.
+	for _, explicit := range []bool{false, true} {
+		v := Acquire()
+		var opts ExecOptions
+		if explicit {
+			opts.LegacyV1Funcs = map[string]runtime.FuncCall{"legacy_len": legacyLen}
+		}
+		err := v.Execute(prog, opts)
+		require.NoError(t, err)
+		got, ok := v.LocalValue("n")
+		require.True(t, ok)
+		assert.Equal(t, int64(3), got.Int())
+		Release(v)
+	}
+}
+
+func TestVMReentrantHostCallPanicRecovery(t *testing.T) {
+	innerBuiltin := func(_ *VM, _ *CallSite, _ []Value, dst []Value) (int, error) {
+		dst[0] = IntValue(7)
+		return 1, nil
+	}
+	outerLegacy := func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
+		// Evaluates argument which runs Wave 1 user fn -> innerBuiltin, then panics.
+		_, _, err := runtime.RunStmt(ctx, expr.Param[0])
+		if err != nil {
+			return err
+		}
+		panic("outer boom after reentrant vm call")
+	}
+
+	outerSpec := NewLegacyV1FunctionSpec("outer_panic", nil, outerLegacy, 0)
+	reg := NewRegistryBuilder().
+		MustRegister(&FunctionSpec{
+			Name:    "inner_ok",
+			MinArgs: 0,
+			MaxArgs: 0,
+			Invoke:  innerBuiltin,
+		}).
+		MustRegister(&outerSpec).
+		Build()
+
+	prog, err := CompileSource("reentrant_panic.p", `
+fn helper() {
+    return inner_ok()
+}
+x = outer_panic(helper())
+`, CompileOptions{
+		Profile:     ProfilePipelineV1,
+		LanguageABI: parser.LanguageABIWave1,
+		Registry:    reg,
+	})
+	require.NoError(t, err)
+
+	err = Run(prog, ExecOptions{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "outer boom after reentrant vm call")
+}
+
+func TestVMStringMemoryLimitStopsDoubling(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString(`s = "0123456789abcdef"` + "\n")
+	for i := 0; i < 20; i++ {
+		sb.WriteString("s = s + s\n")
+	}
+	prog, err := CompileSource("str_bomb.p", sb.String(), CompileOptions{Profile: ProfilePipelineV1})
+	require.NoError(t, err)
+
+	err = Run(prog, ExecOptions{MaxStringBytes: 4096})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), ErrMemoryLimitExceeded.Error())
+}
+
+func TestMergeChildKeysOverflowReturnsError(t *testing.T) {
+	parent := &Program{Name: "root.p", Keys: make([]string, 65536)}
+	for i := range parent.Keys {
+		parent.Keys[i] = fmt.Sprintf("k%d", i)
+	}
+	child := &Program{Name: "child.p", Keys: []string{"overflow_key"}}
+	err := mergeChildKeys(parent, child)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "key table overflow")
+}
+
+func TestLegacyRuntimeForInKVParity(t *testing.T) {
+	src := `
+sum_idx = 0
+sum_val = 0
+for i, v in [10, 20, 30] {
+    sum_idx = sum_idx + i
+    sum_val = sum_val + v
+}
+str_idx = 0
+str_out = ""
+for i, ch in "ab" {
+    str_idx = str_idx + i
+    str_out = str_out + ch
+}
+map_sum = 0
+for k, v in {"a": 3, "b": 4} {
+    map_sum = map_sum + v
+}
+`
+	res := parser.ParsePipelineWithOptions("forinkv.p", src, parser.ParseOptions{
+		LanguageABI: parser.LanguageABIWave1,
+	})
+	require.Empty(t, res.Errors)
+
+	// Runtime v1
+	ctx1 := runtime.GetContext()
+	defer runtime.PutContext(ctx1)
+	runtime.InitCtx(ctx1, nil, &runtime.Script{Name: "forinkv.p"}, nil)
+	require.Nil(t, runtime.RunStmts(ctx1, res.Stmts))
+	for name, want := range map[string]any{
+		"sum_idx": int64(3), "sum_val": int64(60), "str_idx": int64(1), "str_out": "ab", "map_sum": int64(7),
+	} {
+		got, err := ctx1.GetKey(name)
+		require.NoError(t, err)
+		assert.Equal(t, want, got.Value, "v1 %s", name)
+	}
+
+	// Runtime v2
+	ctx2 := runtimev2.GetTask("forinkv.p", nil)
+	defer runtimev2.PutTask(ctx2)
+	require.Nil(t, runtimev2.RunStmts(ctx2, res.Stmts))
+	for name, want := range map[string]any{
+		"sum_idx": int64(3), "sum_val": int64(60), "str_idx": int64(1), "str_out": "ab", "map_sum": int64(7),
+	} {
+		got, err := ctx2.GetKey(name)
+		require.NoError(t, err)
+		assert.Equal(t, want, got.Value, "v2 %s", name)
+	}
 }

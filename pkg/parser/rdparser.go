@@ -57,6 +57,7 @@ const (
 const (
 	maxRDParserErrors = 16
 	maxRDParserDepth  = 512
+	maxExprChainLen   = 512
 )
 
 type rdParser struct {
@@ -895,10 +896,16 @@ func (p *rdParser) parseExpr(minPrec int) *ast.Node {
 		return nil
 	}
 
+	chainLen := 0
 	for {
 		prec, isNotIn := p.currentInfixPrecedence()
 		if prec <= minPrec {
 			break
+		}
+		chainLen++
+		if chainLen > maxExprChainLen {
+			p.addErrAt(p.cur, "expression chain length exceeds maximum (%d)", maxExprChainLen)
+			return nil
 		}
 		if isNotIn {
 			p.markWave1()
@@ -1031,9 +1038,15 @@ func (p *rdParser) parsePostfix() *ast.Node {
 		return nil
 	}
 
+	chainLen := 0
 	for {
 		switch p.cur.Typ {
 		case LEFT_PAREN:
+			chainLen++
+			if chainLen > maxExprChainLen {
+				p.addErrAt(p.cur, "postfix chain length exceeds maximum (%d)", maxExprChainLen)
+				return nil
+			}
 			if node.NodeType != ast.TypeIdentifier {
 				return node
 			}
@@ -1043,12 +1056,22 @@ func (p *rdParser) parsePostfix() *ast.Node {
 			}
 
 		case LEFT_BRACKET:
+			chainLen++
+			if chainLen > maxExprChainLen {
+				p.addErrAt(p.cur, "postfix chain length exceeds maximum (%d)", maxExprChainLen)
+				return nil
+			}
 			node = p.parseIndexOrSlice(node)
 			if node == nil {
 				return nil
 			}
 
 		case DOT:
+			chainLen++
+			if chainLen > maxExprChainLen {
+				p.addErrAt(p.cur, "postfix chain length exceeds maximum (%d)", maxExprChainLen)
+				return nil
+			}
 			// Match gram.y attr_expr: (identifier | index_expr | attr_expr) DOT (index_expr | identifier)
 			if node.NodeType != ast.TypeIdentifier &&
 				node.NodeType != ast.TypeIndexExpr &&

@@ -729,13 +729,17 @@ type compiler struct {
 	curCallPos           token.LnColPos
 	hasRawBuiltins       bool
 	compileSteps         int
+	compileDepth         int
 	v1CheckFnScopeActive bool
 
 	v1CheckTask *runtime.Task
 	v2CheckTask *runtimev2.Task
 }
 
-const maxCompileSteps = 200000
+const (
+	maxCompileSteps = 200000
+	maxCompileDepth = 512
+)
 
 func (c *compiler) checkCompileBudget(pos token.LnColPos) error {
 	c.compileSteps++
@@ -746,6 +750,18 @@ func (c *compiler) checkCompileBudget(pos token.LnColPos) error {
 		return c.compileErr(pos, "bytecode length limit exceeded: %d", len(c.prog.Code))
 	}
 	return nil
+}
+
+func (c *compiler) enterCompileDepth(pos token.LnColPos) error {
+	c.compileDepth++
+	if c.compileDepth > maxCompileDepth {
+		return c.compileErr(pos, "compiler AST nesting depth exceeds maximum (%d)", maxCompileDepth)
+	}
+	return nil
+}
+
+func (c *compiler) leaveCompileDepth() {
+	c.compileDepth--
 }
 
 func (c *compiler) compileErr(pos token.LnColPos, format string, args ...any) error {
@@ -1162,6 +1178,11 @@ func (c *compiler) compileStmt(node *ast.Node) error {
 	if err := c.checkCompileBudget(node.StartPos()); err != nil {
 		return err
 	}
+	if err := c.enterCompileDepth(node.StartPos()); err != nil {
+		c.leaveCompileDepth()
+		return err
+	}
+	defer c.leaveCompileDepth()
 	savedTemp := c.nextReg
 
 	var err error
@@ -1995,6 +2016,7 @@ func (c *compiler) compileIndexTarget(idxExpr *ast.IndexExpr, pos token.LnColPos
 	}
 	// Traverse intermediate indices to locate final parent container.
 	for i := 0; i < len(idxExpr.Index)-1; i++ {
+		idxSaved := c.nextReg
 		kReg, err := c.allocReg(idxExpr.LBracket[i])
 		if err != nil {
 			return 0, 0, err
@@ -2003,6 +2025,7 @@ func (c *compiler) compileIndexTarget(idxExpr *ast.IndexExpr, pos token.LnColPos
 			return 0, 0, err
 		}
 		c.emit(EncodeABC(OpIndexGet, containerReg, containerReg, kReg, 0), idxExpr.LBracket[i])
+		c.restoreTemp(idxSaved)
 	}
 	lastKeyReg, err := c.allocReg(idxExpr.LBracket[len(idxExpr.Index)-1])
 	if err != nil {
@@ -2026,34 +2049,32 @@ func (c *compiler) compileIndexAssignVal(idxExpr *ast.IndexExpr, valReg uint16, 
 }
 
 func (c *compiler) compileIndexAssign(idxExpr *ast.IndexExpr, op ast.Op, rhs *ast.Node, pos token.LnColPos, dst uint16) error {
+	// Evaluate RHS before target indices to match legacy AST RunAssignmentExpr order.
+	rhsReg, err := c.allocReg(pos)
+	if err != nil {
+		return err
+	}
+	if err := c.compileExpr(rhs, rhsReg); err != nil {
+		return err
+	}
 	containerReg, lastKeyReg, err := c.compileIndexTarget(idxExpr, pos)
 	if err != nil {
 		return err
 	}
-	valReg, err := c.allocReg(pos)
-	if err != nil {
-		return err
-	}
-	if op == ast.EQ {
-		if err := c.compileExpr(rhs, valReg); err != nil {
-			return err
-		}
-	} else {
+	valReg := rhsReg
+	if op != ast.EQ {
 		curReg, err := c.allocReg(pos)
 		if err != nil {
 			return err
 		}
 		c.emit(EncodeABC(OpIndexGet, curReg, containerReg, lastKeyReg, 0), pos)
-		rhsReg, err := c.allocReg(pos)
-		if err != nil {
-			return err
-		}
-		if err := c.compileExpr(rhs, rhsReg); err != nil {
-			return err
-		}
 		arith, err := compoundAssignOp(op)
 		if err != nil {
 			return c.compileErr(pos, "unsupported index assign op %s", op)
+		}
+		valReg, err = c.allocReg(pos)
+		if err != nil {
+			return err
 		}
 		c.emit(EncodeABC(arith, valReg, curReg, rhsReg, 0), pos)
 	}
@@ -2104,6 +2125,11 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 	if err := c.checkCompileBudget(node.StartPos()); err != nil {
 		return err
 	}
+	if err := c.enterCompileDepth(node.StartPos()); err != nil {
+		c.leaveCompileDepth()
+		return err
+	}
+	defer c.leaveCompileDepth()
 
 	switch node.NodeType {
 	case ast.TypeIntegerLiteral:
