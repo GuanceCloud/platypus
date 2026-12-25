@@ -131,6 +131,9 @@ type VM struct {
 	multiMarks   []int
 	multiScratch [16]Value
 
+	inHostCall bool
+	hostCallPC uint32
+
 	bridgeV1     *runtime.Task
 	bridgeV1Busy bool
 	bridgeV2     *runtimev2.Task
@@ -850,6 +853,11 @@ func (v *VM) Reset() {
 	} else {
 		v.multiMarks = v.multiMarks[:0]
 	}
+	for i := range v.multiScratch {
+		v.multiScratch[i] = Value{}
+	}
+	v.inHostCall = false
+	v.hostCallPC = 0
 	if v.bridgeV1 != nil {
 		runtime.PutContext(v.bridgeV1)
 		v.bridgeV1 = nil
@@ -981,7 +989,24 @@ func (v *VM) Execute(prog *Program, opts ExecOptions) error {
 	return v.runLoop(0)
 }
 
-func (v *VM) runLoop(minDepth int) error {
+func clearValueSlice(s []Value) {
+	for i := range s {
+		s[i] = Value{}
+	}
+}
+
+func (v *VM) runLoop(minDepth int) (runErr error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if v.inHostCall {
+				v.inHostCall = false
+				clearValueSlice(v.multiScratch[:])
+				runErr = v.unwindError(minDepth, v.runErr(v.hostCallPC, fmt.Sprintf("builtin panic: %v", r)))
+				return
+			}
+			panic(r)
+		}
+	}()
 	err := v.runLoopInner(minDepth)
 	if err != nil {
 		return v.unwindError(minDepth, err)
@@ -1566,7 +1591,7 @@ reloadFrame:
 			a := base + uint32(inst.A())
 			obj := regs[base+uint32(inst.B())]
 			key := regs[base+uint32(inst.C())]
-			val, err := v.execIndexGet(obj, key)
+			val, err := v.execIndexGet(obj, key, inst.Aux() != 0)
 			if err != nil {
 				return v.runErr(curPC, err.Error())
 			}
@@ -1752,22 +1777,27 @@ reloadFrame:
 				rb := base + uint32(site.RetBase)
 				dst = regs[rb : rb+uint32(site.RetCount)]
 			}
+			v.inHostCall = true
+			v.hostCallPC = curPC
 			nRet, err := spec.Invoke(v, site, args, dst)
+			v.inHostCall = false
 			regs = v.regs
 			frame = &v.frames[frameIdx]
 			if err != nil {
 				if isMultiBuf {
-					for i := 0; i < nRet && i < len(dst); i++ {
-						dst[i] = Value{}
-					}
+					clearValueSlice(dst)
 				}
 				return v.wrapBuiltinErr(curPC, err)
 			}
+			if nRet < 0 {
+				if isMultiBuf {
+					clearValueSlice(dst)
+				}
+				return v.runErr(curPC, fmt.Sprintf("builtin %q returned negative count %d", spec.FullName(), nRet))
+			}
 			if v.exited || v.signalTriggered() {
 				if isMultiBuf {
-					for i := 0; i < nRet && i < len(dst); i++ {
-						dst[i] = Value{}
-					}
+					clearValueSlice(dst)
 				}
 				v.exited = true
 				return nil
@@ -1775,9 +1805,7 @@ reloadFrame:
 			if v.frameExited {
 				v.frameExited = false
 				if isMultiBuf {
-					for i := 0; i < nRet && i < len(dst); i++ {
-						dst[i] = Value{}
-					}
+					clearValueSlice(dst)
 				}
 				if v.handleFrameExit(minDepth) {
 					return nil
@@ -1786,9 +1814,7 @@ reloadFrame:
 			}
 			if isMultiBuf {
 				if err := v.checkCallRetCount(prog.Profile, site, nRet, curPC); err != nil {
-					for i := 0; i < nRet && i < len(dst); i++ {
-						dst[i] = Value{}
-					}
+					clearValueSlice(dst)
 					return err
 				}
 				if nRet > 0 {
@@ -1797,12 +1823,10 @@ reloadFrame:
 						copyN = len(dst)
 					}
 					v.multiBuf = append(v.multiBuf, dst[:copyN]...)
-					for i := 0; i < copyN; i++ {
-						dst[i] = Value{}
-					}
 				} else {
 					v.multiBuf = append(v.multiBuf, NilValue())
 				}
+				clearValueSlice(dst)
 			} else if err := v.checkCallRetCount(prog.Profile, site, nRet, curPC); err != nil {
 				return err
 			}
@@ -1811,11 +1835,17 @@ reloadFrame:
 			spec := prog.Builtins[inst.B()]
 			site := &prog.CallSites[inst.C()]
 			v.frames[frameIdx].PC = curPC
+			v.inHostCall = true
+			v.hostCallPC = curPC
 			nRet, err := spec.RawInvoke(v, site)
+			v.inHostCall = false
 			regs = v.regs
 			frame = &v.frames[frameIdx]
 			if err != nil {
 				return v.wrapBuiltinErr(curPC, err)
+			}
+			if nRet < 0 {
+				return v.runErr(curPC, fmt.Sprintf("builtin %q returned negative count %d", spec.FullName(), nRet))
 			}
 			if v.exited || v.signalTriggered() {
 				v.exited = true
@@ -2057,7 +2087,7 @@ func compareOrdered(lv, rv Value, op OpCode) (bool, error) {
 	return false, errors.New("op error")
 }
 
-func (v *VM) execIndexGet(obj, key Value) (Value, error) {
+func (v *VM) execIndexGet(obj, key Value, intermediate bool) (Value, error) {
 	switch obj.Kind {
 	case KindList:
 		if key.Kind != KindInt {
@@ -2082,10 +2112,16 @@ func (v *VM) execIndexGet(obj, key Value) (Value, error) {
 		}
 		m, ok := v.Objects.GetMap(obj.Ref)
 		if !ok {
+			if intermediate {
+				return UnboundValue(), nil
+			}
 			return NilValue(), nil
 		}
 		val, exists := m[key.Str]
 		if !exists {
+			if intermediate {
+				return UnboundValue(), nil
+			}
 			return NilValue(), nil
 		}
 		return val, nil

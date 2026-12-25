@@ -54,7 +54,10 @@ const (
 	precProduct      = 7 // * / %
 )
 
-const maxRDParserErrors = 16
+const (
+	maxRDParserErrors = 16
+	maxRDParserDepth  = 512
+)
 
 type rdParser struct {
 	lex      Lexer
@@ -63,6 +66,7 @@ type rdParser struct {
 	langABI LanguageABI
 	minABI  LanguageABI
 	fnDepth int
+	depth   int
 
 	// Scan directly into these slots to avoid allocating an Item per token.
 	cur     Item
@@ -293,7 +297,25 @@ func (p *rdParser) parseTopLevel() ast.Stmts {
 	return stmts
 }
 
+func (p *rdParser) enterDepth() bool {
+	p.depth++
+	if p.depth > maxRDParserDepth {
+		p.addErrAt(p.cur, "syntax nesting depth exceeds maximum (%d)", maxRDParserDepth)
+		return false
+	}
+	return true
+}
+
+func (p *rdParser) leaveDepth() {
+	p.depth--
+}
+
 func (p *rdParser) parseBlockStmt() *ast.BlockStmt {
+	if !p.enterDepth() {
+		p.leaveDepth()
+		return nil
+	}
+	defer p.leaveDepth()
 	lbrace, ok := p.expect(LEFT_BRACE, "block")
 	if !ok {
 		return nil
@@ -863,6 +885,11 @@ func (p *rdParser) currentInfixPrecedence() (int, bool) {
 }
 
 func (p *rdParser) parseExpr(minPrec int) *ast.Node {
+	if !p.enterDepth() {
+		p.leaveDepth()
+		return nil
+	}
+	defer p.leaveDepth()
 	left := p.parseUnary()
 	if left == nil {
 		return nil
@@ -960,6 +987,11 @@ func (p *rdParser) buildBinaryExpr(lhs, rhs *ast.Node, opTk Item) *ast.Node {
 }
 
 func (p *rdParser) parseUnary() *ast.Node {
+	if !p.enterDepth() {
+		p.leaveDepth()
+		return nil
+	}
+	defer p.leaveDepth()
 	switch p.cur.Typ {
 	case ADD, SUB, NOT:
 		opTk := p.advance()

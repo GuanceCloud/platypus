@@ -104,6 +104,19 @@ func NewRegistryBuilder() *RegistryBuilder {
 	}
 }
 
+func cloneFunctionSpec(spec *FunctionSpec) *FunctionSpec {
+	if spec == nil {
+		return nil
+	}
+	cp := *spec
+	if len(spec.ArgModes) > 0 {
+		modes := make([]ArgEvalMode, len(spec.ArgModes))
+		copy(modes, spec.ArgModes)
+		cp.ArgModes = modes
+	}
+	return &cp
+}
+
 func (b *RegistryBuilder) Register(spec *FunctionSpec) error {
 	if spec == nil || spec.Name == "" {
 		return fmt.Errorf("invalid builtin spec")
@@ -115,8 +128,7 @@ func (b *RegistryBuilder) Register(spec *FunctionSpec) error {
 	if _, exists := b.specs[full]; !exists {
 		b.order = append(b.order, full)
 	}
-	cp := *spec
-	b.specs[full] = &cp
+	b.specs[full] = cloneFunctionSpec(spec)
 	return nil
 }
 
@@ -133,7 +145,7 @@ func (b *RegistryBuilder) Build() *FunctionRegistry {
 		specs:  make([]*FunctionSpec, 0, len(b.order)),
 	}
 	for _, name := range b.order {
-		sp := b.specs[name]
+		sp := cloneFunctionSpec(b.specs[name])
 		reg.byName[name] = sp
 		reg.specs = append(reg.specs, sp)
 	}
@@ -145,7 +157,10 @@ func (r *FunctionRegistry) Lookup(name string) (*FunctionSpec, bool) {
 		return nil, false
 	}
 	sp, ok := r.byName[name]
-	return sp, ok
+	if !ok {
+		return nil, false
+	}
+	return cloneFunctionSpec(sp), true
 }
 
 func (r *FunctionRegistry) Len() int {

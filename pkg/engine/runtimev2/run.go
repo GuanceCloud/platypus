@@ -674,6 +674,7 @@ func RunInExpr(ctx *Task, expr *ast.InExpr) *errchain.PlError {
 		return NewRunError(ctx, errReg.Error(), expr.LHS.StartPos())
 	}
 
+	matched := false
 	switch rhs.T {
 	case ast.String:
 		if lhs.T != ast.String {
@@ -682,12 +683,9 @@ func RunInExpr(ctx *Task, expr *ast.InExpr) *errchain.PlError {
 		}
 		if s, ok := lhs.V.(string); ok {
 			if v, ok := rhs.V.(string); ok {
-				ctx.Regs.ReturnAppend(V{strings.Contains(v, s), ast.Bool})
-				return nil
+				matched = strings.Contains(v, s)
 			}
 		}
-		ctx.Regs.ReturnAppend(V{false, ast.Bool})
-		return nil
 	case ast.Map:
 		if lhs.T != ast.String {
 			return NewRunError(ctx, fmt.Sprintf(
@@ -695,30 +693,27 @@ func RunInExpr(ctx *Task, expr *ast.InExpr) *errchain.PlError {
 		}
 		if s, ok := lhs.V.(string); ok {
 			if v, ok := rhs.V.(map[string]any); ok {
-				if _, ok := v[s]; ok {
-					ctx.Regs.ReturnAppend(V{true, ast.Bool})
-					return nil
-				}
+				_, matched = v[s]
 			}
 		}
-		ctx.Regs.ReturnAppend(V{false, ast.Bool})
-		return nil
 	case ast.List:
 		if v, ok := rhs.V.([]any); ok {
 			for _, elem := range v {
 				if reflect.DeepEqual(lhs.V, elem) {
-					ctx.Regs.ReturnAppend(V{true, ast.Bool})
-					return nil
+					matched = true
+					break
 				}
 			}
 		}
-		ctx.Regs.ReturnAppend(V{false, ast.Bool})
-		return nil
-
 	default:
 		return NewRunError(ctx, fmt.Sprintf(
 			"unsupported rhs data type: %s", rhs.T), expr.OpPos)
 	}
+	if expr.Negated {
+		matched = !matched
+	}
+	ctx.Regs.ReturnAppend(V{matched, ast.Bool})
+	return nil
 }
 
 func RunConditionExpr(ctx *Task, expr *ast.ConditionalExpr) *errchain.PlError {

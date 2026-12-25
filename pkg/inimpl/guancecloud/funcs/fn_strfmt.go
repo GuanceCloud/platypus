@@ -7,12 +7,118 @@ package funcs
 
 import (
 	"fmt"
+	"reflect"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 	"github.com/GuanceCloud/platypus/pkg/inimpl/guancecloud/input"
 )
+
+const maxStrfmtContainerDepth = 32
+
+func sanitizeStrfmtArg(v any, depth int, seen map[uintptr]struct{}) any {
+	if !needsStrfmtSanitize(v, depth, nil) {
+		return v
+	}
+	return cloneSanitizedStrfmtArg(v, depth, seen)
+}
+
+func needsStrfmtSanitize(v any, depth int, seen map[uintptr]struct{}) bool {
+	switch c := v.(type) {
+	case map[string]any:
+		if depth >= maxStrfmtContainerDepth {
+			return true
+		}
+		ptr := reflect.ValueOf(c).Pointer()
+		if ptr != 0 {
+			if seen == nil {
+				seen = make(map[uintptr]struct{}, 4)
+			}
+			if _, ok := seen[ptr]; ok {
+				return true
+			}
+			seen[ptr] = struct{}{}
+			defer delete(seen, ptr)
+		}
+		for _, elem := range c {
+			if needsStrfmtSanitize(elem, depth+1, seen) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		if depth >= maxStrfmtContainerDepth {
+			return true
+		}
+		ptr := reflect.ValueOf(c).Pointer()
+		if ptr != 0 && len(c) > 0 {
+			if seen == nil {
+				seen = make(map[uintptr]struct{}, 4)
+			}
+			if _, ok := seen[ptr]; ok {
+				return true
+			}
+			seen[ptr] = struct{}{}
+			defer delete(seen, ptr)
+		}
+		for _, elem := range c {
+			if needsStrfmtSanitize(elem, depth+1, seen) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func cloneSanitizedStrfmtArg(v any, depth int, seen map[uintptr]struct{}) any {
+	switch c := v.(type) {
+	case map[string]any:
+		if depth >= maxStrfmtContainerDepth {
+			return "<...>"
+		}
+		ptr := reflect.ValueOf(c).Pointer()
+		if ptr != 0 {
+			if seen == nil {
+				seen = make(map[uintptr]struct{}, 4)
+			}
+			if _, ok := seen[ptr]; ok {
+				return "<cyclic map>"
+			}
+			seen[ptr] = struct{}{}
+			defer delete(seen, ptr)
+		}
+		cloned := make(map[string]any, len(c))
+		for k, elem := range c {
+			cloned[k] = cloneSanitizedStrfmtArg(elem, depth+1, seen)
+		}
+		return cloned
+	case []any:
+		if depth >= maxStrfmtContainerDepth {
+			return "<...>"
+		}
+		ptr := reflect.ValueOf(c).Pointer()
+		if ptr != 0 && len(c) > 0 {
+			if seen == nil {
+				seen = make(map[uintptr]struct{}, 4)
+			}
+			if _, ok := seen[ptr]; ok {
+				return "<cyclic list>"
+			}
+			seen[ptr] = struct{}{}
+			defer delete(seen, ptr)
+		}
+		cloned := make([]any, len(c))
+		for i, elem := range c {
+			cloned[i] = cloneSanitizedStrfmtArg(elem, depth+1, seen)
+		}
+		return cloned
+	default:
+		return v
+	}
+}
 
 func StrfmtChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if len(funcExpr.Param) < 2 {
@@ -57,7 +163,7 @@ func Strfmt(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 
 	for i := 2; i < len(funcExpr.Param); i++ {
 		v, _, _ := runtime.RunStmt(ctx, funcExpr.Param[i])
-		outdata = append(outdata, v)
+		outdata = append(outdata, sanitizeStrfmtArg(v, 0, nil))
 	}
 
 	strfmt := fmt.Sprintf(fmts, outdata...)

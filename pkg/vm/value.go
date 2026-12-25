@@ -391,8 +391,13 @@ func (s *ObjectStore) Reset() {
 }
 
 // FromAny converts a Go value + ast.DType into a VM Value (boxing containers
-// into ObjectStore).
+// into ObjectStore). Cyclic Go containers are memoized and recursion depth is
+// bounded so cycles never cause a stack overflow.
 func (s *ObjectStore) FromAny(val any, dtype ast.DType) Value {
+	return s.fromAnyRec(val, dtype, 0, nil)
+}
+
+func (s *ObjectStore) fromAnyRec(val any, dtype ast.DType, depth int, seen map[uintptr]Value) Value {
 	if val == nil || dtype == ast.Nil {
 		return NilValue()
 	}
@@ -422,23 +427,59 @@ func (s *ObjectStore) FromAny(val any, dtype ast.DType) Value {
 		if !ok {
 			return NilValue()
 		}
+		if depth >= maxContainerDepth {
+			return NilValue()
+		}
+		var ptr uintptr
+		if len(raw) > 0 {
+			ptr = reflect.ValueOf(raw).Pointer()
+			if seen != nil {
+				if existing, found := seen[ptr]; found {
+					return existing
+				}
+			}
+		}
 		list := make([]Value, len(raw))
+		ref := s.PutList(list)
+		rv := ListRefValue(ref)
+		if ptr != 0 {
+			if seen == nil {
+				seen = make(map[uintptr]Value, 4)
+			}
+			seen[ptr] = rv
+		}
 		for i, elem := range raw {
 			v, dt := ast.DectDataType(elem)
-			list[i] = s.FromAny(v, dt)
+			list[i] = s.fromAnyRec(v, dt, depth+1, seen)
 		}
-		return ListRefValue(s.PutList(list))
+		return rv
 	case ast.Map:
 		raw, ok := val.(map[string]any)
 		if !ok {
 			return NilValue()
 		}
+		if depth >= maxContainerDepth {
+			return NilValue()
+		}
+		ptr := reflect.ValueOf(raw).Pointer()
+		if ptr != 0 && seen != nil {
+			if existing, found := seen[ptr]; found {
+				return existing
+			}
+		}
 		ref, m := s.AllocMap(len(raw))
+		rv := MapRefValue(ref)
+		if ptr != 0 {
+			if seen == nil {
+				seen = make(map[uintptr]Value, 4)
+			}
+			seen[ptr] = rv
+		}
 		for k, elem := range raw {
 			v, dt := ast.DectDataType(elem)
-			m[k] = s.FromAny(v, dt)
+			m[k] = s.fromAnyRec(v, dt, depth+1, seen)
 		}
-		return MapRefValue(ref)
+		return rv
 	case ast.Void:
 		return VoidValue()
 	default:
@@ -627,7 +668,9 @@ func (s *ObjectStore) equalRec(a, b Value, compatFloatIntEq, strict bool, depth 
 				visited = make(map[eqPair]struct{}, 4)
 				visited[pair] = struct{}{}
 			}
-			if !s.equalRec(ea, eb, compatFloatIntEq, strict, depth+1, visited) {
+			// Nested container elements use strict equality to match legacy
+			// reflect.DeepEqual semantics in rtutil.Compare.
+			if !s.equalRec(ea, eb, false, true, depth+1, visited) {
 				return false
 			}
 		}
@@ -662,7 +705,9 @@ func (s *ObjectStore) equalRec(a, b Value, compatFloatIntEq, strict bool, depth 
 				visited = make(map[eqPair]struct{}, 4)
 				visited[pair] = struct{}{}
 			}
-			if !s.equalRec(va, vb, compatFloatIntEq, strict, depth+1, visited) {
+			// Nested container elements use strict equality to match legacy
+			// reflect.DeepEqual semantics in rtutil.Compare.
+			if !s.equalRec(va, vb, false, true, depth+1, visited) {
 				return false
 			}
 		}

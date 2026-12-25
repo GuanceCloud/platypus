@@ -330,10 +330,17 @@ func (c *compiler) compileFnDecl(info *userFnInfo) (FunctionProto, error) {
 	c.curFnHasValueRet = false
 
 	startPC := uint32(len(c.prog.Code))
+	c.v1CheckFnScopeActive = false
 	if c.v1CheckTask != nil {
 		c.v1CheckTask.StackEnterNew()
-		defer c.v1CheckTask.StackExitCur()
+		c.v1CheckFnScopeActive = true
 	}
+	defer func() {
+		if c.v1CheckTask != nil && c.v1CheckFnScopeActive {
+			c.v1CheckTask.StackExitCur()
+		}
+		c.v1CheckFnScopeActive = false
+	}()
 	c.pushScope(false)
 
 	// Bind parameters directly to registers 0..NumParams-1 (sliding register window!).
@@ -595,6 +602,7 @@ func (c *compiler) compileInIsolatedScope(node *ast.Node, dst uint16) error {
 	savedFnScopes := c.fnScopes
 	savedCurFn := c.curFn
 	savedV1Check := c.v1CheckTask
+	savedV1CheckFnScope := c.v1CheckFnScopeActive
 	c.scopes = nil
 	c.maybeUnbound = make(map[uint16]bool)
 	c.localNames = nil
@@ -602,6 +610,7 @@ func (c *compiler) compileInIsolatedScope(node *ast.Node, dst uint16) error {
 	c.fnScopes = nil
 	c.curFn = nil
 	c.v1CheckTask = nil
+	c.v1CheckFnScopeActive = false
 	c.pushScope(false)
 	err := c.compileExpr(node, dst)
 	if c.v1CheckTask != nil {
@@ -615,6 +624,7 @@ func (c *compiler) compileInIsolatedScope(node *ast.Node, dst uint16) error {
 	c.fnScopes = savedFnScopes
 	c.curFn = savedCurFn
 	c.v1CheckTask = savedV1Check
+	c.v1CheckFnScopeActive = savedV1CheckFnScope
 	return err
 }
 
@@ -662,20 +672,35 @@ type compiler struct {
 
 	loops []loopContext
 
-	constIndex       map[constKey]uint16
-	keyIndex         map[string]uint16
-	builtinIDs       map[string]uint16
-	inputSet         map[string]struct{}
-	outputSet        map[string]struct{}
-	userFns          map[string]*userFnInfo
-	compilingDefault map[string]bool
-	curFn            *ast.FnDecl
-	curFnHasValueRet bool
-	curCallPos       token.LnColPos
-	hasRawBuiltins   bool
+	constIndex           map[constKey]uint16
+	keyIndex             map[string]uint16
+	builtinIDs           map[string]uint16
+	inputSet             map[string]struct{}
+	outputSet            map[string]struct{}
+	userFns              map[string]*userFnInfo
+	compilingDefault     map[string]bool
+	curFn                *ast.FnDecl
+	curFnHasValueRet     bool
+	curCallPos           token.LnColPos
+	hasRawBuiltins       bool
+	compileSteps         int
+	v1CheckFnScopeActive bool
 
 	v1CheckTask *runtime.Task
 	v2CheckTask *runtimev2.Task
+}
+
+const maxCompileSteps = 200000
+
+func (c *compiler) checkCompileBudget(pos token.LnColPos) error {
+	c.compileSteps++
+	if c.compileSteps > maxCompileSteps {
+		return c.compileErr(pos, "compiler expansion budget exceeded (max %d steps)", maxCompileSteps)
+	}
+	if len(c.prog.Code) > math.MaxUint16+1 {
+		return c.compileErr(pos, "bytecode length limit exceeded: %d", len(c.prog.Code))
+	}
+	return nil
 }
 
 func (c *compiler) compileErr(pos token.LnColPos, format string, args ...any) error {
@@ -688,6 +713,10 @@ func (c *compiler) ensureV1CheckTask() *runtime.Task {
 	}
 	task := runtime.GetContext()
 	runtime.InitCtxForCheck(task, &runtime.Script{Name: c.prog.Name}, nil)
+	if c.curFn != nil {
+		task.StackEnterNew()
+		c.v1CheckFnScopeActive = true
+	}
 	for i := range c.scopes {
 		if i > 0 {
 			task.StackEnterNew()
@@ -1077,6 +1106,9 @@ func (c *compiler) compileStmt(node *ast.Node) error {
 	if node == nil {
 		return nil
 	}
+	if err := c.checkCompileBudget(node.StartPos()); err != nil {
+		return err
+	}
 	savedTemp := c.nextReg
 
 	var err error
@@ -1315,6 +1347,9 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 			if vName == "_" {
 				vName = "message"
 			}
+		}
+		if kName == vName {
+			return c.compileErr(stmt.ForPos, "duplicate for-in loop variable %q", kName)
 		}
 		cur.vars[kName] = keySlot
 		cur.vars[vName] = valSlot
@@ -1608,8 +1643,8 @@ func (c *compiler) compileAssignment(expr *ast.AssignmentExpr, dst uint16) error
 		if expr.Op != ast.EQ {
 			return c.compileErr(expr.OpPos, "multi-assignment only supports '='")
 		}
-		if len(expr.LHS) > math.MaxUint8 {
-			return c.compileErr(expr.OpPos, "too many assignment targets: %d (max %d)", len(expr.LHS), math.MaxUint8)
+		if len(expr.LHS) >= int(MultiBufRetCount) {
+			return c.compileErr(expr.OpPos, "too many assignment targets: %d (max %d)", len(expr.LHS), int(MultiBufRetCount)-1)
 		}
 		// Single call RHS: fast direct register unpacking without multiBuf.
 		if len(expr.RHS) == 1 && isCallNode(expr.RHS[0]) {
@@ -2013,6 +2048,9 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 		c.emit(EncodeABC(OpLoadNil, dst, 0, 0, 0), token.InvalidLnColPos)
 		return nil
 	}
+	if err := c.checkCompileBudget(node.StartPos()); err != nil {
+		return err
+	}
 
 	switch node.NodeType {
 	case ast.TypeIntegerLiteral:
@@ -2368,18 +2406,39 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 		if err := c.compileIdentifier(ie.Obj, curReg); err != nil {
 			return err
 		}
+		var shortJumps []int
 		for i, idxNode := range ie.Index {
 			idxSaved := c.nextReg
 			kReg, err := c.compileExprToReg(idxNode)
 			if err != nil {
 				return err
 			}
+			isLast := i == len(ie.Index)-1
 			target := curReg
-			if i == len(ie.Index)-1 {
+			var aux uint8
+			if isLast {
 				target = dst
+			} else {
+				aux = 1 // signal missing intermediate map key as Unbound to short-circuit
 			}
-			c.emit(EncodeABC(OpIndexGet, target, curReg, kReg, 0), ie.LBracket[i])
+			c.emit(EncodeABC(OpIndexGet, target, curReg, kReg, aux), ie.LBracket[i])
 			c.restoreTemp(idxSaved)
+			if !isLast {
+				jmpPC := c.emit(EncodeABC(OpJumpIfUnbound, curReg, 0, 0, 0), ie.LBracket[i])
+				shortJumps = append(shortJumps, jmpPC)
+			}
+		}
+		if len(shortJumps) > 0 {
+			doneJmp := c.emit(EncodeABC(OpJump, 0, 0, 0, 0), ie.LBracket[len(ie.LBracket)-1])
+			nilPC := c.emit(EncodeABC(OpLoadNil, dst, 0, 0, 0), ie.LBracket[len(ie.LBracket)-1])
+			for _, jmpPC := range shortJumps {
+				if err := c.patchJump(jmpPC, nilPC, ie.LBracket[0]); err != nil {
+					return err
+				}
+			}
+			if err := c.patchJump(doneJmp, len(c.prog.Code), ie.LBracket[len(ie.LBracket)-1]); err != nil {
+				return err
+			}
 		}
 		c.restoreTemp(saved)
 		return nil
@@ -2472,6 +2531,9 @@ func (c *compiler) compileCall(expr *ast.CallExpr, retBase uint16, retCount uint
 			}
 		}
 		if argc < totalParams {
+			if err := c.checkCompileBudget(expr.NamePos); err != nil {
+				return err
+			}
 			if c.compilingDefault[info.decl.Name] {
 				return c.compileErr(expr.NamePos, "cyclic default parameter expression in fn `%s`", info.decl.Name)
 			}

@@ -7,6 +7,7 @@ package funcs
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/GuanceCloud/grok"
 	"github.com/GuanceCloud/platypus/pkg/ast"
@@ -14,6 +15,31 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 	"github.com/GuanceCloud/platypus/pkg/inimpl/guancecloud/input"
 )
+
+var (
+	grokStrBufPool = sync.Pool{New: func() any { s := make([]string, 0, 16); return &s }}
+	grokAnyBufPool = sync.Pool{New: func() any { s := make([]any, 0, 16); return &s }}
+)
+
+func putGrokAnyBuf(bufPtr *[]any, s []any) {
+	for j := range s {
+		s[j] = nil
+	}
+	if bufPtr != nil && cap(s) <= 256 {
+		*bufPtr = s[:0]
+		grokAnyBufPool.Put(bufPtr)
+	}
+}
+
+func putGrokStrBuf(bufPtr *[]string, s []string) {
+	for j := range s {
+		s[j] = ""
+	}
+	if bufPtr != nil && cap(s) <= 256 {
+		*bufPtr = s[:0]
+		grokStrBufPool.Put(bufPtr)
+	}
+}
 
 func GrokChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if funcExpr.Grok != nil {
@@ -89,36 +115,70 @@ func Grok(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		}
 	}
 
-	m, _, err := grokRe.RunWithTypeInfo(val, trimSpace)
-	if err != nil {
-		ctx.Regs.ReturnAppend(false, ast.Bool)
+	if grokRe.WithTypeInfo() {
+		bufPtr, _ := grokAnyBufPool.Get().(*[]any)
+		var buf []any
+		if bufPtr != nil {
+			buf = (*bufPtr)[:0]
+		}
+		res, runErr := grokRe.RunWithTypeInfoTo(val, trimSpace, buf)
+		if runErr != nil {
+			putGrokAnyBuf(bufPtr, buf)
+			ctx.Regs.ReturnAppend(false, ast.Bool)
+			return nil
+		}
+		for i, v := range res {
+			k := grokRe.MatchName(i)
+			var dtype ast.DType
+			if v == nil {
+				dtype = ast.Nil
+			} else {
+				switch v.(type) {
+				case int64:
+					dtype = ast.Int
+				case float64:
+					dtype = ast.Float
+				case string:
+					dtype = ast.String
+				case bool:
+					dtype = ast.Bool
+				default:
+					continue
+				}
+			}
+			if err := addKey2PtWithVal(ctx.InData(), k, v, dtype, input.KindPtDefault); err != nil {
+				l.Debug(err)
+				putGrokAnyBuf(bufPtr, res)
+				ctx.Regs.ReturnAppend(false, ast.Bool)
+				return nil
+			}
+		}
+		putGrokAnyBuf(bufPtr, res)
+		ctx.Regs.ReturnAppend(true, ast.Bool)
 		return nil
 	}
 
-	for k, v := range m {
-		var dtype ast.DType
-		if v == nil {
-			dtype = ast.Nil
-		} else {
-			switch v.(type) {
-			case int64:
-				dtype = ast.Int
-			case float64:
-				dtype = ast.Float
-			case string:
-				dtype = ast.String
-			case bool:
-				dtype = ast.Bool
-			default:
-				continue
-			}
-		}
-		if err := addKey2PtWithVal(ctx.InData(), k, v, dtype, input.KindPtDefault); err != nil {
+	bufPtr, _ := grokStrBufPool.Get().(*[]string)
+	var buf []string
+	if bufPtr != nil {
+		buf = (*bufPtr)[:0]
+	}
+	res, runErr := grokRe.RunTo(val, trimSpace, buf)
+	if runErr != nil {
+		putGrokStrBuf(bufPtr, buf)
+		ctx.Regs.ReturnAppend(false, ast.Bool)
+		return nil
+	}
+	for i, v := range res {
+		k := grokRe.MatchName(i)
+		if err := addKey2PtWithVal(ctx.InData(), k, v, ast.String, input.KindPtDefault); err != nil {
 			l.Debug(err)
+			putGrokStrBuf(bufPtr, res)
 			ctx.Regs.ReturnAppend(false, ast.Bool)
 			return nil
 		}
 	}
+	putGrokStrBuf(bufPtr, res)
 	ctx.Regs.ReturnAppend(true, ast.Bool)
 	return nil
 }

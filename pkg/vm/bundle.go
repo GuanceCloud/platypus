@@ -8,6 +8,8 @@ package vm
 import (
 	"errors"
 	"fmt"
+	"math"
+	"sort"
 	"strings"
 
 	"github.com/GuanceCloud/platypus/pkg/errchain"
@@ -52,6 +54,7 @@ type bundleLinkState struct {
 	compiled  map[string]*Program
 	parseErrs map[string]error
 	linked    map[string]*Program
+	failed    map[string]error
 }
 
 // CompileBundle parses all scripts using the RD+Pratt parser (respecting
@@ -87,6 +90,7 @@ func CompileBundle(scripts map[string]string, opts CompileOptions) (map[string]*
 		retErrs[name] = err
 	}
 
+	failed := make(map[string]error)
 	for name, prog := range compiled {
 		state := bundleLinkState{
 			rootName:  name,
@@ -94,9 +98,10 @@ func CompileBundle(scripts map[string]string, opts CompileOptions) (map[string]*
 			compiled:  compiled,
 			parseErrs: parseErrs,
 			linked:    linked,
+			failed:    failed,
 		}
 		sPath := newBundleSearchPath()
-		if err := linkBundleDFS(name, prog, sPath, &state); err != nil {
+		if err, _ := linkBundleDFS(name, prog, sPath, &state); err != nil {
 			retErrs[name] = err
 		} else {
 			linked[name] = prog
@@ -106,13 +111,16 @@ func CompileBundle(scripts map[string]string, opts CompileOptions) (map[string]*
 	return linked, retErrs
 }
 
-func linkBundleDFS(name string, prog *Program, sPath *bundleSearchPath, state *bundleLinkState) error {
+func linkBundleDFS(name string, prog *Program, sPath *bundleSearchPath, state *bundleLinkState) (error, bool) {
 	if _, ok := state.linked[name]; ok {
-		return nil
+		return nil, false
+	}
+	if err, ok := state.failed[name]; ok {
+		return err, false
 	}
 
 	if err := sPath.push(name); err != nil {
-		return errchain.NewErr(state.rootName, state.rootPos, err.Error())
+		return errchain.NewErr(state.rootName, state.rootPos, err.Error()), true
 	}
 
 	if len(prog.Refs) < len(prog.RefNames) {
@@ -128,31 +136,92 @@ func linkBundleDFS(name string, prog *Program, sPath *bundleSearchPath, state *b
 
 		childProg, ok := state.compiled[site.Name]
 		if !ok {
-			if err, hasErr := state.parseErrs[site.Name]; hasErr {
+			var err error
+			if perr, hasErr := state.parseErrs[site.Name]; hasErr {
 				var plErr *errchain.PlError
-				if errors.As(err, &plErr) {
-					return plErr.Copy().ChainAppend(prog.Name, site.Pos)
+				if errors.As(perr, &plErr) {
+					err = plErr.Copy().ChainAppend(prog.Name, site.Pos)
+				} else {
+					err = perr
 				}
-				return err
+			} else {
+				err = errchain.NewErr(prog.Name, site.Pos, fmt.Sprintf("script %s not found", site.Name))
 			}
-			return errchain.NewErr(prog.Name, site.Pos, fmt.Sprintf("script %s not found", site.Name))
+			state.failed[name] = err
+			sPath.pop()
+			return err, false
 		}
 
-		if err := linkBundleDFS(site.Name, childProg, sPath, state); err != nil {
+		if err, isCycle := linkBundleDFS(site.Name, childProg, sPath, state); err != nil {
+			chained := err
 			var plErr *errchain.PlError
 			if errors.As(err, &plErr) {
-				return plErr.Copy().ChainAppend(prog.Name, site.Pos)
+				chained = plErr.Copy().ChainAppend(prog.Name, site.Pos)
 			}
-			return err
+			if !isCycle {
+				state.failed[name] = chained
+			}
+			sPath.pop()
+			return chained, isCycle
 		}
 
 		if refID, hasID := prog.RefIndex[site.Name]; hasID && int(refID) < len(prog.Refs) {
 			prog.Refs[refID] = childProg
 		}
 		prog.Effects |= childProg.Effects
+		mergeChildKeys(prog, childProg)
 	}
 
 	state.linked[name] = prog
 	sPath.pop()
-	return nil
+	return nil, false
+}
+
+// mergeChildKeys propagates child script Keys/InputKeys/OutputKeys into prog
+// without shifting prog's existing key indices so SlotInput resolves child-only
+// keys through the root Program's key table.
+func mergeChildKeys(prog, child *Program) {
+	if prog == nil || child == nil {
+		return
+	}
+	if len(child.Keys) > 0 {
+		existing := make(map[string]struct{}, len(prog.Keys))
+		for _, k := range prog.Keys {
+			existing[k] = struct{}{}
+		}
+		for _, k := range child.Keys {
+			if _, ok := existing[k]; ok {
+				continue
+			}
+			if len(prog.Keys) > math.MaxUint16 {
+				break
+			}
+			existing[k] = struct{}{}
+			prog.Keys = append(prog.Keys, k)
+		}
+	}
+	prog.InputKeys = mergeSortedUnique(prog.InputKeys, child.InputKeys)
+	prog.OutputKeys = mergeSortedUnique(prog.OutputKeys, child.OutputKeys)
+}
+
+func mergeSortedUnique(dst, src []string) []string {
+	if len(src) == 0 {
+		return dst
+	}
+	seen := make(map[string]struct{}, len(dst)+len(src))
+	for _, k := range dst {
+		seen[k] = struct{}{}
+	}
+	added := false
+	for _, k := range src {
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			dst = append(dst, k)
+			added = true
+		}
+	}
+	if added {
+		sort.Strings(dst)
+	}
+	return dst
 }
