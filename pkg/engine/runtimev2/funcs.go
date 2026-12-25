@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
@@ -146,14 +147,14 @@ func isValidParamName(name string) error {
 	}
 
 	// check if the first character is a letter or underscore
-	r := []rune(name)[0]
+	r, size := utf8.DecodeRuneInString(name)
 	if !unicode.IsLetter(r) && r != '_' {
 		return fmt.Errorf(
 			"the parameter name must start with a letter or underscore. The first character is %c", r)
 	}
 
 	// check if the remaining characters are letters, digits, or underscores
-	for _, r := range name[1:] {
+	for _, r := range name[size:] {
 		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
 			return fmt.Errorf(
 				"the variable name can only contain letters, digits, and underscores, invalid character %c found", r)
@@ -167,7 +168,7 @@ func isValidParamName(name string) error {
 func CheckFnParamDef(params []*Param) error {
 	optional := false
 	variable := false
-	names := map[string]struct{}{}
+	names := make(map[string]struct{}, len(params))
 	for i, p := range params {
 		// valid param
 		if err := isValidParamName(p.Name); err != nil {
@@ -176,6 +177,7 @@ func CheckFnParamDef(params []*Param) error {
 		if _, ok := names[p.Name]; ok {
 			return fmt.Errorf("repeated parameters %s", p.Name)
 		}
+		names[p.Name] = struct{}{}
 		if p.Val != nil {
 			if !optional {
 				optional = true
@@ -207,20 +209,13 @@ func CheckFnParamDef(params []*Param) error {
 }
 
 func CheckPassParam(ctx *Task, expr *ast.CallExpr, params []*Param) *errchain.PlError {
-	var newArgs []*ast.Node
-	if len(expr.Param) > len(params) {
-		newArgs = make([]*ast.Node, len(expr.Param))
-	} else {
-		newArgs = make([]*ast.Node, len(params))
+	varbParam := len(params) > 0 && params[len(params)-1].Variable
+	size := len(params)
+	if varbParam && len(expr.Param) > size {
+		size = len(expr.Param)
 	}
-
+	newArgs := make([]*ast.Node, size)
 	namedParam := false
-	varbParam := false
-	if len(params) > 0 {
-		if params[len(params)-1].Variable {
-			varbParam = true
-		}
-	}
 	for ePIndex, p := range expr.Param {
 		if p.NodeType == ast.TypeAssignmentExpr { // named param
 			if varbParam {
@@ -262,6 +257,9 @@ func CheckPassParam(ctx *Task, expr *ast.CallExpr, params []*Param) *errchain.Pl
 					"positional parameters should come before named parameters", p.StartPos(),
 				)
 			}
+			if !varbParam && ePIndex >= len(params) {
+				return NewRunError(ctx, "too many positional arguments", p.StartPos())
+			}
 			newArgs[ePIndex] = p
 		}
 	}
@@ -292,10 +290,10 @@ func GetParam(ctx *Task, expr *ast.CallExpr, params []*Param, i int) (any, *errc
 	}
 
 	if params[i].Variable {
-		var ret []any
 		if expr.ParamNormalized[i] == nil {
-			return ret, nil
+			return []any(nil), nil
 		}
+		ret := make([]any, 0, len(expr.ParamNormalized)-i)
 		for ePIndex, p := range expr.ParamNormalized[i:] {
 			if p == nil {
 				return nil, NewRunError(ctx, fmt.Sprintf(
@@ -311,6 +309,7 @@ func GetParam(ctx *Task, expr *ast.CallExpr, params []*Param, i int) (any, *errc
 			}
 			ret = append(ret, v.V)
 		}
+		ctx.Regs.Reset()
 		return ret, nil
 	} else {
 		if expr.ParamNormalized[i] == nil {
@@ -329,6 +328,7 @@ func GetParam(ctx *Task, expr *ast.CallExpr, params []*Param, i int) (any, *errc
 		if errReg != nil {
 			return nil, NewRunError(ctx, errReg.Error(), expr.ParamNormalized[i].StartPos())
 		}
+		ctx.Regs.Reset()
 		return v.V, nil
 	}
 }

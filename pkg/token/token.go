@@ -8,6 +8,7 @@ package token
 
 import (
 	"fmt"
+	"strings"
 )
 
 var InvalidPos = -1
@@ -27,12 +28,12 @@ type LnColPos struct {
 }
 
 type PosCache struct {
-	query        string
+	queryLen     int
 	lineStartPos []int
 }
 
 func (c *PosCache) LnCol(pos Pos) LnColPos {
-	if len(c.lineStartPos) == 0 || pos > Pos(len(c.query)) || pos < 0 {
+	if len(c.lineStartPos) == 0 || pos > Pos(c.queryLen) || pos < 0 {
 		return InvalidLnColPos
 	}
 
@@ -71,18 +72,37 @@ func (c *PosCache) LnCol(pos Pos) LnColPos {
 }
 
 func NewPosCache(query string) *PosCache {
-	cache := PosCache{
-		query:        query,
-		lineStartPos: []int{0},
-	}
-
-	for i, c := range query {
-		if c == '\n' {
-			cache.lineStartPos = append(cache.lineStartPos, int(i+1))
-		}
-	}
-
+	var cache PosCache
+	cache.Reset(query)
 	return &cache
+}
+
+// Reset indexes byte offsets without retaining the source string.
+func (c *PosCache) Reset(query string) {
+	c.queryLen = len(query)
+	if c.lineStartPos == nil {
+		c.lineStartPos = make([]int, 0, 1+strings.Count(query, "\n"))
+	}
+	c.lineStartPos = append(c.lineStartPos[:0], 0)
+	for start := 0; start < len(query); {
+		i := strings.IndexByte(query[start:], '\n')
+		if i < 0 {
+			break
+		}
+		start += i + 1
+		c.lineStartPos = append(c.lineStartPos, start)
+	}
+}
+
+// Release invalidates the cache and keeps at most 32 KiB of offsets on 64-bit hosts.
+func (c *PosCache) Release() {
+	const maxCachedLines = 4096
+	c.queryLen = 0
+	if cap(c.lineStartPos) > maxCachedLines {
+		c.lineStartPos = nil
+	} else {
+		c.lineStartPos = c.lineStartPos[:0]
+	}
 }
 
 func LnCol(query string, pos Pos) (int, int, error) {

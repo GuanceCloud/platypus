@@ -65,6 +65,30 @@ func TestCallRefCheck(t *testing.T) {
 			err: map[string]string{"c.p": "c.p:1:9: map key expect string"},
 		},
 		{
+			desc: "separate call sites",
+			script: map[string]string{
+				"a.p": "\n  use(\"b.p\")",
+				"b.p": "\n\n use(\"c.p\")",
+				"c.p": "    use(\"missing.p\")",
+			},
+			err: map[string]string{
+				"a.p": "c.p:1:5: script missing.p not found\nb.p:3:2:\na.p:2:3:",
+				"b.p": "c.p:1:5: script missing.p not found\nb.p:3:2:",
+				"c.p": "c.p:1:5: script missing.p not found",
+			},
+		},
+		{
+			desc: "cycle with separate call sites",
+			script: map[string]string{
+				"a.p": "  use(\"b.p\")",
+				"b.p": "\nuse(\"a.p\")",
+			},
+			err: map[string]string{
+				"a.p": "a.p:1:3: circular dependency: a.p -> b.p -> a.p\nb.p:2:1:\na.p:1:3:",
+				"b.p": "b.p:2:1: circular dependency: b.p -> a.p -> b.p\na.p:1:3:\nb.p:2:1:",
+			},
+		},
+		{
 			desc: "repeated dependency",
 			script: map[string]string{
 				"a.p": `use("b.p"); use("b.p"); use("b.p")`,

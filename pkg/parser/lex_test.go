@@ -456,9 +456,7 @@ var cases = []struct {
 		tests: []testCase{
 			{
 				input: "\"\xfff\"",
-				expected: []Item{
-					{STRING, 0, "\"\xfff\""},
-				},
+				fail:  true,
 			},
 			{
 				input: "`\xff`", // invalid UTF-8 rune
@@ -486,10 +484,7 @@ var cases = []struct {
 			},
 			{
 				input: "\"test\\.expression2\"",
-				expected: []Item{
-					{ERROR, 0, "unknown escape sequence U+002E '.'"},
-					{STRING, 0, `"test\.expression2"`},
-				},
+				fail:  true,
 			},
 			{
 				input:    "`test\\.expression3`",
@@ -607,6 +602,92 @@ func TestUTF8(t *testing.T) {
 			r, n := utf8.DecodeRune(tc.in)
 			t.Logf("r: %c(%02x, %d), n: %d", r, r, utf8.RuneLen(r), n)
 			tc.in = tc.in[n:]
+		}
+	}
+}
+
+func TestLexerTerminalErrors(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		msg   string
+	}{
+		{"'\xff'", "invalid UTF-8 rune"},
+		{"\"\xffmore\"", "invalid UTF-8 rune"},
+		{"\"\"\"\xff\"\"\"", "invalid UTF-8 rune"},
+		{"'''\xffmore'''", "invalid UTF-8 rune"},
+		{"`\xff`", "invalid UTF-8 rune"},
+		{"`unfinished", "unterminated raw string"},
+		{`"""'''`, "unterminated quoted string"},
+		{`'''abc""'`, "unterminated quoted string"},
+		{`"\q"`, "unknown escape sequence"},
+		{`"\`, "escape sequence not terminated"},
+		{`"\x1`, "escape sequence not terminated"},
+		{`"\08"`, "illegal character"},
+		{`"\u0g00"`, "illegal character"},
+		{`"\777"`, "invalid Unicode code point"},
+		{`"\uD800"`, "invalid Unicode code point"},
+		{`"\U00110000"`, "invalid Unicode code point"},
+		{"] [", "unexpected right bracket"},
+	} {
+		l := Lex(tc.input)
+		var item Item
+		l.NextItem(&item)
+		if item.Typ != ERROR || item.Pos != 0 || !strings.Contains(item.Val, tc.msg) {
+			t.Errorf("first token of %q = %#v, want error containing %q", tc.input, item, tc.msg)
+		}
+		if l.state != nil || l.backquoteOpen != 0 || l.bracketDepth < 0 {
+			t.Errorf("invalid lexer state after %q", tc.input)
+		}
+		l.NextItem(&item)
+		if item.Typ != EOF {
+			t.Errorf("after %q error got %v, want EOF", tc.input, item)
+		}
+	}
+}
+
+func TestLexerReplacementRuneAndBackquote(t *testing.T) {
+	for _, s := range []string{`"""left'''right"""`, `'''left"""right'''`, `"""a""'b"""`, `"""�"""`, `"�"`, "`�`"} {
+		l := Lex(s)
+		var item Item
+		l.NextItem(&item)
+		if item.Typ == ERROR || item.Val != s {
+			t.Errorf("input %q returned %#v", s, item)
+		}
+	}
+	l := Lex("`�` '�' \"\"\"�\"\"\" \"\\`\"")
+	var item Item
+	for _, typ := range []ItemType{QUOTED_STRING, STRING, MULTILINE_STRING, ERROR} {
+		l.NextItem(&item)
+		assert.Equal(t, typ, item.Typ)
+		assert.Zero(t, l.backquoteOpen)
+	}
+}
+
+func TestKeywordScan(t *testing.T) {
+	for word, typ := range keywords {
+		l := Lex(strings.ToUpper(word))
+		var item Item
+		l.NextItem(&item)
+		assert.Equal(t, typ, item.Typ, word)
+	}
+	var l Lexer
+	var item Item
+	allocs := testing.AllocsPerRun(100, func() {
+		l = Lexer{input: "IdEnTiFiEr IdentifierX 中文", state: lexStatements}
+		for _, typ := range []ItemType{IDENTIFIER, ID, ID} {
+			l.NextItem(&item)
+			if item.Typ != typ {
+				t.Fatalf("got %v, want %v", item, typ)
+			}
+		}
+	})
+	assert.Zero(t, allocs)
+
+	l = *Lex("0xAf99 12.75e-3中文")
+	for _, want := range []Item{{NUMBER, 0, "0xAf99"}, {NUMBER, 7, "12.75e-3"}, {ID, 15, "中文"}, {EOF, 21, ""}} {
+		l.NextItem(&item)
+		if item != want {
+			t.Errorf("got %#v, want %#v", item, want)
 		}
 	}
 }

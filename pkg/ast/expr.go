@@ -198,6 +198,7 @@ type InExpr struct {
 	Op       Op
 	LHS, RHS *Node
 	OpPos    token.LnColPos
+	Negated  bool // true for Wave 1 contextual `not in`
 }
 
 func (e *InExpr) IsExpr() bool {
@@ -205,6 +206,9 @@ func (e *InExpr) IsExpr() bool {
 }
 
 func (e *InExpr) String() string {
+	if e.Negated {
+		return fmt.Sprintf("%s not in %s", e.LHS.String(), e.RHS.String())
+	}
 	return fmt.Sprintf("%s %s %s", e.LHS.String(), e.Op, e.RHS.String())
 }
 
