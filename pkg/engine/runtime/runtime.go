@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
+	"github.com/GuanceCloud/platypus/pkg/engine/internal/rtutil"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 	"github.com/GuanceCloud/platypus/pkg/token"
 	"github.com/spf13/cast"
@@ -74,6 +75,7 @@ func (s *Script) RefRun(ctx *Task) *errchain.PlError {
 	defer PutContext(newctx)
 
 	InitCtx(newctx, ctx.input, s, ctx.signal)
+	newctx.private = ctx.private
 
 	return RunStmts(newctx, s.Ast)
 }
@@ -270,7 +272,7 @@ func RunForInStmt(ctx *Task, stmt *ast.ForInStmt) (any, ast.DType, *errchain.PlE
 					return nil, ast.Invalid, err
 				}
 			}
-			ctx.stackCur.Clear()
+			ctx.frames.Current().Clear()
 
 			if forbreak(ctx) {
 				break
@@ -287,7 +289,7 @@ func RunForInStmt(ctx *Task, stmt *ast.ForInStmt) (any, ast.DType, *errchain.PlE
 				"inner type error", stmt.Iter.StartPos())
 		}
 		for x := range iter {
-			ctx.stackCur.Clear()
+			ctx.frames.Current().Clear()
 			_ = ctx.SetVarb(stmt.Varb.Identifier().Name, x, ast.String)
 			if stmt.Body != nil {
 				if err := RunStmts(ctx, stmt.Body.Stmts); err != nil {
@@ -309,7 +311,7 @@ func RunForInStmt(ctx *Task, stmt *ast.ForInStmt) (any, ast.DType, *errchain.PlE
 				"inner type error", stmt.Iter.StartPos())
 		}
 		for _, x := range iter {
-			ctx.stackCur.Clear()
+			ctx.frames.Current().Clear()
 			x, dtype := ast.DectDataType(x)
 			if dtype == ast.Invalid {
 				return nil, ast.Invalid, NewRunError(ctx,
@@ -448,13 +450,13 @@ func RunUnaryExpr(ctx *Task, expr *ast.UnaryExpr) (any, ast.DType, *errchain.PlE
 				if val {
 					return int64(-1), ast.Int, nil
 				} else {
-					return 0, ast.Int, nil
+					return int64(0), ast.Int, nil
 				}
 			} else {
 				if val {
 					return int64(1), ast.Int, nil
 				} else {
-					return 0, ast.Int, nil
+					return int64(0), ast.Int, nil
 				}
 			}
 		case ast.Float:
@@ -585,6 +587,9 @@ func RunMapInitExpr(ctx *Task, expr *ast.MapLiteral) (any, ast.DType, *errchain.
 // }
 
 func RunIndexExprGet(ctx *Task, expr *ast.IndexExpr) (any, ast.DType, *errchain.PlError) {
+	if expr.Obj == nil {
+		return nil, ast.Invalid, NewRunError(ctx, "missing index object", ast.WrapIndexExpr(expr).StartPos())
+	}
 	key := expr.Obj.Name
 
 	varb, err := ctx.GetKey(key)
@@ -763,12 +768,12 @@ func RunArithmeticExpr(ctx *Task, expr *ast.ArithmeticExpr) (any, ast.DType, *er
 		return nil, ast.Invalid, errOpInt
 	}
 
-	if !arithType(lhsValType) {
+	if !rtutil.IsArithmeticType(lhsValType) {
 		return nil, ast.Invalid, NewRunError(ctx, fmt.Sprintf(
 			"unsupported lhs data type: %s", lhsValType), expr.OpPos)
 	}
 
-	if !arithType(rhsValType) {
+	if !rtutil.IsArithmeticType(rhsValType) {
 		return nil, ast.Invalid, NewRunError(ctx, fmt.Sprintf(
 			"unsupported rhs data type: %s", rhsValType), expr.OpPos)
 	}
@@ -791,7 +796,7 @@ func RunArithmeticExpr(ctx *Task, expr *ast.ArithmeticExpr) (any, ast.DType, *er
 
 	// float
 	if lhsValType == ast.Float || rhsValType == ast.Float {
-		v, dtype, err := arithOpFloat(cast.ToFloat64(lhsVal), cast.ToFloat64(rhsVal), expr.Op)
+		v, dtype, err := rtutil.ArithmeticFloat(cast.ToFloat64(lhsVal), cast.ToFloat64(rhsVal), expr.Op)
 		if err != nil {
 			return nil, ast.Invalid, NewRunError(ctx, err.Error(), expr.OpPos)
 		}
@@ -800,7 +805,7 @@ func RunArithmeticExpr(ctx *Task, expr *ast.ArithmeticExpr) (any, ast.DType, *er
 
 	// bool or int
 
-	v, dtype, errOp := arithOpInt(cast.ToInt64(lhsVal), cast.ToInt64(rhsVal), expr.Op)
+	v, dtype, errOp := rtutil.ArithmeticInt(cast.ToInt64(lhsVal), cast.ToInt64(rhsVal), expr.Op)
 
 	if errOp != nil {
 		return nil, ast.Invalid, NewRunError(ctx, errOp.Error(), expr.OpPos)
@@ -811,18 +816,18 @@ func RunArithmeticExpr(ctx *Task, expr *ast.ArithmeticExpr) (any, ast.DType, *er
 func runAssignArith(ctx *Task, l, r *Varb, op ast.Op, pos token.LnColPos) (
 	any, ast.DType, *errchain.PlError) {
 
-	arithOp, ok := assign2arithOp(op)
+	arithOp, ok := rtutil.AssignmentOp(op)
 	if !ok {
 		return nil, ast.Invalid, NewRunError(ctx,
 			"unsupported op", pos)
 	}
 
-	if !arithType(l.DType) {
+	if !rtutil.IsArithmeticType(l.DType) {
 		return nil, ast.Invalid, NewRunError(ctx, fmt.Sprintf(
 			"unsupported lhs data type: %s", l.DType), pos)
 	}
 
-	if !arithType(r.DType) {
+	if !rtutil.IsArithmeticType(r.DType) {
 		return nil, ast.Invalid, NewRunError(ctx, fmt.Sprintf(
 			"unsupported rhs data type: %s", r.DType), pos)
 	}
@@ -845,7 +850,7 @@ func runAssignArith(ctx *Task, l, r *Varb, op ast.Op, pos token.LnColPos) (
 
 	// float
 	if l.DType == ast.Float || r.DType == ast.Float {
-		v, dtype, err := arithOpFloat(cast.ToFloat64(l.Value), cast.ToFloat64(r.Value), arithOp)
+		v, dtype, err := rtutil.ArithmeticFloat(cast.ToFloat64(l.Value), cast.ToFloat64(r.Value), arithOp)
 		if err != nil {
 			return nil, ast.Invalid, NewRunError(ctx, err.Error(), pos)
 		}
@@ -854,7 +859,7 @@ func runAssignArith(ctx *Task, l, r *Varb, op ast.Op, pos token.LnColPos) (
 
 	// bool or int
 
-	v, dtype, errOp := arithOpInt(cast.ToInt64(l.Value), cast.ToInt64(r.Value), arithOp)
+	v, dtype, errOp := rtutil.ArithmeticInt(cast.ToInt64(l.Value), cast.ToInt64(r.Value), arithOp)
 
 	if errOp != nil {
 		return nil, ast.Invalid, NewRunError(ctx, errOp.Error(), pos)
@@ -905,37 +910,25 @@ func RunAssignmentExpr(ctx *Task, expr *ast.AssignmentExpr) (any, ast.DType, *er
 				"unsupported op", expr.OpPos)
 		}
 	case ast.TypeIndexExpr:
-		switch expr.Op {
-		case ast.EQ:
-			varb, err := ctx.GetKey(LHS.IndexExpr().Obj.Name)
-			if err != nil {
-				return nil, ast.Invalid, NewRunError(ctx, err.Error(), LHS.IndexExpr().Obj.Start)
-			}
-			return changeListOrMapValue(ctx, varb.Value, LHS.IndexExpr().Index,
-				v, dtype)
-		case ast.ADDEQ,
-			ast.SUBEQ,
-			ast.MULEQ,
-			ast.DIVEQ,
-			ast.MODEQ:
-			varb, err := ctx.GetKey(LHS.IndexExpr().Obj.Name)
-			if err != nil {
-				return nil, ast.Invalid, NewRunError(ctx, err.Error(), LHS.IndexExpr().Obj.Start)
-			}
-			if v, dt, errR := searchListAndMap(ctx, varb.Value, LHS.IndexExpr().Index); errR != nil {
-				return nil, ast.Invalid, errR
-			} else {
-				v, dt, err := runAssignArith(ctx, &Varb{Value: v, DType: dt}, rVarb, expr.Op, expr.OpPos)
-				if err != nil {
-					return nil, ast.Invalid, err
-				}
-				return changeListOrMapValue(ctx, varb.Value, LHS.IndexExpr().Index,
-					v, dt)
-			}
-		default:
-			return nil, ast.Invalid, NewRunError(ctx,
-				"unsupported op", expr.OpPos)
+		idx := LHS.IndexExpr()
+		if idx.Obj == nil {
+			return nil, ast.Invalid, NewRunError(ctx, "missing index object", LHS.StartPos())
 		}
+		varb, lookupErr := ctx.GetKey(idx.Obj.Name)
+		if lookupErr != nil {
+			return nil, ast.Invalid, NewRunError(ctx, lookupErr.Error(), idx.Obj.Start)
+		}
+		if expr.Op != ast.EQ {
+			left, leftT, err := searchListAndMap(ctx, varb.Value, idx.Index)
+			if err != nil {
+				return nil, ast.Invalid, err
+			}
+			v, dtype, err = runAssignArith(ctx, &Varb{Value: left, DType: leftT}, rVarb, expr.Op, expr.OpPos)
+			if err != nil {
+				return nil, ast.Invalid, err
+			}
+		}
+		return changeListOrMapValue(ctx, varb.Value, idx.Index, v, dtype)
 
 	default:
 		return nil, ast.Void, nil
@@ -1015,317 +1008,22 @@ func RunCallExpr(ctx *Task, expr *ast.CallExpr) (any, ast.DType, *errchain.PlErr
 	}
 	return nil, ast.Void, nil
 }
+
 func RunSliceExpr(ctx *Task, expr *ast.SliceExpr) (any, ast.DType, *errchain.PlError) {
-	obj, objT, err := RunStmt(ctx, expr.Obj)
-	if err != nil {
-		return nil, ast.Invalid, err
-	}
-	var start, end, step any
-	var startT, endT, stepT ast.DType
-	if expr.Start != nil {
-		start, startT, err = RunStmt(ctx, expr.Start)
-		if err != nil {
-			return nil, ast.Invalid, err
+	return rtutil.Slice(ctx.name, expr, func(node *ast.Node) (any, ast.DType, *errchain.PlError) {
+		v, t, err := RunStmt(ctx, node)
+		// V1 treats nil bounds as omitted.
+		if node != expr.Obj && v == nil {
+			t = ast.Invalid
 		}
-	}
-	if expr.End != nil {
-		end, endT, err = RunStmt(ctx, expr.End)
-		if err != nil {
-			return nil, ast.Invalid, err
-		}
-	}
-	if expr.Step != nil {
-		step, stepT, err = RunStmt(ctx, expr.Step)
-		if err != nil {
-			return nil, ast.Invalid, err
-		}
-	}
-	var startInt, endInt, stepInt int
-	var length int
-	switch objT { //nolint:exhaustive
-	case ast.String:
-		length = len(obj.(string))
-	case ast.List, ast.DType(ast.TypeSliceExpr):
-		length = len(obj.([]any))
-	default:
-		return nil, ast.Invalid, NewRunError(ctx, "invalid obj type", expr.Obj.StartPos())
-	}
-
-	if step != nil {
-		if stepT != ast.Int {
-			return nil, ast.Invalid, NewRunError(ctx, "step type must be integer", expr.Step.StartPos())
-		}
-		stepInt = cast.ToInt(step)
-		if stepInt == 0 {
-			return nil, ast.Invalid, NewRunError(ctx, "step must be non-zero", expr.Step.StartPos())
-		}
-	} else {
-		stepInt = 1
-	}
-
-	if start != nil {
-		if startT != ast.Int {
-			return nil, ast.Invalid, NewRunError(ctx, "start type must be integer", expr.Start.StartPos())
-		}
-		startInt = cast.ToInt(start)
-		if startInt < 0 {
-			startInt = length + startInt
-		}
-	} else if stepInt > 0 {
-		startInt = 0
-	} else {
-		startInt = length - 1
-	}
-
-	if end != nil {
-		if endT != ast.Int {
-			return nil, ast.Invalid, NewRunError(ctx, "end type must be integer", expr.End.StartPos())
-		}
-		endInt = cast.ToInt(end)
-		if endInt < 0 {
-			endInt = length + endInt
-		}
-	} else if stepInt > 0 {
-		endInt = length
-	} else {
-		endInt = -1
-	}
-
-	switch objT {
-	case ast.String:
-		str := obj.(string)
-		if stepInt > 0 {
-			result := ""
-			if startInt < 0 {
-				startInt = 0
-			}
-			for i := startInt; i < endInt && i < length; i += stepInt {
-				result += string(str[i])
-			}
-			return result, ast.String, nil
-		} else {
-			result := ""
-			if startInt > length-1 {
-				startInt = length - 1
-			}
-			for i := startInt; i > endInt && i >= 0; i += stepInt {
-				result += string(str[i])
-			}
-			return result, ast.String, nil
-		}
-	default:
-		list := obj.([]any)
-		if stepInt > 0 {
-			if startInt < 0 {
-				startInt = 0
-			}
-			if endInt > length {
-				endInt = length
-			}
-			result := make([]any, 0, (endInt-startInt+stepInt-1)/stepInt)
-			for i := startInt; i < endInt; i += stepInt {
-				result = append(result, list[i])
-			}
-			return result, ast.List, nil
-		} else {
-			if startInt > length-1 {
-				startInt = length - 1
-			}
-			if endInt < 0 {
-				endInt = -1
-			}
-			result := make([]any, 0, (startInt-endInt-stepInt-1)/(-stepInt))
-			for i := startInt; i > endInt; i += stepInt {
-				result = append(result, list[i])
-			}
-			return result, ast.List, nil
-		}
-	}
-}
-func typePromotion(l ast.DType, r ast.DType) ast.DType {
-	if l == ast.Float || r == ast.Float {
-		return ast.Float
-	}
-
-	return ast.Int
+		return v, t, err
+	})
 }
 
 func condOp(lhs, rhs any, lhsT, rhsT ast.DType, op ast.Op) (any, ast.DType, error) {
-	switch op { //nolint:exhaustive
-	case ast.EQEQ:
-		switch lhsT { //nolint:exhaustive
-		case ast.Int, ast.Bool, ast.Float:
-			switch rhsT { //nolint:exhaustive
-			case ast.Int, ast.Bool, ast.Float:
-			default:
-				return false, ast.Bool, nil
-			}
-			dtype := typePromotion(lhsT, rhsT)
-			if dtype == ast.Float {
-				return cast.ToFloat64(lhs) == cast.ToFloat64(rhs), ast.Bool, nil
-			}
-			return cast.ToFloat64(lhs) == cast.ToFloat64(rhs), ast.Bool, nil
-		case ast.String:
-			if rhsT != ast.String {
-				return false, ast.Bool, nil
-			}
-			return cast.ToString(lhs) == cast.ToString(rhs), ast.Bool, nil
-		case ast.Nil:
-			if rhsT != ast.Nil {
-				return false, ast.Bool, nil
-			}
-			return true, ast.Bool, nil
-		default:
-			return reflect.DeepEqual(lhs, rhs), ast.Bool, nil
-		}
-
-	case ast.NEQ:
-		switch lhsT { //nolint:exhaustive
-		case ast.Int, ast.Bool, ast.Float:
-			switch rhsT { //nolint:exhaustive
-			case ast.Int, ast.Bool, ast.Float:
-			default:
-				return true, ast.Bool, nil
-			}
-			dtype := typePromotion(lhsT, rhsT)
-			if dtype == ast.Float {
-				return cast.ToFloat64(lhs) != cast.ToFloat64(rhs), ast.Bool, nil
-			}
-			return cast.ToFloat64(lhs) != cast.ToFloat64(rhs), ast.Bool, nil
-		case ast.String:
-			if rhsT != ast.String {
-				return true, ast.Bool, nil
-			}
-			return cast.ToString(lhs) != cast.ToString(rhs), ast.Bool, nil
-		case ast.Nil:
-			if rhsT != ast.Nil {
-				return true, ast.Bool, nil
-			}
-			return false, ast.Bool, nil
-		default:
-			return !reflect.DeepEqual(lhs, rhs), ast.Bool, nil
-		}
+	result, err := rtutil.Compare(lhs, rhs, lhsT, rhsT, op)
+	if err != nil {
+		return nil, ast.Invalid, err
 	}
-
-	if !cmpType(lhsT) {
-		return nil, ast.Invalid, fmt.Errorf("not compareable")
-	}
-	if !cmpType(rhsT) {
-		return nil, ast.Invalid, fmt.Errorf("not compareable")
-	}
-
-	switch op { //nolint:exhaustive
-	case ast.AND, ast.OR:
-		if lhsT != ast.Bool || rhsT != ast.Bool {
-			return nil, ast.Invalid, fmt.Errorf("unsupported operand type(s) for %s: %s and %s",
-				op, lhsT, rhsT)
-		}
-		if op == ast.AND {
-			return cast.ToBool(lhs) && cast.ToBool(rhs), ast.Bool, nil
-		} else {
-			return cast.ToBool(lhs) || cast.ToBool(rhs), ast.Bool, nil
-		}
-
-	case ast.LT:
-		dtype := typePromotion(lhsT, rhsT)
-		if dtype == ast.Float {
-			return cast.ToFloat64(lhs) < cast.ToFloat64(rhs), ast.Bool, nil
-		}
-		return cast.ToInt(lhs) < cast.ToInt(rhs), ast.Bool, nil
-	case ast.LTE:
-		dtype := typePromotion(lhsT, rhsT)
-		if dtype == ast.Float {
-			return cast.ToFloat64(lhs) <= cast.ToFloat64(rhs), ast.Bool, nil
-		}
-		return cast.ToInt(lhs) <= cast.ToInt(rhs), ast.Bool, nil
-	case ast.GT:
-		dtype := typePromotion(lhsT, rhsT)
-		if dtype == ast.Float {
-			return cast.ToFloat64(lhs) > cast.ToFloat64(rhs), ast.Bool, nil
-		}
-		return cast.ToInt(lhs) > cast.ToInt(rhs), ast.Bool, nil
-	case ast.GTE:
-		dtype := typePromotion(lhsT, rhsT)
-		if dtype == ast.Float {
-			return cast.ToFloat64(lhs) >= cast.ToFloat64(rhs), ast.Bool, nil
-		}
-		return cast.ToInt(lhs) >= cast.ToInt(rhs), ast.Bool, nil
-	default:
-		return nil, ast.Invalid, fmt.Errorf("op error")
-	}
-}
-
-func cmpType(dtype ast.DType) bool {
-	switch dtype { //nolint:exhaustive
-	case ast.Int, ast.Float, ast.Bool:
-		return true
-	}
-	return false
-}
-
-func assign2arithOp(op ast.Op) (ast.Op, bool) {
-	switch op {
-	case ast.ADDEQ:
-		return ast.ADD, true
-	case ast.SUBEQ:
-		return ast.SUB, true
-	case ast.MULEQ:
-		return ast.MUL, true
-	case ast.DIVEQ:
-		return ast.DIV, true
-	case ast.MODEQ:
-		return ast.MOD, true
-	default:
-		return "", false
-	}
-}
-
-func arithType(dtype ast.DType) bool {
-	switch dtype { //nolint:exhaustive
-	case ast.Int, ast.Float, ast.Bool, ast.String:
-		return true
-	default:
-		return false
-	}
-}
-
-func arithOpInt(l int64, r int64, op ast.Op) (int64, ast.DType, error) {
-	switch op { //nolint:exhaustive
-	case ast.ADD:
-		return l + r, ast.Int, nil
-	case ast.SUB:
-		return l - r, ast.Int, nil
-	case ast.MUL:
-		return l * r, ast.Int, nil
-	case ast.DIV:
-		if r == 0 {
-			return 0, ast.Invalid, fmt.Errorf("integer division by zero")
-		}
-		return l / r, ast.Int, nil
-	case ast.MOD:
-		if r == 0 {
-			return 0, ast.Invalid, fmt.Errorf("integer modulo by zero")
-		}
-		return l % r, ast.Int, nil
-	default:
-		return 0, ast.Invalid, fmt.Errorf("unsupported op: %s", op)
-	}
-}
-
-func arithOpFloat(l float64, r float64, op ast.Op) (float64, ast.DType, error) {
-	switch op { //nolint:exhaustive
-	case ast.ADD:
-		return l + r, ast.Float, nil
-	case ast.SUB:
-		return l - r, ast.Float, nil
-	case ast.MUL:
-		return l * r, ast.Float, nil
-	case ast.DIV:
-		if r == 0 {
-			return 0, ast.Invalid, fmt.Errorf("float division by zero")
-		}
-		return l / r, ast.Float, nil
-	default:
-		return 0, ast.Invalid, fmt.Errorf("float does not support modulo operations")
-	}
+	return result, ast.Bool, nil
 }

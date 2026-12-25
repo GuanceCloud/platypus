@@ -1,12 +1,22 @@
 package runtimev2
 
 import (
+	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 	"github.com/GuanceCloud/platypus/pkg/token"
+)
+
+const maxCachedRegCap = 32
+
+var (
+	errKeyNotFound = errors.New("key not found")
+
+	taskPool = sync.Pool{New: func() any { return &Task{} }}
 )
 
 type Opt func(ctx *Task)
@@ -20,7 +30,8 @@ type Script struct {
 }
 
 func (s *Script) Run(signal Signal, opt ...Opt) *errchain.PlError {
-	task := NewTask(s.Name, s.Fn)
+	task := getTask(s.Name, s.Fn)
+	defer putTask(task)
 	task.signal = signal
 	for _, o := range opt {
 		if o != nil {
@@ -34,7 +45,8 @@ func (s *Script) Run(signal Signal, opt ...Opt) *errchain.PlError {
 }
 
 func (s *Script) Check() *errchain.PlError {
-	task := NewTask(s.Name, s.Fn)
+	task := getTask(s.Name, s.Fn)
+	defer putTask(task)
 	if err := RunStmtsCheck(task, &ContextCheck{}, s.Stmts); err != nil {
 		return err
 	}
@@ -59,9 +71,8 @@ type Task struct {
 	private map[TaskP]any
 	funcs   map[string]*Fn
 
-	Regs        PlReg
-	stackHeader *runtime.Stack
-	stackCur    *runtime.Stack
+	Regs   PlReg
+	frames runtime.StackPool
 
 	// for 循环结束后需要清理此标志
 	loopBreak    bool
@@ -76,6 +87,9 @@ type PlReg struct {
 }
 
 func (reg *PlReg) Reset() {
+	for i := range reg.Val {
+		reg.Val[i] = V{}
+	}
 	reg.Val = reg.Val[:0]
 }
 
@@ -120,12 +134,7 @@ func (ctx *Task) SetExit() {
 }
 
 func (ctx *Task) StackEnterNew() {
-	next := &runtime.Stack{
-		Data:   map[string]*runtime.Varb{},
-		Before: ctx.stackCur,
-	}
-
-	ctx.stackCur = next
+	ctx.frames.Enter()
 }
 
 func (ctx *Task) PValue(k TaskP) (any, bool) {
@@ -134,10 +143,7 @@ func (ctx *Task) PValue(k TaskP) (any, bool) {
 }
 
 func (ctx *Task) StackExitCur() {
-	ctx.stackCur.Data = nil
-	ctx.stackCur.CheckPattern = nil
-
-	ctx.stackCur = ctx.stackCur.Before
+	ctx.frames.Exit()
 }
 
 func (ctx *Task) ProcExit() bool {
@@ -150,15 +156,15 @@ func (ctx *Task) ProcExit() bool {
 }
 
 func (ctx *Task) SetVarb(key string, v V) {
-	ctx.stackCur.Set(key, v.V, v.T)
+	ctx.frames.Current().Set(key, v.V, v.T)
 }
 
 func (ctx *Task) GetKey(key string) (*runtime.Varb, error) {
-	if v, err := ctx.stackCur.Get(key); err == nil {
+	if v, err := ctx.frames.Current().Get(key); err == nil {
 		return v, nil
 	}
 
-	return nil, fmt.Errorf("key not found")
+	return nil, errKeyNotFound
 }
 
 func (ctx *Task) GetFn(name string) (FnCall, bool) {
@@ -182,14 +188,29 @@ func (ctx *Task) StmtRetrun() bool {
 	return false
 }
 
-func NewTask(name string, funcs map[string]*Fn) *Task {
-	task := &Task{
-		stackHeader: runtime.NewStack(),
-		funcs:       funcs,
-		name:        name,
-	}
-	task.StackEnterNew()
+func getTask(name string, funcs map[string]*Fn) *Task {
+	task, _ := taskPool.Get().(*Task)
+	task.name = name
+	task.funcs = funcs
 	return task
+}
+
+func putTask(task *Task) {
+	if task == nil {
+		return
+	}
+
+	task.frames.Reset()
+	task.Regs.Reset()
+	if cap(task.Regs.Val) > maxCachedRegCap {
+		task.Regs.Val = nil
+	}
+	*task = Task{frames: task.frames, Regs: task.Regs}
+	taskPool.Put(task)
+}
+
+func NewTask(name string, funcs map[string]*Fn) *Task {
+	return &Task{funcs: funcs, name: name}
 }
 
 func NewRunError(ctx *Task, err string, pos token.LnColPos) *errchain.PlError {

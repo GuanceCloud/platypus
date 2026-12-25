@@ -98,3 +98,19 @@ func TestPosCacheReuse(t *testing.T) {
 	c.Release()
 	assert.Zero(t, cap(c.lineStartPos))
 }
+
+func TestPosCacheByteOffsets(t *testing.T) {
+	const query = "中\r\n文\xff\n"
+	c := NewPosCache(query)
+	for i := -1; i <= len(query)+1; i++ {
+		pos := Pos(i)
+		line, col, err := LnCol(query, pos)
+		want := InvalidLnColPos
+		if err == nil {
+			want = LnColPos{Pos: pos, Ln: line, Col: col}
+		}
+		if got := c.LnCol(pos); got != want {
+			t.Errorf("offset %d = %v, want %v", i, got, want)
+		}
+	}
+}

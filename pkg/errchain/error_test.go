@@ -8,6 +8,7 @@ package errchain
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/GuanceCloud/platypus/pkg/token"
@@ -36,4 +37,19 @@ b=2
 	assert.Equal(t, errJSON, w.String())
 
 	assert.Equal(t, "abc.p:1:1: err\nd.p:2:2:", err.Error())
+}
+
+func TestLongErrorChain(t *testing.T) {
+	var e PlError
+	if e.Error() != "" {
+		t.Fatal("empty chain should have no message")
+	}
+	e.Err = "failure"
+	for i := 0; i < 1024; i++ {
+		e.ChainAppend("file.p", token.LnColPos{Ln: 3, Col: 4})
+	}
+	want := "file.p:3:4: failure" + strings.Repeat("\nfile.p:3:4:", 1023)
+	if got := e.Error(); got != want {
+		t.Fatalf("unexpected error chain, length %d", len(got))
+	}
 }

@@ -612,15 +612,21 @@ func TestLexerTerminalErrors(t *testing.T) {
 		msg   string
 	}{
 		{"'\xff'", "invalid UTF-8 rune"},
+		{"\"\xffmore\"", "invalid UTF-8 rune"},
 		{"\"\"\"\xff\"\"\"", "invalid UTF-8 rune"},
+		{"'''\xffmore'''", "invalid UTF-8 rune"},
 		{"`\xff`", "invalid UTF-8 rune"},
 		{"`unfinished", "unterminated raw string"},
 		{`"""'''`, "unterminated quoted string"},
+		{`'''abc""'`, "unterminated quoted string"},
 		{`"\q"`, "unknown escape sequence"},
 		{`"\`, "escape sequence not terminated"},
 		{`"\x1`, "escape sequence not terminated"},
 		{`"\08"`, "illegal character"},
+		{`"\u0g00"`, "illegal character"},
+		{`"\777"`, "invalid Unicode code point"},
 		{`"\uD800"`, "invalid Unicode code point"},
+		{`"\U00110000"`, "invalid Unicode code point"},
 		{"] [", "unexpected right bracket"},
 	} {
 		l := Lex(tc.input)
@@ -640,6 +646,14 @@ func TestLexerTerminalErrors(t *testing.T) {
 }
 
 func TestLexerReplacementRuneAndBackquote(t *testing.T) {
+	for _, s := range []string{`"""left'''right"""`, `'''left"""right'''`, `"""a""'b"""`, `"""�"""`, `"�"`, "`�`"} {
+		l := Lex(s)
+		var item Item
+		l.NextItem(&item)
+		if item.Typ == ERROR || item.Val != s {
+			t.Errorf("input %q returned %#v", s, item)
+		}
+	}
 	l := Lex("`�` '�' \"\"\"�\"\"\" \"\\`\"")
 	var item Item
 	for _, typ := range []ItemType{QUOTED_STRING, STRING, MULTILINE_STRING, ERROR} {
@@ -668,4 +682,12 @@ func TestKeywordScan(t *testing.T) {
 		}
 	})
 	assert.Zero(t, allocs)
+
+	l = *Lex("0xAf99 12.75e-3中文")
+	for _, want := range []Item{{NUMBER, 0, "0xAf99"}, {NUMBER, 7, "12.75e-3"}, {ID, 15, "中文"}, {EOF, 21, ""}} {
+		l.NextItem(&item)
+		if item != want {
+			t.Errorf("got %#v, want %#v", item, want)
+		}
+	}
 }

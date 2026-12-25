@@ -505,7 +505,8 @@ func lexNumberOrDuration(l *Lexer) stateFn {
 }
 
 func lexRawString(l *Lexer) stateFn {
-	defer func() { l.backquoteOpen = 0 }()
+	quote := l.backquoteOpen
+	l.backquoteOpen = 0
 	for {
 		switch l.next() {
 		case utf8.RuneError:
@@ -514,7 +515,7 @@ func lexRawString(l *Lexer) stateFn {
 			}
 		case eof:
 			return l.errorf("unterminated raw string")
-		case l.backquoteOpen:
+		case quote:
 			l.emit(QUOTED_STRING)
 			return lexStatements
 		}
@@ -573,24 +574,24 @@ func lexEscape(l *Lexer) stateFn {
 }
 
 func lexMultilineString(l *Lexer) stateFn {
+	quotes := 0
 	for {
 		switch l.next() {
 		case eof:
 			return l.errorf("unterminated quoted string within lexMultilineString")
+		case l.stringOpen:
+			quotes++
+			if quotes == 3 {
+				l.emit(MULTILINE_STRING)
+				return lexStatements
+			}
+			continue
 		case utf8.RuneError:
 			if l.width == 1 {
 				return l.errorf("invalid UTF-8 rune")
 			}
-		case l.stringOpen:
-			if l.peek() == l.stringOpen {
-				l.next()
-				if l.peek() == l.stringOpen {
-					l.next()
-					l.emit(MULTILINE_STRING)
-					return lexStatements
-				}
-			}
 		}
+		quotes = 0
 	}
 }
 
