@@ -6,7 +6,11 @@
 package vm
 
 import (
+	"sort"
+
 	"github.com/GuanceCloud/platypus/pkg/ast"
+	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
+	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/token"
 )
 
@@ -96,10 +100,17 @@ const (
 	OpForIterNxt   // iterSlot=A, dstVar=R[B], endPC=C
 	OpForIterNxtKV // iterSlot=A, keyReg=R[B], valReg=R[B+1], endPC=C (Wave 1 for k,v)
 
-	// Builtin & user-function calls (sliding register window)
-	OpCallBuiltin // argBase=A, builtinID=B, callSiteID=C, argc=Aux
-	OpCallFn      // argBase=A, fnID=B, retBase=C, packed(argc:4|retCount:4)=Aux
-	OpReturn      // retBase=A, retCount=B
+	// Builtin, user-function & multi-script calls (sliding register window)
+	OpCallBuiltin    // argBase=A, builtinID=B, callSiteID=C, argc=Aux
+	OpCallRawBuiltin // builtinID=B, callSiteID=C (no eager arg eval)
+	OpCallFn         // argBase=A, fnID=B, retBase=C, packed(flags:4|retCount:4)=Aux
+	OpCallRef        // refID=A (linked child script in isolated FrameFlagRefRun frame)
+	OpReturn         // retBase=A, retCount=B
+
+	// Dynamic multi-return accumulation & unpacking (mixed RHS multi-assignment)
+	OpMultiMark   // push len(multiBuf) mark
+	OpMultiPush   // push R[A] onto multiBuf
+	OpMultiUnpack // pop mark, verify count == B, copy into R[A..A+B-1]
 )
 
 // Inst is a fixed 64-bit register bytecode instruction:
@@ -139,7 +150,41 @@ type SliceSpec struct {
 	StepReg  uint16
 }
 
-const NoReg uint16 = 0xffff
+const (
+	NoReg uint16 = 0xffff
+
+	// MultiBufRetCount marks a CallSite (or OpCallFn with C=NoReg, Aux=MultiBufRetCount)
+	// whose results should be appended to the VM's dynamic multi-return accumulator buffer.
+	MultiBufRetCount uint8 = 0xff
+
+	// CallFrame.Flags bitmask values.
+	FrameFlagNone     uint8 = 0
+	FrameFlagRefRun   uint8 = 1 << 0 // isolated child script frame pushed by use() / CallRef
+	FrameFlagMultiBuf uint8 = 1 << 1 // OpReturn appends results to vm.multiBuf
+)
+
+// LocalVarDesc records the exact bytecode PC range [StartPC, EndPC) during
+// which register Slot holds the lexical variable Name in a FunctionProto.
+type LocalVarDesc struct {
+	Name    string
+	Slot    uint16
+	Depth   uint16
+	StartPC uint32
+	EndPC   uint32
+}
+
+// ScopeRange records the bytecode PC range [StartPC, EndPC) of a lexical block.
+type ScopeRange struct {
+	StartPC uint32
+	EndPC   uint32
+	Depth   uint16
+}
+
+// RefCallSite records a compile-time script reference (use("child.p")).
+type RefCallSite struct {
+	Name string
+	Pos  token.LnColPos
+}
 
 // CallSite stores compile-time metadata for a builtin call instruction.
 type CallSite struct {
@@ -162,6 +207,8 @@ type FunctionProto struct {
 	MaxRegs    uint16
 	NumIters   uint16
 	LocalNames []string
+	Locals     []LocalVarDesc
+	Scopes     []ScopeRange
 }
 
 // Program is an immutable, concurrency-safe compiled bytecode artifact.
@@ -181,8 +228,42 @@ type Program struct {
 	Builtins   []*FunctionSpec
 	Functions  []FunctionProto
 
-	Effects   EffectFlags
-	InputKeys []string // static set of external input keys referenced
+	Effects    EffectFlags
+	InputKeys  []string // static set of external input keys referenced
+	OutputKeys []string // static set of external output keys written
+
+	// Multi-script linking metadata (populated for scripts calling use()).
+	Refs     []*Program
+	RefNames []string
+	RefSites []RefCallSite
+	RefIndex map[string]uint16
+
+	// Cached dispatch tables built once at compile time when legacy bridge calls exist.
+	legacyV1Funcs map[string]runtime.FuncCall
+	legacyV2Funcs map[string]*runtimev2.Fn
+}
+
+// AllKeys returns the sorted deduplicated union of InputKeys and OutputKeys.
+func (p *Program) AllKeys() []string {
+	if p == nil || (len(p.InputKeys) == 0 && len(p.OutputKeys) == 0) {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(p.InputKeys)+len(p.OutputKeys))
+	out := make([]string, 0, len(p.InputKeys)+len(p.OutputKeys))
+	for _, k := range p.InputKeys {
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			out = append(out, k)
+		}
+	}
+	for _, k := range p.OutputKeys {
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // KeyIndex returns the static slot index in Program.Keys for name, if present.

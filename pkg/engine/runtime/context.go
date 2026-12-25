@@ -44,10 +44,55 @@ type Task struct {
 	callRef []*ast.CallExpr
 
 	name string
+	host any
 }
 
 func (ctx *Task) Name() string {
 	return ctx.name
+}
+
+// SetHost attaches an opaque host context (e.g. *vm.VM) for legacy bridge callbacks.
+func (ctx *Task) SetHost(h any) {
+	ctx.host = h
+}
+
+// Host returns the opaque host context attached via SetHost.
+func (ctx *Task) Host() any {
+	return ctx.host
+}
+
+// CallRefs returns the call reference AST nodes recorded during compile-time checking.
+func (ctx *Task) CallRefs() []*ast.CallExpr {
+	return ctx.callRef
+}
+
+// RangeCurrentStack visits each variable currently stored in the active stack frame.
+func (ctx *Task) RangeCurrentStack(fn func(key string, val *Varb) bool) {
+	if ctx == nil || fn == nil {
+		return
+	}
+	for k, v := range ctx.frames.Current().Data {
+		if !fn(k, v) {
+			return
+		}
+	}
+}
+
+// ResetForBridge resets a pooled Task for invoking a legacy builtin from the VM.
+func (ctx *Task) ResetForBridge(name string, input Input, funcCall map[string]FuncCall, signal Signal, private map[string]any) {
+	ctx.frames.Reset()
+	ctx.Regs.Reset()
+	ctx.name = name
+	ctx.input = input
+	ctx.funcCall = funcCall
+	ctx.funcCheck = nil
+	ctx.callRef = nil
+	ctx.loopBreak = false
+	ctx.loopContinue = false
+	ctx.signal = signal
+	ctx.private = private
+	ctx.procExit = false
+	ctx.host = nil
 }
 
 var (
@@ -138,11 +183,13 @@ func (ctx *Task) GetKey(key string) (*Varb, error) {
 		return v, nil
 	}
 
-	if v, t, err := ctx.input.Get(key); err == nil {
-		return &Varb{
-			Value: v,
-			DType: t,
-		}, nil
+	if ctx.input != nil {
+		if v, t, err := ctx.input.Get(key); err == nil {
+			return &Varb{
+				Value: v,
+				DType: t,
+			}, nil
+		}
 	}
 
 	return nil, errKeyNotFound
@@ -157,8 +204,10 @@ func (ctx *Task) GetKeyConv2Str(key string) (string, error) {
 		return Conv2String(v.Value, v.DType)
 	}
 
-	if v, t, err := ctx.input.Get(key); err == nil {
-		return Conv2String(v, t)
+	if ctx.input != nil {
+		if v, t, err := ctx.input.Get(key); err == nil {
+			return Conv2String(v, t)
+		}
 	}
 
 	return "", errNilValue

@@ -309,6 +309,7 @@ func GetParam(ctx *Task, expr *ast.CallExpr, params []*Param, i int) (any, *errc
 			}
 			ret = append(ret, v.V)
 		}
+		ctx.Regs.Reset()
 		return ret, nil
 	} else {
 		if expr.ParamNormalized[i] == nil {
@@ -327,6 +328,7 @@ func GetParam(ctx *Task, expr *ast.CallExpr, params []*Param, i int) (any, *errc
 		if errReg != nil {
 			return nil, NewRunError(ctx, errReg.Error(), expr.ParamNormalized[i].StartPos())
 		}
+		ctx.Regs.Reset()
 		return v.V, nil
 	}
 }

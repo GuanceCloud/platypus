@@ -6,15 +6,120 @@
 package vm
 
 import (
+	"errors"
 	"fmt"
 	"math"
-	"strings"
+	"sort"
 
+	"github.com/GuanceCloud/grok"
 	"github.com/GuanceCloud/platypus/pkg/ast"
+	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
+	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 	"github.com/GuanceCloud/platypus/pkg/parser"
 	"github.com/GuanceCloud/platypus/pkg/token"
 )
+
+// CompileContext exposes compile-time state to FunctionSpec.Check hooks so
+// builtins can validate/precompile arguments, project input/output keys,
+// record static side-effects, manage lexically-scoped grok patterns, and
+// register use() script references.
+type CompileContext struct {
+	c *compiler
+}
+
+// Profile returns the EvalProfile of the program being compiled.
+func (ctx *CompileContext) Profile() EvalProfile {
+	return ctx.c.prog.Profile
+}
+
+// ScriptName returns the logical script name being compiled.
+func (ctx *CompileContext) ScriptName() string {
+	return ctx.c.prog.Name
+}
+
+// CompileOptions returns the CompileOptions passed to compilation.
+func (ctx *CompileContext) CompileOptions() CompileOptions {
+	return ctx.c.opts
+}
+
+// RecordInputKey records key into Program.Keys and Program.InputKeys.
+func (ctx *CompileContext) RecordInputKey(key string) {
+	if key == "" {
+		return
+	}
+	_, _ = ctx.c.internKey(key, ctx.c.curCallPos)
+}
+
+// RecordOutputKey records key into Program.OutputKeys.
+func (ctx *CompileContext) RecordOutputKey(key string) {
+	if key == "" {
+		return
+	}
+	if ctx.c.prog.Profile == ProfilePipelineV1 && key == "_" {
+		key = "message"
+	}
+	ctx.c.outputSet[key] = struct{}{}
+}
+
+// RecordEffect merges static effect flags into Program.Effects.
+func (ctx *CompileContext) RecordEffect(ef EffectFlags) {
+	ctx.c.prog.Effects |= ef
+}
+
+// SetPattern defines a grok pattern in the current lexical block scope.
+func (ctx *CompileContext) SetPattern(name, val string) {
+	if len(ctx.c.scopes) == 0 {
+		return
+	}
+	top := &ctx.c.scopes[len(ctx.c.scopes)-1]
+	if top.patterns == nil {
+		top.patterns = make(map[string]string)
+	}
+	top.patterns[name] = val
+	if ctx.c.v1CheckTask != nil {
+		if deP, err := grok.DenormalizePattern(val, ctx.c.v1CheckTask); err == nil {
+			ctx.c.v1CheckTask.SetPattern(name, deP)
+		}
+	}
+}
+
+// GetPattern resolves a grok pattern walking lexical scopes innermost to outermost.
+func (ctx *CompileContext) GetPattern(name string) (string, bool) {
+	for i := len(ctx.c.scopes) - 1; i >= 0; i-- {
+		if ctx.c.scopes[i].patterns != nil {
+			if v, ok := ctx.c.scopes[i].patterns[name]; ok {
+				return v, true
+			}
+		}
+	}
+	return "", false
+}
+
+// RegisterRefScript registers a referenced child script (for use() linking)
+// and returns its Program.Refs slot index.
+func (ctx *CompileContext) RegisterRefScript(name string) (uint16, bool) {
+	return ctx.c.registerRefScript(name, ctx.c.curCallPos)
+}
+
+func (ctx *CompileContext) legacyV1CheckTask() *runtime.Task {
+	return ctx.c.ensureV1CheckTask()
+}
+
+func (ctx *CompileContext) legacyV2CheckTask() *runtimev2.Task {
+	return ctx.c.ensureV2CheckTask()
+}
+
+func (ctx *CompileContext) recordScopePatternRaw(name, val string) {
+	if len(ctx.c.scopes) == 0 {
+		return
+	}
+	top := &ctx.c.scopes[len(ctx.c.scopes)-1]
+	if top.patterns == nil {
+		top.patterns = make(map[string]string)
+	}
+	top.patterns[name] = val
+}
 
 // CompileOptions configures AST-to-bytecode compilation.
 type CompileOptions struct {
@@ -64,14 +169,18 @@ func CompileAST(name string, stmts ast.Stmts, opts CompileOptions) (*Program, er
 			MinLanguageABI:   int(parser.LanguageABILegacy),
 			CompatFloatIntEq: opts.CompatFloatIntEq,
 		},
+		opts:         opts,
 		reg:          opts.Registry,
 		maybeUnbound: make(map[uint16]bool),
 		constIndex:   make(map[constKey]uint16),
 		keyIndex:     make(map[string]uint16),
 		builtinIDs:   make(map[string]uint16),
 		inputSet:     make(map[string]struct{}),
+		outputSet:    make(map[string]struct{}),
 		userFns:      make(map[string]*userFnInfo),
 	}
+	c.compileCtx = &CompileContext{c: c}
+	defer c.cleanupCheckTasks()
 
 	// Pass 1: collect top-level Wave 1 fn declarations (enabling forward & recursive calls).
 	var fnOrder []*userFnInfo
@@ -129,6 +238,7 @@ func CompileAST(name string, stmts ast.Stmts, opts CompileOptions) (*Program, er
 		return nil, err
 	}
 	c.emit(EncodeABC(OpHalt, 0, 0, 0, 0), token.InvalidLnColPos)
+	c.closeTopScope()
 
 	c.prog.Functions = make([]FunctionProto, 1, 1+len(fnOrder))
 	c.prog.Functions[0] = FunctionProto{
@@ -138,6 +248,8 @@ func CompileAST(name string, stmts ast.Stmts, opts CompileOptions) (*Program, er
 		MaxRegs:    c.maxRegs,
 		NumIters:   c.maxIters,
 		LocalNames: c.localNames,
+		Locals:     c.fnLocals,
+		Scopes:     c.fnScopes,
 	}
 
 	// Pass 2B: compile each user-defined fn declaration (FnID 1..N).
@@ -158,7 +270,19 @@ func CompileAST(name string, stmts ast.Stmts, opts CompileOptions) (*Program, er
 		for k := range c.inputSet {
 			keys = append(keys, k)
 		}
+		sort.Strings(keys)
 		c.prog.InputKeys = keys
+	}
+	if len(c.outputSet) > 0 {
+		keys := make([]string, 0, len(c.outputSet))
+		for k := range c.outputSet {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		c.prog.OutputKeys = keys
+	}
+	if c.hasRawBuiltins && c.reg != nil {
+		c.prog.initLegacyDispatch(c.reg)
 	}
 
 	return c.prog, nil
@@ -193,6 +317,8 @@ func (c *compiler) compileFnDecl(info *userFnInfo) (FunctionProto, error) {
 	decl := info.decl
 	c.scopes = nil
 	c.localNames = nil
+	c.fnLocals = nil
+	c.fnScopes = nil
 	c.maybeUnbound = make(map[uint16]bool)
 	c.localHigh = 0
 	c.nextReg = 0
@@ -201,8 +327,13 @@ func (c *compiler) compileFnDecl(info *userFnInfo) (FunctionProto, error) {
 	c.maxIters = 0
 	c.loops = nil
 	c.curFn = decl
+	c.curFnHasValueRet = false
 
 	startPC := uint32(len(c.prog.Code))
+	if c.v1CheckTask != nil {
+		c.v1CheckTask.StackEnterNew()
+		defer c.v1CheckTask.StackExitCur()
+	}
 	c.pushScope(false)
 
 	// Bind parameters directly to registers 0..NumParams-1 (sliding register window!).
@@ -233,7 +364,18 @@ func (c *compiler) compileFnDecl(info *userFnInfo) (FunctionProto, error) {
 	if len(decl.ReturnTypes) > 0 && (decl.Body == nil || !stmtsAlwaysReturn(decl.Body.Stmts)) {
 		return FunctionProto{}, c.compileErr(decl.FnPos, "fn `%s` missing return statement", decl.Name)
 	}
-	c.emit(EncodeABC(OpReturn, 0, 0, 0, 0), decl.FnPos)
+	if len(decl.ReturnTypes) == 0 && c.curFnHasValueRet {
+		// Untyped fn with value returns falls off with implicit nil (1 value).
+		nilReg, err := c.allocReg(decl.FnPos)
+		if err != nil {
+			return FunctionProto{}, err
+		}
+		c.emit(EncodeABC(OpLoadNil, nilReg, 0, 0, 0), decl.FnPos)
+		c.emit(EncodeABC(OpReturn, nilReg, 1, 0, 0), decl.FnPos)
+	} else {
+		c.emit(EncodeABC(OpReturn, 0, 0, 0, 0), decl.FnPos)
+	}
+	c.closeTopScope()
 	c.curFn = nil
 
 	return FunctionProto{
@@ -243,6 +385,8 @@ func (c *compiler) compileFnDecl(info *userFnInfo) (FunctionProto, error) {
 		MaxRegs:    c.maxRegs,
 		NumIters:   c.maxIters,
 		LocalNames: c.localNames,
+		Locals:     c.fnLocals,
+		Scopes:     c.fnScopes,
 	}, nil
 }
 
@@ -447,18 +591,30 @@ func (c *compiler) compileInIsolatedScope(node *ast.Node, dst uint16) error {
 	savedMaybeUnbound := c.maybeUnbound
 	savedLocalHigh := c.localHigh
 	savedLocalNames := c.localNames
+	savedFnLocals := c.fnLocals
+	savedFnScopes := c.fnScopes
 	savedCurFn := c.curFn
+	savedV1Check := c.v1CheckTask
 	c.scopes = nil
 	c.maybeUnbound = make(map[uint16]bool)
 	c.localNames = nil
+	c.fnLocals = nil
+	c.fnScopes = nil
 	c.curFn = nil
+	c.v1CheckTask = nil
 	c.pushScope(false)
 	err := c.compileExpr(node, dst)
+	if c.v1CheckTask != nil {
+		runtime.PutContext(c.v1CheckTask)
+	}
 	c.scopes = savedScopes
 	c.maybeUnbound = savedMaybeUnbound
 	c.localHigh = savedLocalHigh
 	c.localNames = savedLocalNames
+	c.fnLocals = savedFnLocals
+	c.fnScopes = savedFnScopes
 	c.curFn = savedCurFn
+	c.v1CheckTask = savedV1Check
 	return err
 }
 
@@ -473,8 +629,11 @@ type constKey struct {
 type lexicalScope struct {
 	vars          map[string]uint16
 	varList       []uint16
+	localIndices  []int
+	scopeIdx      int
 	prevLocalHigh uint16
 	isLoop        bool
+	patterns      map[string]string
 }
 
 type loopContext struct {
@@ -484,11 +643,15 @@ type loopContext struct {
 }
 
 type compiler struct {
-	prog *Program
-	reg  *FunctionRegistry
+	prog       *Program
+	opts       CompileOptions
+	reg        *FunctionRegistry
+	compileCtx *CompileContext
 
 	scopes       []lexicalScope
 	localNames   []string
+	fnLocals     []LocalVarDesc
+	fnScopes     []ScopeRange
 	maybeUnbound map[uint16]bool
 	localHigh    uint16
 	nextReg      uint16
@@ -503,26 +666,87 @@ type compiler struct {
 	keyIndex         map[string]uint16
 	builtinIDs       map[string]uint16
 	inputSet         map[string]struct{}
+	outputSet        map[string]struct{}
 	userFns          map[string]*userFnInfo
 	compilingDefault map[string]bool
 	curFn            *ast.FnDecl
+	curFnHasValueRet bool
+	curCallPos       token.LnColPos
+	hasRawBuiltins   bool
+
+	v1CheckTask *runtime.Task
+	v2CheckTask *runtimev2.Task
 }
 
 func (c *compiler) compileErr(pos token.LnColPos, format string, args ...any) error {
 	return errchain.NewErr(c.prog.Name, pos, fmt.Sprintf(format, args...))
 }
 
+func (c *compiler) ensureV1CheckTask() *runtime.Task {
+	if c.v1CheckTask != nil {
+		return c.v1CheckTask
+	}
+	task := runtime.GetContext()
+	runtime.InitCtxForCheck(task, &runtime.Script{Name: c.prog.Name}, nil)
+	for i := range c.scopes {
+		if i > 0 {
+			task.StackEnterNew()
+		}
+		for name, pat := range c.scopes[i].patterns {
+			if deP, err := grok.DenormalizePattern(pat, task); err == nil {
+				task.SetPattern(name, deP)
+			}
+		}
+	}
+	c.v1CheckTask = task
+	return task
+}
+
+func (c *compiler) ensureV2CheckTask() *runtimev2.Task {
+	if c.v2CheckTask != nil {
+		return c.v2CheckTask
+	}
+	c.v2CheckTask = runtimev2.GetTask(c.prog.Name, nil)
+	return c.v2CheckTask
+}
+
+func (c *compiler) cleanupCheckTasks() {
+	if c.v1CheckTask != nil {
+		runtime.PutContext(c.v1CheckTask)
+		c.v1CheckTask = nil
+	}
+	if c.v2CheckTask != nil {
+		runtimev2.PutTask(c.v2CheckTask)
+		c.v2CheckTask = nil
+	}
+}
+
 func (c *compiler) pushScope(isLoop bool) {
+	depth := uint16(len(c.scopes))
+	scopeIdx := len(c.fnScopes)
+	c.fnScopes = append(c.fnScopes, ScopeRange{
+		StartPC: uint32(len(c.prog.Code)),
+		Depth:   depth,
+	})
 	c.scopes = append(c.scopes, lexicalScope{
 		vars:          make(map[string]uint16),
+		scopeIdx:      scopeIdx,
 		prevLocalHigh: c.localHigh,
 		isLoop:        isLoop,
 	})
+	if c.v1CheckTask != nil && len(c.scopes) > 1 {
+		c.v1CheckTask.StackEnterNew()
+	}
 }
 
 func (c *compiler) popScope(emitClear bool, pos token.LnColPos) {
 	idx := len(c.scopes) - 1
 	sc := c.scopes[idx]
+	endPC := uint32(len(c.prog.Code))
+	c.fnScopes[sc.scopeIdx].EndPC = endPC
+	for _, li := range sc.localIndices {
+		c.fnLocals[li].EndPC = endPC
+	}
 	for _, slot := range sc.varList {
 		if emitClear {
 			c.emit(EncodeABC(OpLoadUnbound, slot, 0, 0, 0), pos)
@@ -531,6 +755,50 @@ func (c *compiler) popScope(emitClear bool, pos token.LnColPos) {
 	}
 	c.localHigh = sc.prevLocalHigh
 	c.scopes = c.scopes[:idx]
+	if c.v1CheckTask != nil && len(c.scopes) >= 1 {
+		c.v1CheckTask.StackExitCur()
+	}
+}
+
+func (c *compiler) closeTopScope() {
+	if len(c.scopes) > 0 {
+		c.popScope(false, token.InvalidLnColPos)
+	}
+}
+
+func (c *compiler) recordLocalVar(cur *lexicalScope, name string, slot uint16, depth uint16) {
+	li := len(c.fnLocals)
+	c.fnLocals = append(c.fnLocals, LocalVarDesc{
+		Name:    name,
+		Slot:    slot,
+		Depth:   depth,
+		StartPC: uint32(len(c.prog.Code)),
+	})
+	cur.localIndices = append(cur.localIndices, li)
+}
+
+func (c *compiler) registerRefScript(name string, pos token.LnColPos) (uint16, bool) {
+	if name == "" {
+		return 0, false
+	}
+	if c.prog.RefIndex == nil {
+		c.prog.RefIndex = make(map[string]uint16)
+	}
+	c.prog.RefSites = append(c.prog.RefSites, RefCallSite{
+		Name: name,
+		Pos:  pos,
+	})
+	if id, ok := c.prog.RefIndex[name]; ok {
+		return id, true
+	}
+	if len(c.prog.RefNames) > math.MaxUint16 {
+		return 0, false
+	}
+	id := uint16(len(c.prog.RefNames))
+	c.prog.RefNames = append(c.prog.RefNames, name)
+	c.prog.Refs = append(c.prog.Refs, nil)
+	c.prog.RefIndex[name] = id
+	return id, true
 }
 
 // emitClearToDepth clears all block-local variables introduced at scopes >= targetDepth
@@ -610,6 +878,7 @@ func (c *compiler) declareOrResolveVar(name string, pos token.LnColPos) (uint16,
 	cur := &c.scopes[len(c.scopes)-1]
 	cur.vars[name] = slot
 	cur.varList = append(cur.varList, slot)
+	c.recordLocalVar(cur, name, slot, uint16(len(c.scopes)-1))
 	if slot+1 > c.localHigh {
 		c.localHigh = slot + 1
 	}
@@ -804,6 +1073,7 @@ func (c *compiler) compileStmts(stmts ast.Stmts) error {
 }
 
 func (c *compiler) compileStmt(node *ast.Node) error {
+	node = unwrapParens(node)
 	if node == nil {
 		return nil
 	}
@@ -1049,6 +1319,9 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 		cur.vars[kName] = keySlot
 		cur.vars[vName] = valSlot
 		cur.varList = append(cur.varList, keySlot, valSlot)
+		depth := uint16(len(c.scopes) - 1)
+		c.recordLocalVar(cur, kName, keySlot, depth)
+		c.recordLocalVar(cur, vName, valSlot, depth)
 		if valSlot+1 > c.localHigh {
 			c.localHigh = valSlot + 1
 		}
@@ -1166,6 +1439,7 @@ func (c *compiler) compileReturn(stmt *ast.ReturnStmt) error {
 		c.emit(EncodeABC(OpReturn, 0, 0, 0, 0), stmt.Start)
 		return nil
 	}
+	c.curFnHasValueRet = true
 	if n > 0x0f {
 		return c.compileErr(stmt.Start, "too many return values: %d (max 15)", n)
 	}
@@ -1302,48 +1576,117 @@ func (c *compiler) compileOperandToReg(node *ast.Node, allowConstList bool) (uin
 	return c.compileExprToReg(node)
 }
 
+func isCallNode(node *ast.Node) bool {
+	u := unwrapParens(node)
+	return u != nil && (u.NodeType == ast.TypeCallExpr || u.NodeType == ast.TypeQualifiedCallExpr)
+}
+
+func (c *compiler) compileAssignTarget(lhs *ast.Node, valReg uint16, pos token.LnColPos) error {
+	switch lhs.NodeType {
+	case ast.TypeIdentifier:
+		slot, err := c.declareOrResolveVar(lhs.Identifier().Name, lhs.StartPos())
+		if err != nil {
+			return err
+		}
+		c.emit(EncodeABC(OpMove, slot, valReg, 0, 0), pos)
+		return nil
+	case ast.TypeIndexExpr:
+		return c.compileIndexAssignVal(lhs.IndexExpr(), valReg, pos)
+	default:
+		return c.compileErr(lhs.StartPos(), "unsupported assignment target %s", lhs.NodeType)
+	}
+}
+
 func (c *compiler) compileAssignment(expr *ast.AssignmentExpr, dst uint16) error {
 	if len(expr.LHS) == 0 || len(expr.RHS) == 0 {
 		return c.compileErr(expr.OpPos, "invalid empty assignment")
 	}
 
-	// Multi-return unpacking / multi-assignment: a, b = fn(...) or a, b = 1, 2
+	// Multi-return unpacking / multi-assignment:
+	// a, b = fn(...), a[0], b[0] = pair(1, 2), a, b, c = pair(1, 2), 3, a, b = 1, 2
 	if len(expr.LHS) > 1 {
 		if expr.Op != ast.EQ {
 			return c.compileErr(expr.OpPos, "multi-assignment only supports '='")
 		}
-		if len(expr.RHS) == 1 && (expr.RHS[0].NodeType == ast.TypeCallExpr || expr.RHS[0].NodeType == ast.TypeQualifiedCallExpr) {
-			if len(expr.LHS) > math.MaxUint8 {
-				return c.compileErr(expr.OpPos, "too many assignment targets: %d (max %d)", len(expr.LHS), math.MaxUint8)
-			}
+		if len(expr.LHS) > math.MaxUint8 {
+			return c.compileErr(expr.OpPos, "too many assignment targets: %d (max %d)", len(expr.LHS), math.MaxUint8)
+		}
+		// Single call RHS: fast direct register unpacking without multiBuf.
+		if len(expr.RHS) == 1 && isCallNode(expr.RHS[0]) {
 			retBase, err := c.allocBlockRegs(len(expr.LHS), expr.OpPos)
 			if err != nil {
 				return err
 			}
-			if expr.RHS[0].NodeType == ast.TypeCallExpr {
-				if err := c.compileCall(expr.RHS[0].CallExpr(), retBase, uint8(len(expr.LHS))); err != nil {
+			rhsCall := unwrapParens(expr.RHS[0])
+			if rhsCall.NodeType == ast.TypeCallExpr {
+				if err := c.compileCall(rhsCall.CallExpr(), retBase, uint8(len(expr.LHS))); err != nil {
 					return err
 				}
 			} else {
-				if err := c.compileQualifiedCall(expr.RHS[0].QualifiedCallExpr(), retBase, uint8(len(expr.LHS))); err != nil {
+				if err := c.compileQualifiedCall(rhsCall.QualifiedCallExpr(), retBase, uint8(len(expr.LHS))); err != nil {
 					return err
 				}
 			}
 			for i, lhs := range expr.LHS {
-				if lhs.NodeType != ast.TypeIdentifier {
-					return c.compileErr(lhs.StartPos(), "multi-assignment target must be an identifier")
-				}
-				slot, err := c.declareOrResolveVar(lhs.Identifier().Name, lhs.StartPos())
-				if err != nil {
+				if err := c.compileAssignTarget(lhs, retBase+uint16(i), expr.OpPos); err != nil {
 					return err
 				}
-				c.emit(EncodeABC(OpMove, slot, retBase+uint16(i), 0, 0), expr.OpPos)
 			}
 			if dst != NoReg {
 				c.emit(EncodeABC(OpMove, dst, retBase, 0, 0), expr.OpPos)
 			}
 			return nil
 		}
+
+		hasCallRHS := false
+		for _, rhs := range expr.RHS {
+			if isCallNode(rhs) {
+				hasCallRHS = true
+				break
+			}
+		}
+
+		// Mixed RHS containing call(s): accumulate all RHS return values dynamically.
+		if hasCallRHS && len(expr.RHS) <= len(expr.LHS) {
+			c.emit(EncodeABC(OpMultiMark, 0, 0, 0, 0), expr.OpPos)
+			for _, rhs := range expr.RHS {
+				u := unwrapParens(rhs)
+				if u != nil && u.NodeType == ast.TypeCallExpr {
+					if err := c.compileCall(u.CallExpr(), uint16(len(expr.LHS)), MultiBufRetCount); err != nil {
+						return err
+					}
+					continue
+				}
+				if u != nil && u.NodeType == ast.TypeQualifiedCallExpr {
+					if err := c.compileQualifiedCall(u.QualifiedCallExpr(), uint16(len(expr.LHS)), MultiBufRetCount); err != nil {
+						return err
+					}
+					continue
+				}
+				saved := c.nextReg
+				r, err := c.compileExprToReg(rhs)
+				if err != nil {
+					return err
+				}
+				c.emit(EncodeABC(OpMultiPush, r, 0, 0, 0), rhs.StartPos())
+				c.restoreTemp(saved)
+			}
+			tmpBase, err := c.allocBlockRegs(len(expr.LHS), expr.OpPos)
+			if err != nil {
+				return err
+			}
+			c.emit(EncodeABC(OpMultiUnpack, tmpBase, uint16(len(expr.LHS)), 0, 0), expr.OpPos)
+			for i, lhs := range expr.LHS {
+				if err := c.compileAssignTarget(lhs, tmpBase+uint16(i), expr.OpPos); err != nil {
+					return err
+				}
+			}
+			if dst != NoReg {
+				c.emit(EncodeABC(OpMove, dst, tmpBase, 0, 0), expr.OpPos)
+			}
+			return nil
+		}
+
 		if len(expr.LHS) != len(expr.RHS) {
 			return c.compileErr(expr.OpPos, "assignment count mismatch: %d = %d", len(expr.LHS), len(expr.RHS))
 		}
@@ -1357,14 +1700,12 @@ func (c *compiler) compileAssignment(expr *ast.AssignmentExpr, dst uint16) error
 			}
 		}
 		for i, lhs := range expr.LHS {
-			if lhs.NodeType != ast.TypeIdentifier {
-				return c.compileErr(lhs.StartPos(), "multi-assignment target must be an identifier")
-			}
-			slot, err := c.declareOrResolveVar(lhs.Identifier().Name, lhs.StartPos())
-			if err != nil {
+			if err := c.compileAssignTarget(lhs, tmpBase+uint16(i), expr.OpPos); err != nil {
 				return err
 			}
-			c.emit(EncodeABC(OpMove, slot, tmpBase+uint16(i), 0, 0), expr.OpPos)
+		}
+		if dst != NoReg {
+			c.emit(EncodeABC(OpMove, dst, tmpBase, 0, 0), expr.OpPos)
 		}
 		return nil
 	}
@@ -1553,33 +1894,52 @@ func compoundAssignOp(op ast.Op) (OpCode, error) {
 	}
 }
 
-func (c *compiler) compileIndexAssign(idxExpr *ast.IndexExpr, op ast.Op, rhs *ast.Node, pos token.LnColPos, dst uint16) error {
+func (c *compiler) compileIndexTarget(idxExpr *ast.IndexExpr, pos token.LnColPos) (uint16, uint16, error) {
 	if idxExpr.Obj == nil || len(idxExpr.Index) == 0 {
-		return c.compileErr(pos, "invalid index assignment target")
+		return 0, 0, c.compileErr(pos, "invalid index assignment target")
 	}
 	containerReg, err := c.allocReg(idxExpr.Obj.Start)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	if err := c.compileIdentifier(idxExpr.Obj, containerReg); err != nil {
-		return err
+		return 0, 0, err
 	}
 	// Traverse intermediate indices to locate final parent container.
 	for i := 0; i < len(idxExpr.Index)-1; i++ {
 		kReg, err := c.allocReg(idxExpr.LBracket[i])
 		if err != nil {
-			return err
+			return 0, 0, err
 		}
 		if err := c.compileExpr(idxExpr.Index[i], kReg); err != nil {
-			return err
+			return 0, 0, err
 		}
 		c.emit(EncodeABC(OpIndexGet, containerReg, containerReg, kReg, 0), idxExpr.LBracket[i])
 	}
 	lastKeyReg, err := c.allocReg(idxExpr.LBracket[len(idxExpr.Index)-1])
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	if err := c.compileExpr(idxExpr.Index[len(idxExpr.Index)-1], lastKeyReg); err != nil {
+		return 0, 0, err
+	}
+	return containerReg, lastKeyReg, nil
+}
+
+func (c *compiler) compileIndexAssignVal(idxExpr *ast.IndexExpr, valReg uint16, pos token.LnColPos) error {
+	saved := c.nextReg
+	containerReg, lastKeyReg, err := c.compileIndexTarget(idxExpr, pos)
+	if err != nil {
+		return err
+	}
+	c.emit(EncodeABC(OpIndexSet, containerReg, lastKeyReg, valReg, 0), pos)
+	c.restoreTemp(saved)
+	return nil
+}
+
+func (c *compiler) compileIndexAssign(idxExpr *ast.IndexExpr, op ast.Op, rhs *ast.Node, pos token.LnColPos, dst uint16) error {
+	containerReg, lastKeyReg, err := c.compileIndexTarget(idxExpr, pos)
+	if err != nil {
 		return err
 	}
 	valReg, err := c.allocReg(pos)
@@ -1966,6 +2326,11 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 		if n > math.MaxUint16 {
 			return c.compileErr(ml.LBrace, "map literal too large: %d", n)
 		}
+		for _, kv := range ml.KeyValeList {
+			if err := c.checkMapKeyLiteral(kv[0]); err != nil {
+				return err
+			}
+		}
 		saved := c.nextReg
 		base, err := c.allocBlockRegs(n*2, ml.LBrace)
 		if err != nil {
@@ -2081,8 +2446,20 @@ func (c *compiler) compileCall(expr *ast.CallExpr, retBase uint16, retCount uint
 			return c.compileErr(expr.NamePos, "fn `%s` expects %d..%d args, got %d",
 				expr.Name, info.minArgs, totalParams, argc)
 		}
-		if retCount > 0x0f {
-			return c.compileErr(expr.NamePos, "fn `%s` return target count exceeds max 15: %d", expr.Name, retCount)
+		var aux uint8
+		var rb uint16
+		if retCount == MultiBufRetCount {
+			aux = MultiBufRetCount
+			rb = NoReg
+		} else {
+			if retCount > 0x0f {
+				return c.compileErr(expr.NamePos, "fn `%s` return target count exceeds max 15: %d", expr.Name, retCount)
+			}
+			aux = retCount
+			rb = retBase
+			if rb == NoReg {
+				rb = 0
+			}
 		}
 		saved := c.nextReg
 		argBase, err := c.allocBlockRegs(totalParams, expr.NamePos)
@@ -2110,121 +2487,315 @@ func (c *compiler) compileCall(expr *ast.CallExpr, retBase uint16, retCount uint
 			}
 			delete(c.compilingDefault, info.decl.Name)
 		}
-		rb := retBase
-		if rb == NoReg {
-			rb = 0
-		}
-		c.emit(EncodeABC(OpCallFn, argBase, info.id, rb, retCount), expr.NamePos)
+		c.emit(EncodeABC(OpCallFn, argBase, info.id, rb, aux), expr.NamePos)
 		c.restoreTemp(saved)
 		return nil
 	}
 
-	fnName := strings.ToLower(expr.Name)
-	if fnName == "exit" {
+	// Built-in exit() with optional registry Check validation (e.g. Arbiter v2 0-arg check).
+	if expr.Name == "exit" {
+		if spec, ok := c.reg.Lookup("exit"); ok {
+			if err := c.validateBuiltinArgs(spec, expr.Name, len(expr.Param), expr.NamePos); err != nil {
+				return err
+			}
+			if spec.Check != nil {
+				if _, err := c.runBuiltinCheck(spec, expr); err != nil {
+					return err
+				}
+			}
+			c.prog.Effects |= spec.Effects
+		}
 		c.emit(EncodeABC(OpExit, 0, 0, 0, 0), expr.NamePos)
 		return nil
 	}
 
-	builtinID, spec, err := c.internBuiltin(fnName, expr.NamePos)
-	if err != nil {
-		// Also try exact case if registry registered case-sensitively.
-		builtinID, spec, err = c.internBuiltin(expr.Name, expr.NamePos)
-		if err != nil {
-			return err
+	// Built-in use("child.p") multi-script reference call.
+	if expr.Name == "use" {
+		spec, registered := c.reg.Lookup("use")
+		if (!registered && c.prog.Profile == ProfilePipelineV1) || (registered && spec.legacyKind == legacyKindV1) {
+			if registered && spec.Check != nil {
+				if _, err := c.runBuiltinCheck(spec, expr); err != nil {
+					return err
+				}
+				c.prog.Effects |= spec.Effects
+			} else {
+				if len(expr.Param) != 1 {
+					return c.compileErr(expr.NamePos, "func %s expects 1 args", expr.Name)
+				}
+				if expr.Param[0] == nil || expr.Param[0].NodeType != ast.TypeStringLiteral {
+					nt := ast.TypeInvalid
+					pos := expr.NamePos
+					if expr.Param[0] != nil {
+						nt = expr.Param[0].NodeType
+						pos = expr.Param[0].StartPos()
+					}
+					return c.compileErr(pos, "param key expects StringLiteral, got %s", nt)
+				}
+			}
+			refName := expr.Param[0].StringLiteral().Val
+			refID, ok := c.registerRefScript(refName, expr.NamePos)
+			if !ok {
+				return c.compileErr(expr.NamePos, "invalid use script reference: %q", refName)
+			}
+			c.emit(EncodeABC(OpCallRef, refID, 0, 0, 0), expr.NamePos)
+			if retBase != NoReg && retCount > 0 && retCount != MultiBufRetCount {
+				c.emit(EncodeABC(OpLoadNil, retBase, 0, 0, 0), expr.NamePos)
+			}
+			return nil
 		}
 	}
 
-	argc := len(expr.Param)
-	if argc > math.MaxUint8 {
-		return c.compileErr(expr.NamePos, "func `%s` has too many args: %d (max %d)", expr.Name, argc, math.MaxUint8)
-	}
-	if argc < int(spec.MinArgs) {
-		return c.compileErr(expr.NamePos, "func `%s` expects at least %d args, got %d", expr.Name, spec.MinArgs, argc)
-	}
-	if spec.MaxArgs != VariadicArgs && argc > int(spec.MaxArgs) {
-		return c.compileErr(expr.NamePos, "func `%s` expects at most %d args, got %d", expr.Name, spec.MaxArgs, argc)
-	}
-
-	saved := c.nextReg
-	argBase, err := c.allocBlockRegs(argc, expr.NamePos)
-	if err != nil {
-		return err
-	}
-	var argNames []string
-	for i, arg := range expr.Param {
-		if arg != nil && arg.NodeType == ast.TypeAssignmentExpr {
-			// Named argument (`f(a=1)`): compile only the value expression into the
-			// argument register without allocating a local variable in caller scope.
-			ae := arg.AssignmentExpr()
-			if ae.Op != ast.EQ || len(ae.LHS) != 1 || len(ae.RHS) != 1 || ae.LHS[0].NodeType != ast.TypeIdentifier {
-				return c.compileErr(ae.OpPos, "invalid named argument in call to `%s`", expr.Name)
-			}
-			if argNames == nil {
-				argNames = make([]string, argc)
-			}
-			argNames[i] = ae.LHS[0].Identifier().Name
-			if err := c.compileExpr(ae.RHS[0], argBase+uint16(i)); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := c.compileExpr(arg, argBase+uint16(i)); err != nil {
-			return err
-		}
-	}
-
-	if len(c.prog.CallSites) > math.MaxUint16 {
-		return c.compileErr(expr.NamePos, "call site limit exceeded")
-	}
-	siteID := uint16(len(c.prog.CallSites))
-	c.prog.CallSites = append(c.prog.CallSites, CallSite{
-		Name:     expr.Name,
-		Pos:      expr.NamePos,
-		RetBase:  retBase,
-		RetCount: retCount,
-		ArgCount: uint8(argc),
-		ArgNames: argNames,
-		RawExpr:  expr,
-	})
-
-	c.emit(EncodeABC(OpCallBuiltin, argBase, builtinID, siteID, uint8(argc)), expr.NamePos)
-	c.restoreTemp(saved)
-	return nil
+	return c.compileBuiltinCall(expr.Name, expr.NamePos, expr, expr.Param, retBase, retCount)
 }
 
 func (c *compiler) compileQualifiedCall(expr *ast.QualifiedCallExpr, retBase uint16, retCount uint8) error {
 	c.markWave1()
 	fullName := expr.Namespace + "." + expr.Name
-	builtinID, spec, err := c.internBuiltin(strings.ToLower(fullName), expr.NamePos)
+	rawExpr := &ast.CallExpr{
+		Name:    fullName,
+		NamePos: expr.NamePos,
+		Param:   expr.Param,
+		LParen:  expr.LParen,
+		RParen:  expr.RParen,
+	}
+	return c.compileBuiltinCall(fullName, expr.NamePos, rawExpr, expr.Param, retBase, retCount)
+}
+
+func (c *compiler) validateBuiltinArgs(spec *FunctionSpec, name string, argc int, pos token.LnColPos) error {
+	if argc > math.MaxUint8 {
+		return c.compileErr(pos, "func `%s` has too many args: %d (max %d)", name, argc, math.MaxUint8)
+	}
+	if argc < int(spec.MinArgs) {
+		return c.compileErr(pos, "func `%s` expects at least %d args, got %d", name, spec.MinArgs, argc)
+	}
+	if spec.MaxArgs != VariadicArgs && argc > int(spec.MaxArgs) {
+		return c.compileErr(pos, "func `%s` expects at most %d args, got %d", name, spec.MaxArgs, argc)
+	}
+	return nil
+}
+
+func (c *compiler) runBuiltinCheck(spec *FunctionSpec, expr *ast.CallExpr) (any, error) {
+	savedPos := c.curCallPos
+	c.curCallPos = expr.NamePos
+	constData, err := spec.Check(c.compileCtx, expr)
+	c.curCallPos = savedPos
 	if err != nil {
-		builtinID, spec, err = c.internBuiltin(fullName, expr.NamePos)
+		var plErr *errchain.PlError
+		if errors.As(err, &plErr) {
+			return nil, plErr
+		}
+		return nil, c.compileErr(expr.NamePos, "%s", err.Error())
+	}
+	return constData, nil
+}
+
+func (c *compiler) checkMapKeyLiteral(key *ast.Node) error {
+	if key == nil {
+		return nil
+	}
+	switch key.NodeType {
+	case ast.TypeFloatLiteral, ast.TypeIntegerLiteral,
+		ast.TypeBoolLiteral, ast.TypeNilLiteral,
+		ast.TypeListLiteral, ast.TypeMapLiteral:
+		return c.compileErr(key.StartPos(), "map key expect string")
+	}
+	return nil
+}
+
+// checkRawNodes recursively validates and runs compile-time Check hooks on
+// nested call expressions inside arguments of a RawInvoke builtin call.
+func (c *compiler) checkRawNodes(nodes []*ast.Node) error {
+	for _, n := range nodes {
+		if err := c.checkRawNode(n); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *compiler) checkRawNode(node *ast.Node) error {
+	if node == nil {
+		return nil
+	}
+	switch node.NodeType {
+	case ast.TypeCallExpr:
+		ce := node.CallExpr()
+		if ce.Name == "exit" {
+			if spec, ok := c.reg.Lookup("exit"); ok && spec.Check != nil {
+				_, err := c.runBuiltinCheck(spec, ce)
+				return err
+			}
+			return nil
+		}
+		if info, isUserFn := c.userFns[ce.Name]; isUserFn {
+			argc := len(ce.Param)
+			if argc < info.minArgs || argc > len(info.decl.Params) {
+				return c.compileErr(ce.NamePos, "fn `%s` expects %d..%d args, got %d",
+					ce.Name, info.minArgs, len(info.decl.Params), argc)
+			}
+			return c.checkRawNodes(ce.Param)
+		}
+		_, spec, err := c.internBuiltin(ce.Name, ce.NamePos)
+		if err != nil {
+			return err
+		}
+		if err := c.validateBuiltinArgs(spec, ce.Name, len(ce.Param), ce.NamePos); err != nil {
+			return err
+		}
+		if err := c.checkRawNodes(ce.Param); err != nil {
+			var plErr *errchain.PlError
+			if errors.As(err, &plErr) {
+				return plErr.Copy().ChainAppend(c.prog.Name, ce.NamePos)
+			}
+			return err
+		}
+		if spec.Check != nil {
+			if _, err := c.runBuiltinCheck(spec, ce); err != nil {
+				return err
+			}
+		}
+		return nil
+	case ast.TypeQualifiedCallExpr:
+		c.markWave1()
+		qce := node.QualifiedCallExpr()
+		fullName := qce.Namespace + "." + qce.Name
+		_, spec, err := c.internBuiltin(fullName, qce.NamePos)
+		if err != nil {
+			return err
+		}
+		if err := c.validateBuiltinArgs(spec, fullName, len(qce.Param), qce.NamePos); err != nil {
+			return err
+		}
+		if err := c.checkRawNodes(qce.Param); err != nil {
+			return err
+		}
+		if spec.Check != nil {
+			rawExpr := &ast.CallExpr{Name: fullName, NamePos: qce.NamePos, Param: qce.Param, LParen: qce.LParen, RParen: qce.RParen}
+			if _, err := c.runBuiltinCheck(spec, rawExpr); err != nil {
+				return err
+			}
+		}
+		return nil
+	case ast.TypeListLiteral:
+		return c.checkRawNodes(node.ListLiteral().List)
+	case ast.TypeMapLiteral:
+		for _, kv := range node.MapLiteral().KeyValeList {
+			if err := c.checkMapKeyLiteral(kv[0]); err != nil {
+				return err
+			}
+			if err := c.checkRawNode(kv[0]); err != nil {
+				return err
+			}
+			if err := c.checkRawNode(kv[1]); err != nil {
+				return err
+			}
+		}
+	case ast.TypeParenExpr:
+		return c.checkRawNode(node.ParenExpr().Param)
+	case ast.TypeAttrExpr:
+		ae := node.AttrExpr()
+		return c.checkRawNodes([]*ast.Node{ae.Obj, ae.Attr})
+	case ast.TypeIndexExpr:
+		return c.checkRawNodes(node.IndexExpr().Index)
+	case ast.TypeSubscriptExpr:
+		se := node.SubscriptExpr()
+		return c.checkRawNodes([]*ast.Node{se.Obj, se.Index})
+	case ast.TypeInExpr:
+		ie := node.InExpr()
+		return c.checkRawNodes([]*ast.Node{ie.RHS, ie.LHS})
+	case ast.TypeArithmeticExpr:
+		ae := node.ArithmeticExpr()
+		return c.checkRawNodes([]*ast.Node{ae.LHS, ae.RHS})
+	case ast.TypeConditionalExpr:
+		ce := node.ConditionalExpr()
+		return c.checkRawNodes([]*ast.Node{ce.LHS, ce.RHS})
+	case ast.TypeNullCoalesceExpr:
+		nc := node.NullCoalesceExpr()
+		return c.checkRawNodes([]*ast.Node{nc.LHS, nc.RHS})
+	case ast.TypeUnaryExpr:
+		return c.checkRawNode(node.UnaryExpr().RHS)
+	case ast.TypeAssignmentExpr:
+		ae := node.AssignmentExpr()
+		if err := c.checkRawNodes(ae.LHS); err != nil {
+			return err
+		}
+		return c.checkRawNodes(ae.RHS)
+	case ast.TypeSliceExpr:
+		se := node.SliceExpr()
+		return c.checkRawNodes([]*ast.Node{se.Obj, se.Start, se.End, se.Step})
+	}
+	return nil
+}
+
+func (c *compiler) compileBuiltinCall(name string, pos token.LnColPos, rawExpr *ast.CallExpr, params []*ast.Node, retBase uint16, retCount uint8) error {
+	// Strict case-sensitive lookup matching legacy runtime & runtimev2.
+	builtinID, spec, err := c.internBuiltin(name, pos)
+	if err != nil {
+		return err
+	}
+
+	argc := len(params)
+	if err := c.validateBuiltinArgs(spec, name, argc, pos); err != nil {
+		return err
+	}
+
+	// RawInvoke path (no eager argument evaluation): supports legacy v1/v2 bridge,
+	// ArgEvalIdentRef, ArgEvalLazy, ArgEvalCatchErr, AttrExpr paths, named-arg side-effects.
+	if spec.RawInvoke != nil {
+		if err := c.checkRawNodes(params); err != nil {
+			var plErr *errchain.PlError
+			if errors.As(err, &plErr) {
+				return plErr.Copy().ChainAppend(c.prog.Name, pos)
+			}
+			return err
+		}
+		var constData any
+		if spec.Check != nil {
+			constData, err = c.runBuiltinCheck(spec, rawExpr)
+			if err != nil {
+				return err
+			}
+		}
+		if len(c.prog.CallSites) > math.MaxUint16 {
+			return c.compileErr(pos, "call site limit exceeded")
+		}
+		siteID := uint16(len(c.prog.CallSites))
+		c.prog.CallSites = append(c.prog.CallSites, CallSite{
+			Name:      name,
+			Pos:       pos,
+			RetBase:   retBase,
+			RetCount:  retCount,
+			ArgCount:  uint8(argc),
+			RawExpr:   rawExpr,
+			ConstData: constData,
+		})
+		c.hasRawBuiltins = true
+		c.emit(EncodeABC(OpCallRawBuiltin, 0, builtinID, siteID, 0), pos)
+		return nil
+	}
+
+	// Tier 1 eager Invoke path.
+	var constData any
+	if spec.Check != nil {
+		constData, err = c.runBuiltinCheck(spec, rawExpr)
 		if err != nil {
 			return err
 		}
 	}
 
-	argc := len(expr.Param)
-	if argc > math.MaxUint8 {
-		return c.compileErr(expr.NamePos, "func `%s` has too many args: %d (max %d)", fullName, argc, math.MaxUint8)
-	}
-	if argc < int(spec.MinArgs) {
-		return c.compileErr(expr.NamePos, "func `%s` expects at least %d args, got %d", fullName, spec.MinArgs, argc)
-	}
-	if spec.MaxArgs != VariadicArgs && argc > int(spec.MaxArgs) {
-		return c.compileErr(expr.NamePos, "func `%s` expects at most %d args, got %d", fullName, spec.MaxArgs, argc)
-	}
-
 	saved := c.nextReg
-	argBase, err := c.allocBlockRegs(argc, expr.NamePos)
+	argBase, err := c.allocBlockRegs(argc, pos)
 	if err != nil {
 		return err
 	}
 	var argNames []string
-	for i, arg := range expr.Param {
+	for i, arg := range params {
 		if arg != nil && arg.NodeType == ast.TypeAssignmentExpr {
+			// Named argument (`f(a=1)`): compile only the value expression into the
+			// argument register without allocating a local variable in caller scope.
 			ae := arg.AssignmentExpr()
 			if ae.Op != ast.EQ || len(ae.LHS) != 1 || len(ae.RHS) != 1 || ae.LHS[0].NodeType != ast.TypeIdentifier {
-				return c.compileErr(ae.OpPos, "invalid named argument in call to `%s`", fullName)
+				return c.compileErr(ae.OpPos, "invalid named argument in call to `%s`", name)
 			}
 			if argNames == nil {
 				argNames = make([]string, argc)
@@ -2241,19 +2812,21 @@ func (c *compiler) compileQualifiedCall(expr *ast.QualifiedCallExpr, retBase uin
 	}
 
 	if len(c.prog.CallSites) > math.MaxUint16 {
-		return c.compileErr(expr.NamePos, "call site limit exceeded")
+		return c.compileErr(pos, "call site limit exceeded")
 	}
 	siteID := uint16(len(c.prog.CallSites))
 	c.prog.CallSites = append(c.prog.CallSites, CallSite{
-		Name:     fullName,
-		Pos:      expr.NamePos,
-		RetBase:  retBase,
-		RetCount: retCount,
-		ArgCount: uint8(argc),
-		ArgNames: argNames,
+		Name:      name,
+		Pos:       pos,
+		RetBase:   retBase,
+		RetCount:  retCount,
+		ArgCount:  uint8(argc),
+		ArgNames:  argNames,
+		RawExpr:   rawExpr,
+		ConstData: constData,
 	})
 
-	c.emit(EncodeABC(OpCallBuiltin, argBase, builtinID, siteID, uint8(argc)), expr.NamePos)
+	c.emit(EncodeABC(OpCallBuiltin, argBase, builtinID, siteID, uint8(argc)), pos)
 	c.restoreTemp(saved)
 	return nil
 }

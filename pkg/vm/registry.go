@@ -7,6 +7,10 @@ package vm
 
 import (
 	"fmt"
+
+	"github.com/GuanceCloud/platypus/pkg/ast"
+	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
+	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 )
 
 // EffectFlags declares static side-effect classes for a builtin or compiled Program.
@@ -42,6 +46,18 @@ const (
 // directly into dst (len == expected returns).
 type BuiltinFunc func(vm *VM, site *CallSite, args []Value, dst []Value) (int, error)
 
+// RawBuiltinFunc is invoked via OpCallRawBuiltin without eager argument evaluation,
+// allowing exact support for ArgEvalIdentRef, ArgEvalLazy, ArgEvalCatchErr,
+// AttrExpr/IndexExpr path args, named-arg assignment side-effects, and legacy
+// runtime.FuncCall / runtimev2.FnCall bridging.
+type RawBuiltinFunc func(vm *VM, site *CallSite) (int, error)
+
+const (
+	legacyKindNone uint8 = iota
+	legacyKindV1
+	legacyKindV2
+)
+
 // FunctionSpec describes a registered builtin in an immutable FunctionRegistry.
 type FunctionSpec struct {
 	Name      string
@@ -50,7 +66,14 @@ type FunctionSpec struct {
 	MaxArgs   uint8 // 0xff = variadic
 	Effects   EffectFlags
 	ArgModes  []ArgEvalMode
+	Check     func(ctx *CompileContext, expr *ast.CallExpr) (constData any, err error)
 	Invoke    BuiltinFunc
+	RawInvoke RawBuiltinFunc
+
+	legacyKind    uint8
+	legacyV1Call  runtime.FuncCall
+	legacyV2Call  runtimev2.FnCall
+	legacyV2Check runtimev2.FnCall
 }
 
 const VariadicArgs uint8 = 0xff
@@ -85,8 +108,8 @@ func (b *RegistryBuilder) Register(spec *FunctionSpec) error {
 	if spec == nil || spec.Name == "" {
 		return fmt.Errorf("invalid builtin spec")
 	}
-	if spec.Invoke == nil {
-		return fmt.Errorf("builtin %q has nil Invoke", spec.FullName())
+	if spec.Invoke == nil && spec.RawInvoke == nil {
+		return fmt.Errorf("builtin %q has nil Invoke and RawInvoke", spec.FullName())
 	}
 	full := spec.FullName()
 	if _, exists := b.specs[full]; !exists {

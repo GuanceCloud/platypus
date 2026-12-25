@@ -83,3 +83,28 @@ func TestParameterValidation(t *testing.T) {
 	require.Equal(t, call.Param, call.ParamNormalized)
 	require.Nil(t, CheckPassParam(task, call, []*Param{{Name: "x"}, {Name: "y"}}))
 }
+
+func TestGetParamClearsRegistersForVoidFn(t *testing.T) {
+	params := []*Param{{Name: "k", Typs: []ast.DType{ast.String}}}
+	call := &ast.CallExpr{
+		Name:  "void_with_arg",
+		Param: []*ast.Node{ast.WrapStringLiteral(&ast.StringLiteral{Val: "abc"})},
+	}
+	task := NewTask("void_arg.p", map[string]*Fn{
+		"void_with_arg": {
+			Call: func(ctx *Task, expr *ast.CallExpr) *errchain.PlError {
+				got, err := GetParamString(ctx, expr, params, 0)
+				if err != nil {
+					return err
+				}
+				require.Equal(t, "abc", got)
+				return nil
+			},
+		},
+	})
+	require.Nil(t, CheckPassParam(task, call, params))
+	require.Nil(t, RunExpr(task, ast.WrapCallExpr(call)))
+	require.Zero(t, task.Regs.Count())
+	_, err := task.Regs.GetRet()
+	require.ErrorContains(t, err, "no return value")
+}

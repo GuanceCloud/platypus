@@ -15,6 +15,7 @@ import (
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
+	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 	"github.com/GuanceCloud/platypus/pkg/token"
 )
@@ -25,6 +26,8 @@ const (
 	maxPooledFrames     = 64
 	maxPooledIters      = 16
 	maxPooledIterKeys   = 256
+	maxPooledMultiBuf   = 64
+	maxPooledRefProgs   = 32
 	runeErrorStr        = string(utf8.RuneError)
 )
 
@@ -44,12 +47,23 @@ type SlotInput interface {
 
 // ExecOptions provides per-execution host bindings and sandbox budgets.
 type ExecOptions struct {
-	Input        runtime.Input
-	SlotInput    SlotInput // optional zero-boxing fast path; also auto-detected if Input implements SlotInput
-	Signal       runtime.Signal
-	Fuel         int64 // <= 0 means unlimited
-	MaxCallDepth int   // <= 0 defaults to 64
-	Private      map[string]any
+	Input         runtime.Input
+	SlotInput     SlotInput // optional zero-boxing fast path; also auto-detected if Input implements SlotInput
+	HostPoint     any       // optional direct host point (e.g. ptinput.PlInputPt / *ptinput.PointView)
+	Signal        runtime.Signal
+	SignalV2      runtimev2.Signal
+	Fuel          int64 // <= 0 means unlimited
+	MaxCallDepth  int   // <= 0 defaults to 64
+	Private       map[string]any
+	PrivateV2     map[runtimev2.TaskP]any
+	LegacyV1Funcs map[string]runtime.FuncCall
+	LegacyV2Funcs map[string]*runtimev2.Fn
+}
+
+type dynLocalEntry struct {
+	val     Value
+	startPC uint32
+	endPC   uint32
 }
 
 type iterState struct {
@@ -92,16 +106,35 @@ type VM struct {
 	frames  []CallFrame
 	iters   []iterState
 
-	prog         *Program
-	input        runtime.Input
-	slotInput    SlotInput
-	signal       runtime.Signal
-	private      map[string]any
-	fuel         int64
-	fuelEnabled  bool
-	maxCallDepth int
-	exited       bool
-	dirty        bool
+	prog          *Program
+	input         runtime.Input
+	slotInput     SlotInput
+	hostPoint     any
+	signal        runtime.Signal
+	signalV2      runtimev2.Signal
+	private       map[string]any
+	privateV2     map[runtimev2.TaskP]any
+	legacyV1Funcs map[string]runtime.FuncCall
+	legacyV2Funcs map[string]*runtimev2.Fn
+	fuel          int64
+	fuelEnabled   bool
+	maxCallDepth  int
+	exited        bool
+	frameExited   bool
+	dirty         bool
+
+	refProgs     []*Program
+	dynLocals    []map[string]dynLocalEntry
+	hasDynLocals bool
+
+	multiBuf     []Value
+	multiMarks   []int
+	multiScratch [16]Value
+
+	bridgeV1     *runtime.Task
+	bridgeV1Busy bool
+	bridgeV2     *runtimev2.Task
+	bridgeV2Busy bool
 }
 
 var vmPool = sync.Pool{
@@ -145,6 +178,30 @@ func (v *VM) Private(key string) (any, bool) {
 	return val, ok
 }
 
+// PrivateV2 returns a zero-copy Arbiter v2 private context value.
+func (v *VM) PrivateV2(key runtimev2.TaskP) (any, bool) {
+	if v.privateV2 == nil {
+		return nil, false
+	}
+	val, ok := v.privateV2[key]
+	return val, ok
+}
+
+// HostPoint returns the direct host point binding from ExecOptions.HostPoint.
+func (v *VM) HostPoint() any {
+	return v.hostPoint
+}
+
+// ObjectStore returns a pointer to the VM's container ObjectStore.
+func (v *VM) ObjectStore() *ObjectStore {
+	return &v.Objects
+}
+
+// Program returns the currently executing Program (the child Program while inside use()).
+func (v *VM) Program() *Program {
+	return v.prog
+}
+
 // Input returns the current runtime.Input host binding.
 func (v *VM) Input() runtime.Input {
 	return v.input
@@ -155,9 +212,579 @@ func (v *VM) SlotInput() SlotInput {
 	return v.slotInput
 }
 
-// SetExit requests early script termination (equivalent to exit()).
+// Signal returns the current Pipeline v1 cancellation signal, if any.
+func (v *VM) Signal() runtime.Signal {
+	return v.signal
+}
+
+// SignalV2 returns the current Arbiter v2 cancellation signal, if any.
+func (v *VM) SignalV2() runtimev2.Signal {
+	return v.signalV2
+}
+
+// SetExit requests early termination of the entire VM execution.
 func (v *VM) SetExit() {
 	v.exited = true
+}
+
+// SetExited requests early termination of the entire VM execution.
+func (v *VM) SetExited() {
+	v.exited = true
+}
+
+// FrameExit exits only the current script (or use() child script) frame.
+// When called inside a use("child.p") frame, the parent script continues running.
+func (v *VM) FrameExit() {
+	v.frameExited = true
+}
+
+func (v *VM) signalTriggered() bool {
+	return (v.signal != nil && v.signal.ExitSignal()) ||
+		(v.signalV2 != nil && v.signalV2.ExitSignal())
+}
+
+func (v *VM) effectiveSignal() runtime.Signal {
+	if v.signal != nil {
+		return v.signal
+	}
+	return v.signalV2
+}
+
+func (v *VM) effectiveSignalV2() runtimev2.Signal {
+	if v.signalV2 != nil {
+		return v.signalV2
+	}
+	return v.signal
+}
+
+func (v *VM) bridgeV1Input() runtime.Input {
+	if v.input != nil {
+		return v.input
+	}
+	if in, ok := v.hostPoint.(runtime.Input); ok && in != nil {
+		return in
+	}
+	if v.slotInput != nil {
+		return &slotInputBridge{vm: v}
+	}
+	return emptyRuntimeInput{}
+}
+
+func (v *VM) acquireBridgeV1() (*runtime.Task, bool) {
+	if !v.bridgeV1Busy {
+		if v.bridgeV1 == nil {
+			v.bridgeV1 = runtime.GetContext()
+		}
+		v.bridgeV1Busy = true
+		return v.bridgeV1, false
+	}
+	return runtime.GetContext(), true
+}
+
+func (v *VM) releaseBridgeV1(task *runtime.Task, isTemp bool) {
+	if isTemp {
+		runtime.PutContext(task)
+		return
+	}
+	v.bridgeV1Busy = false
+}
+
+func (v *VM) acquireBridgeV2() (*runtimev2.Task, bool) {
+	if !v.bridgeV2Busy {
+		if v.bridgeV2 == nil {
+			v.bridgeV2 = runtimev2.GetTask("", nil)
+		}
+		v.bridgeV2Busy = true
+		return v.bridgeV2, false
+	}
+	return runtimev2.GetTask("", nil), true
+}
+
+func (v *VM) releaseBridgeV2(task *runtimev2.Task, isTemp bool) {
+	if isTemp {
+		runtimev2.PutTask(task)
+		return
+	}
+	v.bridgeV2Busy = false
+}
+
+func (v *VM) normalizeKeyName(name string) string {
+	if v.prog != nil && v.prog.Profile == ProfilePipelineV1 && name == "_" {
+		return "message"
+	}
+	return name
+}
+
+func findActiveLocalSlot(proto *FunctionProto, curPC uint32, name string) (uint16, bool) {
+	var bestSlot uint16
+	bestDepth := -1
+	for i := range proto.Locals {
+		desc := &proto.Locals[i]
+		if desc.Name == name && desc.StartPC <= curPC && curPC < desc.EndPC {
+			if int(desc.Depth) >= bestDepth {
+				bestDepth = int(desc.Depth)
+				bestSlot = desc.Slot
+			}
+		}
+	}
+	return bestSlot, bestDepth >= 0
+}
+
+func innermostScopeRange(prog *Program, proto *FunctionProto, curPC uint32) (uint32, uint32) {
+	var bestStart uint32
+	bestEnd := uint32(len(prog.Code))
+	bestDepth := -1
+	for i := range proto.Scopes {
+		sc := &proto.Scopes[i]
+		if sc.StartPC <= curPC && curPC < sc.EndPC {
+			if int(sc.Depth) >= bestDepth {
+				bestDepth = int(sc.Depth)
+				bestStart = sc.StartPC
+				bestEnd = sc.EndPC
+			}
+		}
+	}
+	return bestStart, bestEnd
+}
+
+func (v *VM) getDynLocal(frameIdx int, name string, curPC uint32) (Value, bool) {
+	if !v.hasDynLocals || frameIdx < 0 || frameIdx >= len(v.dynLocals) {
+		return Value{}, false
+	}
+	m := v.dynLocals[frameIdx]
+	if m == nil {
+		return Value{}, false
+	}
+	entry, ok := m[name]
+	if !ok || curPC < entry.startPC || curPC >= entry.endPC || entry.val.Kind == KindUnbound {
+		return Value{}, false
+	}
+	return entry.val, true
+}
+
+func (v *VM) clearDynLocalsForFrame(frameIdx int) {
+	if !v.hasDynLocals || frameIdx < 0 || frameIdx >= len(v.dynLocals) {
+		return
+	}
+	if m := v.dynLocals[frameIdx]; m != nil {
+		for k := range m {
+			delete(m, k)
+		}
+	}
+}
+
+// GetLocal looks up name in active lexical scopes of the current frame
+// (innermost to outermost), honoring Pipeline v1 '_' -> "message" aliasing.
+func (v *VM) GetLocal(name string) (Value, bool) {
+	if v.prog == nil || len(v.frames) == 0 {
+		return Value{}, false
+	}
+	name = v.normalizeKeyName(name)
+	frameIdx := len(v.frames) - 1
+	frame := &v.frames[frameIdx]
+	proto := &v.prog.Functions[frame.FnID]
+	if slot, ok := findActiveLocalSlot(proto, frame.PC, name); ok {
+		idx := int(frame.Base) + int(slot)
+		if idx < len(v.regs) && v.regs[idx].Kind != KindUnbound {
+			return v.regs[idx], true
+		}
+	}
+	return v.getDynLocal(frameIdx, name, frame.PC)
+}
+
+// SetLocal assigns val to name in the active frame, honoring Stack.Set
+// outer-scope mutation when name is already declared in an enclosing scope.
+func (v *VM) SetLocal(name string, val Value) {
+	if v.prog == nil || len(v.frames) == 0 {
+		return
+	}
+	name = v.normalizeKeyName(name)
+	frameIdx := len(v.frames) - 1
+	frame := &v.frames[frameIdx]
+	proto := &v.prog.Functions[frame.FnID]
+	if slot, ok := findActiveLocalSlot(proto, frame.PC, name); ok {
+		idx := int(frame.Base) + int(slot)
+		if idx < len(v.regs) {
+			v.regs[idx] = val
+			return
+		}
+	}
+	for len(v.dynLocals) <= frameIdx {
+		v.dynLocals = append(v.dynLocals, nil)
+	}
+	m := v.dynLocals[frameIdx]
+	if m == nil {
+		m = make(map[string]dynLocalEntry, 4)
+		v.dynLocals[frameIdx] = m
+	}
+	if prev, ok := m[name]; ok && prev.startPC <= frame.PC && frame.PC < prev.endPC {
+		prev.val = val
+		m[name] = prev
+	} else {
+		startPC, endPC := innermostScopeRange(v.prog, proto, frame.PC)
+		m[name] = dynLocalEntry{val: val, startPC: startPC, endPC: endPC}
+	}
+	v.hasDynLocals = true
+}
+
+// ResolveKey walks active lexical scopes of the current frame innermost to
+// outermost (mapping '_' -> "message" in Pipeline v1), then falls back to
+// SlotInput / Input.
+func (v *VM) ResolveKey(name string) (Value, bool) {
+	if v.prog == nil {
+		return Value{}, false
+	}
+	name = v.normalizeKeyName(name)
+	if val, ok := v.GetLocal(name); ok {
+		return val, true
+	}
+	if v.slotInput != nil {
+		targetProg := v.prog
+		if len(v.refProgs) > 0 {
+			targetProg = v.refProgs[0]
+		}
+		if slot, ok := targetProg.KeyIndex(name); ok {
+			if sv, found := v.slotInput.GetSlot(slot); found {
+				return sv, true
+			}
+		}
+	}
+	if v.input != nil {
+		if raw, dt, err := v.input.Get(name); err == nil {
+			return v.Objects.FromAny(raw, dt), true
+		}
+	}
+	return Value{}, false
+}
+
+func (v *VM) rangeActiveLocals(fn func(name string, val Value)) {
+	if v.prog == nil || len(v.frames) == 0 {
+		return
+	}
+	frameIdx := len(v.frames) - 1
+	frame := &v.frames[frameIdx]
+	curPC := frame.PC
+	proto := &v.prog.Functions[frame.FnID]
+
+	var seen map[string]struct{}
+	if len(proto.Locals) > 0 {
+		// Walk backwards so inner scopes override outer scopes if shadowed (e.g. for k,v).
+		for i := len(proto.Locals) - 1; i >= 0; i-- {
+			desc := &proto.Locals[i]
+			if desc.StartPC > curPC || curPC >= desc.EndPC {
+				continue
+			}
+			idx := int(frame.Base) + int(desc.Slot)
+			if idx >= len(v.regs) || v.regs[idx].Kind == KindUnbound {
+				continue
+			}
+			if seen != nil {
+				if _, dup := seen[desc.Name]; dup {
+					continue
+				}
+			}
+			if seen == nil && (i > 0 || v.hasDynLocals) {
+				seen = make(map[string]struct{}, 8)
+			}
+			if seen != nil {
+				seen[desc.Name] = struct{}{}
+			}
+			fn(desc.Name, v.regs[idx])
+		}
+	}
+	if v.hasDynLocals && frameIdx < len(v.dynLocals) {
+		for k, entry := range v.dynLocals[frameIdx] {
+			if curPC < entry.startPC || curPC >= entry.endPC || entry.val.Kind == KindUnbound {
+				continue
+			}
+			if seen != nil {
+				if _, dup := seen[k]; dup {
+					continue
+				}
+			}
+			fn(k, entry.val)
+		}
+	}
+}
+
+// SetCallResult writes val into result slot idx for a RawBuiltinFunc call site.
+func (v *VM) SetCallResult(site *CallSite, idx int, val Value) bool {
+	if site == nil || idx < 0 || len(v.frames) == 0 {
+		return false
+	}
+	if site.RetCount == MultiBufRetCount {
+		v.multiBuf = append(v.multiBuf, val)
+		return true
+	}
+	if site.RetBase == NoReg || idx >= int(site.RetCount) {
+		return false
+	}
+	frame := &v.frames[len(v.frames)-1]
+	dstIdx := int(frame.Base) + int(site.RetBase) + idx
+	if dstIdx >= len(v.regs) {
+		return false
+	}
+	v.regs[dstIdx] = val
+	return true
+}
+
+// WriteCallResults writes all return values for a RawBuiltinFunc call site
+// into either the caller's register window or the dynamic multi-return buffer.
+func (v *VM) WriteCallResults(site *CallSite, vals []Value) int {
+	if site == nil || len(vals) == 0 || len(v.frames) == 0 {
+		return len(vals)
+	}
+	if site.RetCount == MultiBufRetCount {
+		v.multiBuf = append(v.multiBuf, vals...)
+		return len(vals)
+	}
+	if site.RetBase == NoReg || site.RetCount == 0 {
+		return len(vals)
+	}
+	frame := &v.frames[len(v.frames)-1]
+	base := int(frame.Base) + int(site.RetBase)
+	limit := int(site.RetCount)
+	if len(vals) < limit {
+		limit = len(vals)
+	}
+	if base+limit <= len(v.regs) {
+		copy(v.regs[base:base+limit], vals[:limit])
+	}
+	return len(vals)
+}
+
+// CallRef invokes a linked child script (from Program.RefIndex / Program.Refs)
+// in an isolated FrameFlagRefRun activation frame while sharing Input,
+// SlotInput, HostPoint, Private, PrivateV2, Signal, and SignalV2.
+func (v *VM) CallRef(name string) error {
+	if v.prog == nil {
+		return fmt.Errorf("script %s not found", name)
+	}
+	refID, ok := v.prog.RefIndex[name]
+	if !ok || int(refID) >= len(v.prog.Refs) || v.prog.Refs[refID] == nil {
+		return fmt.Errorf("script %s not found", name)
+	}
+	childProg := v.prog.Refs[refID]
+	if len(childProg.Code) == 0 || len(childProg.Functions) == 0 {
+		return nil
+	}
+	savedDepth := len(v.frames)
+	var callerPC uint32
+	if savedDepth > 0 {
+		callerPC = v.frames[savedDepth-1].PC
+	}
+	if err := v.pushRefFrame(childProg, callerPC, callerPC); err != nil {
+		return err
+	}
+	err := v.runLoop(savedDepth)
+	if err != nil {
+		var plErr *errchain.PlError
+		if errors.As(err, &plErr) && savedDepth > 0 && v.prog != nil {
+			return plErr.Copy().ChainAppend(v.prog.Name, v.posAt(callerPC))
+		}
+		return err
+	}
+	return nil
+}
+
+func (v *VM) pushRefFrame(childProg *Program, curPC uint32, saveCallerPC uint32) error {
+	if len(v.frames) >= v.maxCallDepth {
+		return v.runErr(curPC, ErrCallDepthExceeded.Error())
+	}
+	if v.fuelEnabled {
+		v.fuel--
+		if v.fuel < 0 {
+			return v.runErr(curPC, ErrFuelExhausted.Error())
+		}
+	}
+	entry := childProg.Functions[0]
+	var childBase uint32
+	var calleeIterBase uint32
+	if len(v.frames) > 0 {
+		callerIdx := len(v.frames) - 1
+		caller := &v.frames[callerIdx]
+		caller.PC = saveCallerPC
+		callerProto := v.prog.Functions[caller.FnID]
+		childBase = caller.Base + uint32(callerProto.MaxRegs)
+		if uint32(v.regHigh) > childBase {
+			childBase = uint32(v.regHigh)
+		}
+		calleeIterBase = uint32(caller.IterBase) + uint32(callerProto.NumIters)
+	}
+	if calleeIterBase+uint32(entry.NumIters) > math.MaxUint16 {
+		return v.runErr(curPC, "vm iterator stack overflow")
+	}
+
+	savedHigh := uint32(v.regHigh)
+	v.ensureRegs(int(childBase) + int(entry.MaxRegs) + 1)
+	if entry.NumIters > 0 {
+		v.ensureIters(int(calleeIterBase) + int(entry.NumIters))
+	}
+
+	v.refProgs = append(v.refProgs, v.prog)
+	v.prog = childProg
+	v.Objects.ConstLists = childProg.ConstLists
+
+	v.frames = append(v.frames, CallFrame{
+		FnID:      0,
+		PC:        entry.StartPC,
+		Base:      childBase,
+		RetBase:   0,
+		SavedHigh: savedHigh,
+		IterBase:  uint16(calleeIterBase),
+		RetCount:  0,
+		Flags:     FrameFlagRefRun,
+	})
+	return nil
+}
+
+func (v *VM) popSingleFrame(frameIdx int, preserveRet bool) {
+	callee := v.frames[frameIdx]
+	calleeProto := v.prog.Functions[callee.FnID]
+	regs := v.regs
+
+	clearStart := int(callee.Base)
+	clearEnd := clearStart + int(calleeProto.MaxRegs)
+	if v.regHigh > int(callee.SavedHigh) && v.regHigh > clearEnd {
+		clearEnd = v.regHigh
+	}
+	if clearEnd > len(regs) {
+		clearEnd = len(regs)
+	}
+
+	retStart := int(callee.RetBase)
+	retEnd := retStart + int(callee.RetCount)
+	if !preserveRet || callee.RetCount == 0 || retEnd <= clearStart || retStart >= clearEnd {
+		for i := clearStart; i < clearEnd; i++ {
+			regs[i] = Value{}
+		}
+	} else {
+		for i := clearStart; i < retStart; i++ {
+			regs[i] = Value{}
+		}
+		for i := retEnd; i < clearEnd; i++ {
+			regs[i] = Value{}
+		}
+	}
+
+	if calleeProto.NumIters > 0 {
+		iterStart := int(callee.IterBase)
+		iterEnd := iterStart + int(calleeProto.NumIters)
+		if iterEnd > len(v.iters) {
+			iterEnd = len(v.iters)
+		}
+		for i := iterStart; i < iterEnd; i++ {
+			v.iters[i].reset()
+		}
+	}
+
+	if v.hasDynLocals {
+		v.clearDynLocalsForFrame(frameIdx)
+	}
+
+	if int(callee.SavedHigh) < v.regHigh {
+		v.regHigh = int(callee.SavedHigh)
+	}
+	if preserveRet && callee.RetCount > 0 && retEnd > v.regHigh {
+		v.regHigh = retEnd
+	}
+
+	v.frames = v.frames[:frameIdx]
+	if callee.Flags&FrameFlagRefRun != 0 && len(v.refProgs) > 0 {
+		last := len(v.refProgs) - 1
+		v.prog = v.refProgs[last]
+		v.refProgs[last] = nil
+		v.refProgs = v.refProgs[:last]
+		if v.prog != nil {
+			v.Objects.ConstLists = v.prog.ConstLists
+		}
+	}
+}
+
+// handleFrameExit unwinds up to the innermost FrameFlagRefRun boundary at >= minDepth.
+// It returns true if runLoopInner(minDepth) should terminate immediately, or false
+// if execution should continue in the parent script frame.
+func (v *VM) handleFrameExit(minDepth int) bool {
+	refIdx := -1
+	for i := len(v.frames) - 1; i >= minDepth; i-- {
+		if v.frames[i].Flags&FrameFlagRefRun != 0 {
+			refIdx = i
+			break
+		}
+	}
+	if refIdx < 0 {
+		v.exited = true
+		return true
+	}
+	for i := len(v.frames) - 1; i >= refIdx; i-- {
+		v.popSingleFrame(i, false)
+	}
+	return len(v.frames) <= minDepth
+}
+
+func (v *VM) unwindError(minDepth int, err error) error {
+	targetLen := minDepth
+	if targetLen == 0 {
+		targetLen = 1
+	}
+	for len(v.frames) > targetLen {
+		idx := len(v.frames) - 1
+		isRef := v.frames[idx].Flags&FrameFlagRefRun != 0
+		v.popSingleFrame(idx, false)
+		if isRef && len(v.frames) > minDepth && v.prog != nil {
+			var plErr *errchain.PlError
+			if errors.As(err, &plErr) {
+				callPC := v.frames[len(v.frames)-1].PC
+				if callPC > 0 {
+					callPC--
+				}
+				err = plErr.Copy().ChainAppend(v.prog.Name, v.posAt(callPC))
+			}
+		}
+	}
+	return err
+}
+
+func (v *VM) checkCallRetCount(profile EvalProfile, site *CallSite, nRet int, curPC uint32) error {
+	if site.RetCount == MultiBufRetCount {
+		if profile == ProfileArbiterV2 && nRet == 0 {
+			return v.runErr(curPC, "no return value")
+		}
+		return nil
+	}
+	if site.RetBase == NoReg || site.RetCount == 0 {
+		return nil
+	}
+	if profile == ProfileArbiterV2 {
+		if nRet == 0 {
+			return v.runErr(curPC, "no return value")
+		}
+		if site.RetCount == 1 && nRet > 1 {
+			return v.runErr(curPC, "multiple return values")
+		}
+		if site.RetCount > 1 && nRet != int(site.RetCount) {
+			return v.runErr(curPC, "the number of left and right operands is not equal")
+		}
+		return nil
+	}
+	if nRet < int(site.RetCount) && len(v.frames) > 0 {
+		base := v.frames[len(v.frames)-1].Base + uint32(site.RetBase)
+		for i := nRet; i < int(site.RetCount); i++ {
+			v.regs[base+uint32(i)].SetNil()
+		}
+	}
+	return nil
+}
+
+func (v *VM) wrapBuiltinErr(curPC uint32, err error) error {
+	var plErr *errchain.PlError
+	if errors.As(err, &plErr) {
+		if len(plErr.PosChain) == 0 && v.prog != nil {
+			return plErr.Copy().ChainAppend(v.prog.Name, v.posAt(curPC))
+		}
+		return plErr
+	}
+	return v.runErr(curPC, err.Error())
 }
 
 // Reset clears touched registers, frames, iterators, and containers with
@@ -195,15 +822,60 @@ func (v *VM) Reset() {
 	}
 
 	v.Objects.Reset()
+	if cap(v.refProgs) > maxPooledRefProgs {
+		v.refProgs = nil
+	} else {
+		for i := range v.refProgs {
+			v.refProgs[i] = nil
+		}
+		v.refProgs = v.refProgs[:0]
+	}
+	if v.hasDynLocals {
+		for i := range v.dynLocals {
+			v.dynLocals[i] = nil
+		}
+		v.dynLocals = v.dynLocals[:0]
+		v.hasDynLocals = false
+	}
+	if cap(v.multiBuf) > maxPooledMultiBuf {
+		v.multiBuf = nil
+	} else {
+		for i := range v.multiBuf {
+			v.multiBuf[i] = Value{}
+		}
+		v.multiBuf = v.multiBuf[:0]
+	}
+	if cap(v.multiMarks) > maxPooledMultiBuf {
+		v.multiMarks = nil
+	} else {
+		v.multiMarks = v.multiMarks[:0]
+	}
+	if v.bridgeV1 != nil {
+		runtime.PutContext(v.bridgeV1)
+		v.bridgeV1 = nil
+		v.bridgeV1Busy = false
+	}
+	if v.bridgeV2 != nil {
+		runtimev2.PutTask(v.bridgeV2)
+		v.bridgeV2 = nil
+		v.bridgeV2Busy = false
+	}
+
 	v.prog = nil
 	v.input = nil
 	v.slotInput = nil
+	v.hostPoint = nil
 	v.signal = nil
+	v.signalV2 = nil
 	v.private = nil
+	v.privateV2 = nil
+	v.legacyV1Funcs = nil
+	v.legacyV2Funcs = nil
 	v.fuel = 0
 	v.fuelEnabled = false
 	v.maxCallDepth = 0
 	v.exited = false
+	v.frameExited = false
 	v.dirty = false
 }
 
@@ -273,8 +945,13 @@ func (v *VM) Execute(prog *Program, opts ExecOptions) error {
 	} else if si, ok := opts.Input.(SlotInput); ok {
 		v.slotInput = si
 	}
+	v.hostPoint = opts.HostPoint
 	v.signal = opts.Signal
+	v.signalV2 = opts.SignalV2
 	v.private = opts.Private
+	v.privateV2 = opts.PrivateV2
+	v.legacyV1Funcs = opts.LegacyV1Funcs
+	v.legacyV2Funcs = opts.LegacyV2Funcs
 	if opts.Fuel > 0 {
 		v.fuel = opts.Fuel
 		v.fuelEnabled = true
@@ -301,23 +978,46 @@ func (v *VM) Execute(prog *Program, opts ExecOptions) error {
 		RetCount:  0,
 	})
 
-	return v.runLoop()
+	return v.runLoop(0)
 }
 
-func (v *VM) runLoop() error {
-	prog := v.prog
-	code := prog.Code
-	consts := prog.Consts
-	constLists := prog.ConstLists
-	keys := prog.Keys
-	compatFloatEq := prog.CompatFloatIntEq
+func (v *VM) runLoop(minDepth int) error {
+	err := v.runLoopInner(minDepth)
+	if err != nil {
+		return v.unwindError(minDepth, err)
+	}
+	return nil
+}
 
-	frameIdx := len(v.frames) - 1
-	frame := &v.frames[frameIdx]
-	base := frame.Base
-	iterBase := uint32(frame.IterBase)
-	pc := frame.PC
-	regs := v.regs
+func (v *VM) runLoopInner(minDepth int) error {
+	var (
+		prog          *Program
+		code          []Inst
+		consts        []Value
+		constLists    [][]Value
+		keys          []string
+		compatFloatEq bool
+		frameIdx      int
+		frame         *CallFrame
+		base          uint32
+		iterBase      uint32
+		pc            uint32
+		regs          []Value
+	)
+
+reloadFrame:
+	prog = v.prog
+	code = prog.Code
+	consts = prog.Consts
+	constLists = prog.ConstLists
+	keys = prog.Keys
+	compatFloatEq = prog.CompatFloatIntEq
+	frameIdx = len(v.frames) - 1
+	frame = &v.frames[frameIdx]
+	base = frame.Base
+	iterBase = uint32(frame.IterBase)
+	pc = frame.PC
+	regs = v.regs
 
 	for {
 		inst := code[pc]
@@ -328,11 +1028,21 @@ func (v *VM) runLoop() error {
 		case OpNop:
 
 		case OpHalt:
+			if frame.Flags&FrameFlagRefRun != 0 {
+				v.popSingleFrame(frameIdx, false)
+				if len(v.frames) <= minDepth {
+					return nil
+				}
+				goto reloadFrame
+			}
+			v.frames[frameIdx].PC = curPC
 			return nil
 
 		case OpExit:
-			v.exited = true
-			return nil
+			if v.handleFrameExit(minDepth) {
+				return nil
+			}
+			goto reloadFrame
 
 		case OpLoadConst:
 			regs[base+uint32(inst.A())] = consts[inst.B()]
@@ -363,16 +1073,39 @@ func (v *VM) runLoop() error {
 				}
 			}
 			keyIdx := inst.B()
-			if v.slotInput != nil {
-				if sv, ok := v.slotInput.GetSlot(keyIdx); ok {
-					regs[dst] = sv
+			if v.hasDynLocals {
+				if dv, ok := v.getDynLocal(frameIdx, keys[keyIdx], curPC); ok {
+					regs[dst] = dv
 					continue
 				}
-			} else if v.input != nil {
-				raw, dt, err := v.input.Get(keys[keyIdx])
-				if err == nil {
-					regs[dst] = v.Objects.FromAny(raw, dt)
-					continue
+			}
+			if len(v.refProgs) == 0 {
+				if v.slotInput != nil {
+					if sv, ok := v.slotInput.GetSlot(keyIdx); ok {
+						regs[dst] = sv
+						continue
+					}
+				} else if v.input != nil {
+					raw, dt, err := v.input.Get(keys[keyIdx])
+					if err == nil {
+						regs[dst] = v.Objects.FromAny(raw, dt)
+						continue
+					}
+				}
+			} else {
+				if v.input != nil {
+					raw, dt, err := v.input.Get(keys[keyIdx])
+					if err == nil {
+						regs[dst] = v.Objects.FromAny(raw, dt)
+						continue
+					}
+				} else if v.slotInput != nil {
+					if rootSlot, ok := v.refProgs[0].KeyIndex(keys[keyIdx]); ok {
+						if sv, found := v.slotInput.GetSlot(rootSlot); found {
+							regs[dst] = sv
+							continue
+						}
+					}
 				}
 			}
 			if inst.Aux() != 0 {
@@ -803,7 +1536,7 @@ func (v *VM) runLoop() error {
 					return v.runErr(curPC, ErrFuelExhausted.Error())
 				}
 			}
-			if v.signal != nil && v.signal.ExitSignal() {
+			if v.signalTriggered() {
 				v.exited = true
 				return nil
 			}
@@ -1005,30 +1738,124 @@ func (v *VM) runLoop() error {
 			spec := prog.Builtins[inst.B()]
 			site := &prog.CallSites[inst.C()]
 			args := regs[argBase : argBase+argc]
+			v.frames[frameIdx].PC = curPC
 			var dst []Value
-			if site.RetBase != NoReg && site.RetCount > 0 {
+			isMultiBuf := site.RetCount == MultiBufRetCount
+			if isMultiBuf {
+				capNeeded := int(site.RetBase)
+				if capNeeded <= len(v.multiScratch) {
+					dst = v.multiScratch[:]
+				} else {
+					dst = make([]Value, capNeeded)
+				}
+			} else if site.RetBase != NoReg && site.RetCount > 0 {
 				rb := base + uint32(site.RetBase)
 				dst = regs[rb : rb+uint32(site.RetCount)]
 			}
 			nRet, err := spec.Invoke(v, site, args, dst)
+			regs = v.regs
+			frame = &v.frames[frameIdx]
 			if err != nil {
-				var plErr *errchain.PlError
-				if errors.As(err, &plErr) {
-					if len(plErr.PosChain) == 0 {
-						return plErr.Copy().ChainAppend(v.prog.Name, v.posAt(curPC))
+				if isMultiBuf {
+					for i := 0; i < nRet && i < len(dst); i++ {
+						dst[i] = Value{}
 					}
-					return plErr
 				}
-				return v.runErr(curPC, err.Error())
+				return v.wrapBuiltinErr(curPC, err)
 			}
-			if v.exited {
+			if v.exited || v.signalTriggered() {
+				if isMultiBuf {
+					for i := 0; i < nRet && i < len(dst); i++ {
+						dst[i] = Value{}
+					}
+				}
+				v.exited = true
 				return nil
 			}
-			if site.RetBase != NoReg && site.RetCount > 0 && nRet < int(site.RetCount) {
-				for i := nRet; i < int(site.RetCount); i++ {
-					dst[i].SetNil()
+			if v.frameExited {
+				v.frameExited = false
+				if isMultiBuf {
+					for i := 0; i < nRet && i < len(dst); i++ {
+						dst[i] = Value{}
+					}
 				}
+				if v.handleFrameExit(minDepth) {
+					return nil
+				}
+				goto reloadFrame
 			}
+			if isMultiBuf {
+				if err := v.checkCallRetCount(prog.Profile, site, nRet, curPC); err != nil {
+					for i := 0; i < nRet && i < len(dst); i++ {
+						dst[i] = Value{}
+					}
+					return err
+				}
+				if nRet > 0 {
+					copyN := nRet
+					if copyN > len(dst) {
+						copyN = len(dst)
+					}
+					v.multiBuf = append(v.multiBuf, dst[:copyN]...)
+					for i := 0; i < copyN; i++ {
+						dst[i] = Value{}
+					}
+				} else {
+					v.multiBuf = append(v.multiBuf, NilValue())
+				}
+			} else if err := v.checkCallRetCount(prog.Profile, site, nRet, curPC); err != nil {
+				return err
+			}
+
+		case OpCallRawBuiltin:
+			spec := prog.Builtins[inst.B()]
+			site := &prog.CallSites[inst.C()]
+			v.frames[frameIdx].PC = curPC
+			nRet, err := spec.RawInvoke(v, site)
+			regs = v.regs
+			frame = &v.frames[frameIdx]
+			if err != nil {
+				return v.wrapBuiltinErr(curPC, err)
+			}
+			if v.exited || v.signalTriggered() {
+				v.exited = true
+				return nil
+			}
+			if v.frameExited {
+				v.frameExited = false
+				if v.handleFrameExit(minDepth) {
+					return nil
+				}
+				goto reloadFrame
+			}
+			if err := v.checkCallRetCount(prog.Profile, site, nRet, curPC); err != nil {
+				return err
+			}
+			if site.RetCount == MultiBufRetCount && nRet == 0 {
+				v.multiBuf = append(v.multiBuf, NilValue())
+			}
+
+		case OpCallRef:
+			refID := inst.A()
+			if int(refID) >= len(prog.Refs) || prog.Refs[refID] == nil {
+				refName := ""
+				if int(refID) < len(prog.RefNames) {
+					refName = prog.RefNames[refID]
+				}
+				return v.runErr(curPC, fmt.Sprintf("script %s not found", refName))
+			}
+			if v.signalTriggered() {
+				v.exited = true
+				return nil
+			}
+			childProg := prog.Refs[refID]
+			if len(childProg.Code) == 0 || len(childProg.Functions) == 0 {
+				continue
+			}
+			if err := v.pushRefFrame(childProg, curPC, pc); err != nil {
+				return err
+			}
+			goto reloadFrame
 
 		case OpCallFn:
 			if len(v.frames) >= v.maxCallDepth {
@@ -1040,12 +1867,25 @@ func (v *VM) runLoop() error {
 					return v.runErr(curPC, ErrFuelExhausted.Error())
 				}
 			}
+			if v.signalTriggered() {
+				v.exited = true
+				return nil
+			}
 			fnID := uint32(inst.B())
 			fnProto := prog.Functions[fnID]
 			callerProto := prog.Functions[frame.FnID]
 			argBase := base + uint32(inst.A())
-			retBase := base + uint32(inst.C())
-			retCount := inst.Aux() & 0x0f
+			rawC := inst.C()
+			aux := inst.Aux()
+			var retBase uint32
+			var retCount uint8
+			flags := FrameFlagNone
+			if rawC == NoReg && aux == MultiBufRetCount {
+				flags = FrameFlagMultiBuf
+			} else {
+				retBase = base + uint32(rawC)
+				retCount = aux & 0x0f
+			}
 
 			calleeIterBase := uint32(frame.IterBase) + uint32(callerProto.NumIters)
 			if calleeIterBase+uint32(fnProto.NumIters) > math.MaxUint16 {
@@ -1070,6 +1910,7 @@ func (v *VM) runLoop() error {
 				SavedHigh: savedHigh,
 				IterBase:  uint16(calleeIterBase),
 				RetCount:  retCount,
+				Flags:     flags,
 			})
 			frameIdx = len(v.frames) - 1
 			frame = &v.frames[frameIdx]
@@ -1084,6 +1925,55 @@ func (v *VM) runLoop() error {
 				return nil
 			}
 			callee := v.frames[frameIdx]
+			if callee.Flags&FrameFlagRefRun != 0 {
+				v.popSingleFrame(frameIdx, false)
+				if len(v.frames) <= minDepth {
+					return nil
+				}
+				goto reloadFrame
+			}
+			if callee.Flags&FrameFlagMultiBuf != 0 {
+				if prog.Profile == ProfileArbiterV2 && nRet == 0 {
+					callerPC := v.frames[frameIdx-1].PC
+					if callerPC > 0 {
+						callerPC--
+					}
+					v.popSingleFrame(frameIdx, false)
+					return v.runErr(callerPC, "no return value")
+				}
+				if nRet > 0 {
+					v.multiBuf = append(v.multiBuf, regs[retSrc:retSrc+uint32(nRet)]...)
+				} else {
+					v.multiBuf = append(v.multiBuf, NilValue())
+				}
+				v.popSingleFrame(frameIdx, false)
+				frameIdx = len(v.frames) - 1
+				frame = &v.frames[frameIdx]
+				base = frame.Base
+				iterBase = uint32(frame.IterBase)
+				pc = frame.PC
+				continue
+			}
+
+			if prog.Profile == ProfileArbiterV2 && callee.RetCount > 0 {
+				var errMsg string
+				if nRet == 0 {
+					errMsg = "no return value"
+				} else if callee.RetCount == 1 && nRet > 1 {
+					errMsg = "multiple return values"
+				} else if callee.RetCount > 1 && nRet != int(callee.RetCount) {
+					errMsg = "the number of left and right operands is not equal"
+				}
+				if errMsg != "" {
+					callerPC := v.frames[frameIdx-1].PC
+					if callerPC > 0 {
+						callerPC--
+					}
+					v.popSingleFrame(frameIdx, false)
+					return v.runErr(callerPC, errMsg)
+				}
+			}
+
 			copyCount := nRet
 			if int(callee.RetCount) < copyCount {
 				copyCount = int(callee.RetCount)
@@ -1095,58 +1985,40 @@ func (v *VM) runLoop() error {
 				regs[callee.RetBase+uint32(i)].SetNil()
 			}
 
-			// Clear all callee registers [callee.Base .. clearEnd) excluding
-			// returned slots [callee.RetBase .. callee.RetBase+callee.RetCount)
-			// so stale values and GC string pointers never survive across calls.
-			calleeProto := prog.Functions[callee.FnID]
-			clearStart := int(callee.Base)
-			clearEnd := clearStart + int(calleeProto.MaxRegs)
-			if v.regHigh > int(callee.SavedHigh) && v.regHigh > clearEnd {
-				clearEnd = v.regHigh
-			}
-			if clearEnd > len(regs) {
-				clearEnd = len(regs)
-			}
-			retStart := int(callee.RetBase)
-			retEnd := retStart + int(callee.RetCount)
-			if callee.RetCount == 0 || retEnd <= clearStart || retStart >= clearEnd {
-				for i := clearStart; i < clearEnd; i++ {
-					regs[i] = Value{}
-				}
-			} else {
-				for i := clearStart; i < retStart; i++ {
-					regs[i] = Value{}
-				}
-				for i := retEnd; i < clearEnd; i++ {
-					regs[i] = Value{}
-				}
-			}
-
-			// Clear callee iterators while keeping scratch key slices reusable.
-			if calleeProto.NumIters > 0 {
-				iterStart := int(callee.IterBase)
-				iterEnd := iterStart + int(calleeProto.NumIters)
-				if iterEnd > len(v.iters) {
-					iterEnd = len(v.iters)
-				}
-				for i := iterStart; i < iterEnd; i++ {
-					v.iters[i].reset()
-				}
-			}
-
-			if int(callee.SavedHigh) < v.regHigh {
-				v.regHigh = int(callee.SavedHigh)
-			}
-			if callee.RetCount > 0 && retEnd > v.regHigh {
-				v.regHigh = retEnd
-			}
-
-			v.frames = v.frames[:frameIdx]
+			v.popSingleFrame(frameIdx, true)
 			frameIdx = len(v.frames) - 1
 			frame = &v.frames[frameIdx]
 			base = frame.Base
 			iterBase = uint32(frame.IterBase)
 			pc = frame.PC
+
+		case OpMultiMark:
+			v.multiMarks = append(v.multiMarks, len(v.multiBuf))
+
+		case OpMultiPush:
+			v.multiBuf = append(v.multiBuf, regs[base+uint32(inst.A())])
+
+		case OpMultiUnpack:
+			if len(v.multiMarks) == 0 {
+				return v.runErr(curPC, "internal error: empty multi-return mark stack")
+			}
+			mark := v.multiMarks[len(v.multiMarks)-1]
+			v.multiMarks = v.multiMarks[:len(v.multiMarks)-1]
+			expected := int(inst.B())
+			got := len(v.multiBuf) - mark
+			if got != expected {
+				for i := mark; i < len(v.multiBuf); i++ {
+					v.multiBuf[i] = Value{}
+				}
+				v.multiBuf = v.multiBuf[:mark]
+				return v.runErr(curPC, "the number of left and right operands is not equal")
+			}
+			dstBase := base + uint32(inst.A())
+			copy(regs[dstBase:dstBase+uint32(expected)], v.multiBuf[mark:])
+			for i := mark; i < len(v.multiBuf); i++ {
+				v.multiBuf[i] = Value{}
+			}
+			v.multiBuf = v.multiBuf[:mark]
 
 		default:
 			return v.runErr(curPC, fmt.Sprintf("unknown opcode: %d", inst.Op()))
@@ -1434,13 +2306,16 @@ func (v *VM) LocalValue(name string) (Value, bool) {
 	if v.prog == nil || len(v.prog.Functions) == 0 {
 		return Value{}, false
 	}
-	if v.prog.Profile == ProfilePipelineV1 && name == "_" {
-		name = "message"
-	}
+	name = v.normalizeKeyName(name)
 	names := v.prog.Functions[0].LocalNames
 	for i := len(names) - 1; i >= 0; i-- {
 		if names[i] == name && i < len(v.regs) && v.regs[i].Kind != KindUnbound {
 			return v.regs[i], true
+		}
+	}
+	if v.hasDynLocals && len(v.dynLocals) > 0 {
+		if entry, ok := v.dynLocals[0][name]; ok && entry.endPC >= uint32(len(v.prog.Code)) && entry.val.Kind != KindUnbound {
+			return entry.val, true
 		}
 	}
 	return Value{}, false

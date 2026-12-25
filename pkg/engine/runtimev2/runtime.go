@@ -80,6 +80,43 @@ type Task struct {
 
 	signal   Signal
 	procExit bool
+	host     any
+}
+
+// SetHost attaches an opaque host context (e.g. *vm.VM) for legacy bridge callbacks.
+func (ctx *Task) SetHost(h any) {
+	ctx.host = h
+}
+
+// Host returns the opaque host context attached via SetHost.
+func (ctx *Task) Host() any {
+	return ctx.host
+}
+
+// RangeCurrentStack visits each variable currently stored in the active stack frame.
+func (ctx *Task) RangeCurrentStack(fn func(key string, val *runtime.Varb) bool) {
+	if ctx == nil || fn == nil {
+		return
+	}
+	for k, v := range ctx.frames.Current().Data {
+		if !fn(k, v) {
+			return
+		}
+	}
+}
+
+// ResetForBridge resets a pooled Task for invoking a legacy Arbiter v2 builtin from the VM.
+func (ctx *Task) ResetForBridge(name string, funcs map[string]*Fn, signal Signal, private map[TaskP]any) {
+	ctx.frames.Reset()
+	ctx.Regs.Reset()
+	ctx.name = name
+	ctx.funcs = funcs
+	ctx.loopBreak = false
+	ctx.loopContinue = false
+	ctx.signal = signal
+	ctx.private = private
+	ctx.procExit = false
+	ctx.host = nil
 }
 
 type PlReg struct {
@@ -207,6 +244,16 @@ func putTask(task *Task) {
 	}
 	*task = Task{frames: task.frames, Regs: task.Regs}
 	taskPool.Put(task)
+}
+
+// GetTask borrows a pooled Task initialized with name and funcs.
+func GetTask(name string, funcs map[string]*Fn) *Task {
+	return getTask(name, funcs)
+}
+
+// PutTask resets task and returns it to the pool.
+func PutTask(task *Task) {
+	putTask(task)
 }
 
 func NewTask(name string, funcs map[string]*Fn) *Task {
