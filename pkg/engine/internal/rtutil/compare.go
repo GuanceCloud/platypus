@@ -72,6 +72,38 @@ func compareNumbers[T int64 | float64](l, r T, op ast.Op) (bool, error) {
 	}
 }
 
+// LogicalLHS validates the left operand of && / || before RHS evaluation.
+// It returns (result, shortCircuit, err) so non-bool left operands fail
+// immediately without executing RHS side effects, matching VM semantics.
+func LogicalLHS(lhs any, lt ast.DType, op ast.Op) (bool, bool, error) {
+	if lt != ast.Bool {
+		return false, false, fmt.Errorf("unsupported operand type for %s: %s", op, lt)
+	}
+	b, ok := lhs.(bool)
+	if !ok {
+		b = integer(lhs) != 0
+	}
+	if op == ast.OR && b {
+		return true, true, nil
+	}
+	if op == ast.AND && !b {
+		return false, true, nil
+	}
+	return false, false, nil
+}
+
+// LogicalRHS validates the right operand of && / || after short-circuit checks.
+func LogicalRHS(rhs any, rt ast.DType, op ast.Op) (bool, error) {
+	if rt != ast.Bool {
+		return false, fmt.Errorf("unsupported operand type for %s: %s", op, rt)
+	}
+	b, ok := rhs.(bool)
+	if !ok {
+		b = integer(rhs) != 0
+	}
+	return b, nil
+}
+
 // Compare keeps integer comparisons exact even above the precision of float64.
 func Compare(lhs, rhs any, lt, rt ast.DType, op ast.Op) (bool, error) {
 	if numeric(lt) && numeric(rt) {

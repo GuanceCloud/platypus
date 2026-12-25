@@ -750,17 +750,23 @@ func RunConditionExpr(ctx *Task, expr *ast.ConditionalExpr) (any, ast.DType, *er
 		return nil, ast.Invalid, err
 	}
 
-	if lhsT == ast.Bool {
-		switch expr.Op { //nolint:exhaustive
-		case ast.OR:
-			if cast.ToBool(lhs) {
-				return true, ast.Bool, nil
-			}
-		case ast.AND:
-			if !cast.ToBool(lhs) {
-				return false, ast.Bool, nil
-			}
+	if expr.Op == ast.AND || expr.Op == ast.OR {
+		val, done, lErr := rtutil.LogicalLHS(lhs, lhsT, expr.Op)
+		if lErr != nil {
+			return nil, ast.Invalid, NewRunError(ctx, lErr.Error(), expr.OpPos)
 		}
+		if done {
+			return val, ast.Bool, nil
+		}
+		rhs, rhsT, err := RunStmt(ctx, expr.RHS)
+		if err != nil {
+			return nil, ast.Invalid, err
+		}
+		rVal, rErr := rtutil.LogicalRHS(rhs, rhsT, expr.Op)
+		if rErr != nil {
+			return nil, ast.Invalid, NewRunError(ctx, rErr.Error(), expr.OpPos)
+		}
+		return rVal, ast.Bool, nil
 	}
 
 	rhs, rhsT, err := RunStmt(ctx, expr.RHS)

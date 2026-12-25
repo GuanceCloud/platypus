@@ -747,19 +747,28 @@ func RunConditionExpr(ctx *Task, expr *ast.ConditionalExpr) *errchain.PlError {
 		return NewRunError(ctx, errReg.Error(), expr.LHS.StartPos())
 	}
 
-	if lhs.T == ast.Bool {
-		switch expr.Op { //nolint:exhaustive
-		case ast.OR:
-			if cast.ToBool(lhs.V) {
-				ctx.Regs.ReturnAppend(V{true, ast.Bool})
-				return nil
-			}
-		case ast.AND:
-			if !cast.ToBool(lhs.V) {
-				ctx.Regs.ReturnAppend(V{false, ast.Bool})
-				return nil
-			}
+	if expr.Op == ast.AND || expr.Op == ast.OR {
+		val, done, lErr := rtutil.LogicalLHS(lhs.V, lhs.T, expr.Op)
+		if lErr != nil {
+			return NewRunError(ctx, lErr.Error(), expr.OpPos)
 		}
+		if done {
+			ctx.Regs.ReturnAppend(V{val, ast.Bool})
+			return nil
+		}
+		if err = RunExpr(ctx, expr.RHS); err != nil {
+			return err
+		}
+		rhs, errReg := ctx.Regs.GetRet()
+		if errReg != nil {
+			return NewRunError(ctx, errReg.Error(), expr.RHS.StartPos())
+		}
+		rVal, rErr := rtutil.LogicalRHS(rhs.V, rhs.T, expr.Op)
+		if rErr != nil {
+			return NewRunError(ctx, rErr.Error(), expr.OpPos)
+		}
+		ctx.Regs.ReturnAppend(V{rVal, ast.Bool})
+		return nil
 	}
 
 	err = RunExpr(ctx, expr.RHS)

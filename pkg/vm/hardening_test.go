@@ -638,3 +638,136 @@ for k, v in {"a": 3, "b": 4} {
 		assert.Equal(t, want, got.Value, "v2 %s", name)
 	}
 }
+
+func TestLogicalShortCircuitNonBoolLHSParity(t *testing.T) {
+	cases := []struct {
+		name      string
+		src       string
+		wantCalls int
+		wantErr   string
+		wantVal   bool
+	}{
+		{name: "int_and_side_effect", src: `r = 1 && side_effect()`, wantCalls: 0, wantErr: "unsupported operand type for &&: int"},
+		{name: "int_or_side_effect", src: `r = 0 || side_effect()`, wantCalls: 0, wantErr: "unsupported operand type for ||: int"},
+		{name: "nil_and_side_effect", src: `r = nil && side_effect()`, wantCalls: 0, wantErr: "unsupported operand type for &&: nil"},
+		{name: "false_and_side_effect", src: `r = false && side_effect()`, wantCalls: 0, wantVal: false},
+		{name: "true_or_side_effect", src: `r = true || side_effect()`, wantCalls: 0, wantVal: true},
+		{name: "true_and_side_effect", src: `r = true && side_effect()`, wantCalls: 1, wantVal: true},
+		{name: "false_or_side_effect", src: `r = false || side_effect()`, wantCalls: 1, wantVal: true},
+		{name: "true_and_non_bool_rhs", src: `r = true && side_int()`, wantCalls: 1, wantErr: "unsupported operand type for &&: int"},
+		{name: "false_or_non_bool_rhs", src: `r = false || side_int()`, wantCalls: 1, wantErr: "unsupported operand type for ||: int"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stmts, err := parser.ParsePipeline("logic.p", tc.src)
+			require.NoError(t, err)
+
+			// 1. Legacy runtime (v1)
+			v1Calls := 0
+			ctx1 := runtime.GetContext()
+			defer runtime.PutContext(ctx1)
+			v1Funcs := map[string]runtime.FuncCall{
+				"side_effect": func(ctx *runtime.Task, fn *ast.CallExpr) *errchain.PlError {
+					v1Calls++
+					ctx.Regs.ReturnAppend(true, ast.Bool)
+					return nil
+				},
+				"side_int": func(ctx *runtime.Task, fn *ast.CallExpr) *errchain.PlError {
+					v1Calls++
+					ctx.Regs.ReturnAppend(int64(7), ast.Int)
+					return nil
+				},
+			}
+			runtime.InitCtx(ctx1, nil, &runtime.Script{Name: "logic.p", FuncCall: v1Funcs}, nil)
+			err1 := runtime.RunStmts(ctx1, stmts)
+			assert.Equal(t, tc.wantCalls, v1Calls, "legacy v1 calls")
+			if tc.wantErr != "" {
+				require.NotNil(t, err1)
+				assert.Contains(t, err1.Error(), tc.wantErr)
+			} else {
+				require.Nil(t, err1)
+				v, gErr := ctx1.GetKey("r")
+				require.NoError(t, gErr)
+				assert.Equal(t, tc.wantVal, v.Value)
+			}
+
+			// 2. Legacy runtimev2 (Arbiter v2)
+			v2Calls := 0
+			v2Funcs := map[string]*runtimev2.Fn{
+				"side_effect": {
+					Call: func(ctx *runtimev2.Task, fn *ast.CallExpr) *errchain.PlError {
+						v2Calls++
+						ctx.Regs.ReturnAppend(runtimev2.V{V: true, T: ast.Bool})
+						return nil
+					},
+				},
+				"side_int": {
+					Call: func(ctx *runtimev2.Task, fn *ast.CallExpr) *errchain.PlError {
+						v2Calls++
+						ctx.Regs.ReturnAppend(runtimev2.V{V: int64(7), T: ast.Int})
+						return nil
+					},
+				},
+			}
+			ctx2 := runtimev2.GetTask("logic.p", v2Funcs)
+			defer runtimev2.PutTask(ctx2)
+			err2 := runtimev2.RunStmts(ctx2, stmts)
+			assert.Equal(t, tc.wantCalls, v2Calls, "legacy v2 calls")
+			if tc.wantErr != "" {
+				require.NotNil(t, err2)
+				assert.Contains(t, err2.Error(), tc.wantErr)
+			} else {
+				require.Nil(t, err2)
+				v, gErr := ctx2.GetKey("r")
+				require.NoError(t, gErr)
+				assert.Equal(t, tc.wantVal, v.Value)
+			}
+
+			// 3. Register VM (both profiles)
+			for _, prof := range []EvalProfile{ProfilePipelineV1, ProfileArbiterV2} {
+				vmCalls := 0
+				rb := NewRegistryBuilder()
+				rb.MustRegister(&FunctionSpec{
+					Name: "side_effect",
+					Invoke: func(_ *VM, _ *CallSite, _, dst []Value) (int, error) {
+						vmCalls++
+						if len(dst) > 0 {
+							dst[0] = BoolValue(true)
+						}
+						return 1, nil
+					},
+				})
+				rb.MustRegister(&FunctionSpec{
+					Name: "side_int",
+					Invoke: func(_ *VM, _ *CallSite, _, dst []Value) (int, error) {
+						vmCalls++
+						if len(dst) > 0 {
+							dst[0] = IntValue(7)
+						}
+						return 1, nil
+					},
+				})
+				prog, cErr := CompileSource("logic.p", tc.src, CompileOptions{
+					Profile:  prof,
+					Registry: rb.Build(),
+				})
+				require.NoError(t, cErr)
+				v := Acquire()
+				runErr := v.Execute(prog, ExecOptions{})
+				assert.Equal(t, tc.wantCalls, vmCalls, "vm %v calls", prof)
+				if tc.wantErr != "" {
+					require.Error(t, runErr)
+					assert.Contains(t, runErr.Error(), tc.wantErr)
+				} else {
+					require.NoError(t, runErr)
+					gotR, ok := v.LocalValue("r")
+					require.True(t, ok)
+					assert.Equal(t, KindBool, gotR.Kind)
+					assert.Equal(t, tc.wantVal, gotR.Bool())
+				}
+				Release(v)
+			}
+		})
+	}
+}

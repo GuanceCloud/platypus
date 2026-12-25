@@ -57,3 +57,30 @@ func TestSliceClampingAndCopy(t *testing.T) {
 		t.Fatalf("expected empty list, got %#v", got)
 	}
 }
+
+func TestLogicalLHSAndRHS(t *testing.T) {
+	if val, done, err := LogicalLHS(false, ast.Bool, ast.AND); err != nil || !done || val {
+		t.Fatalf("false && -> (%v, %v, %v)", val, done, err)
+	}
+	if val, done, err := LogicalLHS(true, ast.Bool, ast.AND); err != nil || done || val {
+		t.Fatalf("true && -> (%v, %v, %v)", val, done, err)
+	}
+	if val, done, err := LogicalLHS(true, ast.Bool, ast.OR); err != nil || !done || !val {
+		t.Fatalf("true || -> (%v, %v, %v)", val, done, err)
+	}
+	if val, done, err := LogicalLHS(false, ast.Bool, ast.OR); err != nil || done || val {
+		t.Fatalf("false || -> (%v, %v, %v)", val, done, err)
+	}
+	if _, _, err := LogicalLHS(int64(1), ast.Int, ast.AND); err == nil {
+		t.Fatal("expected error for non-bool && LHS")
+	}
+	if _, _, err := LogicalLHS(int64(0), ast.Int, ast.OR); err == nil {
+		t.Fatal("expected error for non-bool || LHS")
+	}
+	if got, err := LogicalRHS(true, ast.Bool, ast.AND); err != nil || !got {
+		t.Fatalf("LogicalRHS(true) -> (%v, %v)", got, err)
+	}
+	if _, err := LogicalRHS("x", ast.String, ast.OR); err == nil {
+		t.Fatal("expected error for non-bool || RHS")
+	}
+}
