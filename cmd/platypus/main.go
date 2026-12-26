@@ -10,6 +10,7 @@ import (
 func main() {
 	rootCmd := platypus.NewRootCmd()
 	rootCmd.AddCommand(newVersionCmd())
+	addVMCommands(rootCmd)
 
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Println(err)

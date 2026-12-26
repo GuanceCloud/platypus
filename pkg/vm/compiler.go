@@ -171,6 +171,7 @@ type CompileOptions struct {
 	Registry         *FunctionRegistry
 	CompatFloatIntEq bool
 	LanguageABI      parser.LanguageABI // 0 or LanguageABILegacy = legacy; LanguageABIWave1 = Wave 1
+	Debug            bool               // emit OpDebugHook instrumentation & preserve statement boundaries
 }
 
 // CompileSource parses Platypus source and compiles its AST into an immutable Program.
@@ -278,8 +279,14 @@ func CompileAST(name string, stmts ast.Stmts, opts CompileOptions) (*Program, er
 
 	// Pass 2A: compile top-level entry (FnID 0).
 	c.pushScope(false)
+	if c.opts.Debug && len(topStmts) > 0 {
+		c.emitDebugHook(DebugHookCall, 0, 0, 0, topStmts[0].StartPos())
+	}
 	if err := c.compileStmts(topStmts); err != nil {
 		return nil, err
+	}
+	if c.opts.Debug && len(topStmts) > 0 {
+		c.emitDebugHook(DebugHookReturn, 0, 0, 0, topStmts[len(topStmts)-1].StartPos())
 	}
 	c.emit(EncodeABC(OpHalt, 0, 0, 0, 0), token.InvalidLnColPos)
 	c.closeTopScope()
@@ -407,6 +414,8 @@ func (c *compiler) compileFnDecl(info *userFnInfo) (FunctionProto, error) {
 		}
 	}
 
+	c.emitDebugHook(DebugHookCall, info.id, 0, 0, decl.NamePos)
+
 	if decl.Body != nil {
 		if err := c.compileStmts(decl.Body.Stmts); err != nil {
 			return FunctionProto{}, err
@@ -422,8 +431,10 @@ func (c *compiler) compileFnDecl(info *userFnInfo) (FunctionProto, error) {
 			return FunctionProto{}, err
 		}
 		c.emit(EncodeABC(OpLoadNil, nilReg, 0, 0, 0), decl.FnPos)
+		c.emitDebugHook(DebugHookReturn, nilReg, 1, 0, decl.FnPos)
 		c.emit(EncodeABC(OpReturn, nilReg, 1, 0, 0), decl.FnPos)
 	} else {
+		c.emitDebugHook(DebugHookReturn, 0, 0, 0, decl.FnPos)
 		c.emit(EncodeABC(OpReturn, 0, 0, 0, 0), decl.FnPos)
 	}
 	c.closeTopScope()
@@ -1056,6 +1067,13 @@ func (c *compiler) emit(inst Inst, pos token.LnColPos) int {
 	return pc
 }
 
+func (c *compiler) emitDebugHook(kind uint8, a, b, cArg uint16, pos token.LnColPos) {
+	if !c.opts.Debug {
+		return
+	}
+	c.emit(EncodeABC(OpDebugHook, a, b, cArg, kind), pos)
+}
+
 func (c *compiler) patchJump(pc int, target int, pos token.LnColPos) error {
 	if target < 0 || target > math.MaxUint16 {
 		return c.compileErr(pos, "jump target out of range: %d", target)
@@ -1171,6 +1189,14 @@ func (c *compiler) compileStmts(stmts ast.Stmts) error {
 }
 
 func (c *compiler) compileStmt(node *ast.Node) error {
+	return c.compileStmtInternal(node, true)
+}
+
+func (c *compiler) compileStmtNoHook(node *ast.Node) error {
+	return c.compileStmtInternal(node, false)
+}
+
+func (c *compiler) compileStmtInternal(node *ast.Node, emitLineHook bool) error {
 	node = unwrapParens(node)
 	if node == nil {
 		return nil
@@ -1184,6 +1210,15 @@ func (c *compiler) compileStmt(node *ast.Node) error {
 	}
 	defer c.leaveCompileDepth()
 	savedTemp := c.nextReg
+
+	if emitLineHook && c.opts.Debug {
+		switch node.NodeType {
+		case ast.TypeBlockStmt, ast.TypeIfelseStmt, ast.TypeForStmt, ast.TypeForInStmt, ast.TypeWhileStmt, ast.TypeFnDecl:
+			// Control-flow / block nodes emit fine-grained hooks at their own boundaries.
+		default:
+			c.emitDebugHook(DebugHookLine, 0, 0, 0, node.StartPos())
+		}
+	}
 
 	var err error
 	switch node.NodeType {
@@ -1231,6 +1266,7 @@ func (c *compiler) compileIfElse(stmt *ast.IfelseStmt) error {
 	c.pushScope(false)
 
 	for _, branch := range stmt.IfList {
+		c.emitDebugHook(DebugHookLine, 0, 0, 0, branch.Start)
 		jumpFalsePC, err := c.compileCondJumpFalse(branch.Condition)
 		if err != nil {
 			return err
@@ -1363,6 +1399,9 @@ func (c *compiler) matchForLoopStep(loopNode *ast.Node, varName string) (int64, 
 }
 
 func (c *compiler) tryCompileFusedIntFor(stmt *ast.ForStmt, loopScopeDepth int) (bool, error) {
+	if c.opts.Debug {
+		return false, nil
+	}
 	if stmt.Cond == nil || stmt.Loop == nil {
 		return false, nil
 	}
@@ -1464,9 +1503,16 @@ func (c *compiler) compileFor(stmt *ast.ForStmt) error {
 	c.pushScope(true)
 	loopScopeDepth := len(c.scopes) // body scopes start strictly deeper than this
 
+	c.emitDebugHook(DebugHookLine, 0, 0, 0, stmt.ForPos)
 	if stmt.Init != nil {
-		if err := c.compileStmt(stmt.Init); err != nil {
-			return err
+		var initErr error
+		if c.opts.Debug && stmt.Init.StartPos().Ln == stmt.ForPos.Ln {
+			initErr = c.compileStmtNoHook(stmt.Init)
+		} else {
+			initErr = c.compileStmt(stmt.Init)
+		}
+		if initErr != nil {
+			return initErr
 		}
 	}
 
@@ -1524,8 +1570,15 @@ func (c *compiler) compileFor(stmt *ast.ForStmt) error {
 	}
 
 	postPC := len(c.prog.Code)
+	if c.opts.Debug {
+		loopPos := stmt.ForPos
+		if stmt.Loop != nil && stmt.Loop.StartPos().Ln > 0 {
+			loopPos = stmt.Loop.StartPos()
+		}
+		c.emitDebugHook(DebugHookLine, 0, 0, 0, loopPos)
+	}
 	if stmt.Loop != nil {
-		if err := c.compileStmt(stmt.Loop); err != nil {
+		if err := c.compileStmtNoHook(stmt.Loop); err != nil {
 			return err
 		}
 	}
@@ -1554,6 +1607,8 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 	if stmt.Varb == nil || stmt.Varb.NodeType != ast.TypeIdentifier {
 		return c.compileErr(stmt.ForPos, "for-in loop variable must be an identifier")
 	}
+
+	c.emitDebugHook(DebugHookLine, 0, 0, 0, stmt.ForPos)
 
 	iterReg, err := c.allocReg(stmt.ForPos)
 	if err != nil {
@@ -1654,13 +1709,18 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 		c.popScope(true, stmt.Body.RBracePos)
 	}
 
+	continuePC := loopPC
+	if c.opts.Debug {
+		continuePC = len(c.prog.Code)
+		c.emitDebugHook(DebugHookLine, 0, 0, 0, stmt.ForPos)
+	}
 	c.emit(EncodeABC(OpJump, 0, 0, uint16(loopPC), 0), stmt.ForPos)
 	endPC := len(c.prog.Code)
 	if err := c.patchJump(nextPC, endPC, stmt.ForPos); err != nil {
 		return err
 	}
 
-	if err := c.finishLoop(endPC, loopPC, stmt.ForPos); err != nil {
+	if err := c.finishLoop(endPC, continuePC, stmt.ForPos); err != nil {
 		return err
 	}
 
@@ -1680,6 +1740,7 @@ func (c *compiler) compileWhile(stmt *ast.WhileStmt) error {
 		return c.compileErr(stmt.WhilePos, "jump target out of range: %d", condPC)
 	}
 	c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 0), stmt.WhilePos)
+	c.emitDebugHook(DebugHookLine, 0, 0, 0, stmt.WhilePos)
 
 	exitJumpPC, err := c.compileCondJumpFalse(stmt.Cond)
 	if err != nil {
@@ -1719,6 +1780,7 @@ func (c *compiler) compileReturn(stmt *ast.ReturnStmt) error {
 			c.curFn.Name, len(c.curFn.ReturnTypes), n)
 	}
 	if n == 0 {
+		c.emitDebugHook(DebugHookReturn, 0, 0, 0, stmt.Start)
 		c.emit(EncodeABC(OpReturn, 0, 0, 0, 0), stmt.Start)
 		return nil
 	}
@@ -1740,6 +1802,7 @@ func (c *compiler) compileReturn(stmt *ast.ReturnStmt) error {
 			}
 		}
 	}
+	c.emitDebugHook(DebugHookReturn, retBase, uint16(n), 0, stmt.Start)
 	c.emit(EncodeABC(OpReturn, retBase, uint16(n), 0, 0), stmt.Start)
 	return nil
 }
@@ -2844,6 +2907,7 @@ func (c *compiler) compileCall(expr *ast.CallExpr, retBase uint16, retCount uint
 			}
 			c.prog.Effects |= spec.Effects
 		}
+		c.emitDebugHook(DebugHookReturn, 0, 0, 1, expr.NamePos)
 		c.emit(EncodeABC(OpExit, 0, 0, 0, 0), expr.NamePos)
 		return nil
 	}
@@ -3111,7 +3175,9 @@ func (c *compiler) compileBuiltinCall(name string, pos token.LnColPos, rawExpr *
 		})
 		c.hasRawBuiltins = true
 		c.prog.HasHostCalls = true
+		c.emitDebugHook(DebugHookBuiltinPre, NoReg, builtinID, siteID, pos)
 		c.emit(EncodeABC(OpCallRawBuiltin, 0, builtinID, siteID, 0), pos)
+		c.emitDebugHook(DebugHookBuiltinPost, retBase, builtinID, siteID, pos)
 		return nil
 	}
 
@@ -3168,7 +3234,9 @@ func (c *compiler) compileBuiltinCall(name string, pos token.LnColPos, rawExpr *
 	})
 
 	c.prog.HasHostCalls = true
+	c.emitDebugHook(DebugHookBuiltinPre, argBase, builtinID, siteID, pos)
 	c.emit(EncodeABC(OpCallBuiltin, argBase, builtinID, siteID, uint8(argc)), pos)
+	c.emitDebugHook(DebugHookBuiltinPost, retBase, builtinID, siteID, pos)
 	c.restoreTemp(saved)
 	return nil
 }

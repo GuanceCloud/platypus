@@ -171,6 +171,8 @@ type VM struct {
 	bridgeV1Busy bool
 	bridgeV2     *runtimev2.Task
 	bridgeV2Busy bool
+
+	debugHook func(v *VM, curPC uint32, inst Inst) error
 }
 
 var vmPool = sync.Pool{
@@ -1169,6 +1171,9 @@ func (v *VM) resetColdState() {
 		runtimev2.PutTask(v.bridgeV2)
 		v.bridgeV2 = nil
 		v.bridgeV2Busy = false
+	}
+	if v.debugHook != nil {
+		v.debugHook = nil
 	}
 	v.hasColdState = false
 }
@@ -2744,6 +2749,19 @@ reloadFrame:
 				v.multiBuf[i] = Value{}
 			}
 			v.multiBuf = v.multiBuf[:mark]
+
+		case OpDebugHook:
+			if v.debugHook != nil {
+				v.frames[frameIdx].PC = curPC
+				if err := v.execDebugHook(curPC, inst); err != nil {
+					return err
+				}
+				regs = v.regs
+				frame = &v.frames[frameIdx]
+				if v.exited {
+					return nil
+				}
+			}
 
 		default:
 			return v.runErr(curPC, fmt.Sprintf("unknown opcode: %d", inst.Op()))
