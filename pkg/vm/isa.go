@@ -53,8 +53,10 @@ const (
 	OpAddIntImm // R[A] = R[B] + int64(int16(C))  (fast int64 path, falls back on non-int)
 	OpSub       // R[A] = R[B] - R[C]
 	OpMul       // R[A] = R[B] * R[C]
+	OpMulIntImm // R[A] = R[B] * int64(int16(C))  (fast int64 path, falls back on non-int)
 	OpDiv       // R[A] = R[B] / R[C]
 	OpMod       // R[A] = R[B] % R[C]
+	OpModIntImm // R[A] = R[B] % int64(int16(C))  (fast int64 path, falls back on non-int)
 	OpNeg       // R[A] = -R[B]
 	OpPos       // R[A] = +R[B]
 	OpNot       // R[A] = !Truthy(R[B])
@@ -77,6 +79,9 @@ const (
 	OpCmpGteJumpFalse // if !(R[A] >= R[B]) -> PC = C
 	OpCmpEqJumpFalse  // if !(R[A] == R[B]) -> PC = C
 	OpCmpNeqJumpFalse // if !(R[A] != R[B]) -> PC = C
+	// Fused compare-with-int16-immediate-and-jump-if-false:
+	// if !(R[A] <op(Aux)> int64(int16(B))) -> PC = C
+	OpCmpIntImmJumpFalse
 
 	// Control flow & sandbox
 	OpJump            // PC = C
@@ -88,7 +93,8 @@ const (
 	OpJumpIfUnbound   // if R[A].Kind == Unbound -> PC = C
 	OpJumpIfNotNil    // if R[A].Kind != Nil && != Unbound -> PC = C (Wave 1 ??)
 	OpCheckType       // verify R[A].Kind == Kind(B) (Wave 1 typed fn params/returns)
-	OpCheckFuel       // consume fuel and check signal cancellation
+	OpCheckFuel       // consume fuel and check signal cancellation (Aux=1 forces immediate signal check)
+	OpForLoopInt      // fused C-style int counting loop back-edge: idx=R[A], limit=R[B], bodyPC=C, Aux=(cmp:2|step:6)
 
 	// Containers, indexing & slicing
 	OpNewList      // R[A] = new list of B elements starting at R[C]
@@ -143,6 +149,10 @@ func (in Inst) SetC(c uint16) Inst {
 	return (in &^ (Inst(0xffff) << 48)) | (Inst(c) << 48)
 }
 
+func encodeForLoopAux(cmpOp uint8, step int64) uint8 {
+	return (cmpOp << 6) | (uint8(step) & 0x3f)
+}
+
 // SliceSpec encodes register indices for start/end/step (0xFFFF = omitted).
 type SliceSpec struct {
 	StartReg uint16
@@ -152,6 +162,16 @@ type SliceSpec struct {
 
 const (
 	NoReg uint16 = 0xffff
+
+	// OpForLoopInt / OpCmpIntImmJumpFalse comparison codes.
+	forLoopCmpLt   uint8 = 0
+	forLoopCmpLte  uint8 = 1
+	forLoopCmpGt   uint8 = 2
+	forLoopCmpGte  uint8 = 3
+	cmpImmEq       uint8 = 4
+	cmpImmNeq      uint8 = 5
+	forLoopMinStep int64 = -32
+	forLoopMaxStep int64 = 31
 
 	// MultiBufRetCount marks a CallSite (or OpCallFn with C=NoReg, Aux=MultiBufRetCount)
 	// whose results should be appended to the VM's dynamic multi-return accumulator buffer.
@@ -217,6 +237,9 @@ type Program struct {
 	Profile          EvalProfile
 	MinLanguageABI   int
 	CompatFloatIntEq bool
+	// HasHostCalls is true when the program (or any linked ref script) contains
+	// any builtin, raw-builtin, or script-ref call requiring panic isolation.
+	HasHostCalls bool
 
 	Code       []Inst
 	Positions  []token.LnColPos

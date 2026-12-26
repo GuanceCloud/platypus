@@ -373,7 +373,7 @@ func (s *bridgeSyncState) fromAnyRec(
 				return MapRefValue(ref)
 			}
 		}
-		ref, m := store.AllocMap(len(raw))
+		ref, m := store.allocMap(len(raw))
 		if ptr != 0 {
 			if seenMaps == nil {
 				seenMaps = make(map[uintptr]uint32, 4)
@@ -616,6 +616,7 @@ func (v *VM) effectiveLegacyV1Funcs() map[string]runtime.FuncCall {
 		}
 	}
 	v.mergedV1Funcs = merged
+	v.hasColdState = true
 	return merged
 }
 
@@ -645,6 +646,7 @@ func (v *VM) effectiveLegacyV2Funcs() map[string]*runtimev2.Fn {
 		}
 	}
 	v.mergedV2Funcs = merged
+	v.hasColdState = true
 	return merged
 }
 
