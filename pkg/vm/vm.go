@@ -156,6 +156,7 @@ type VM struct {
 	multiBuf          []Value
 	multiMarks        []int
 	multiScratchDirty bool
+	multiScratchBusy  bool
 	multiScratch      [16]Value
 
 	inputMapCache  map[uintptr]uint32
@@ -521,7 +522,7 @@ func (v *VM) boxInputRec(raw any, dt ast.DType, depth int) Value {
 				return MapRefValue(ref)
 			}
 		}
-		ref, vmMap := v.Objects.AllocMap(len(goMap))
+		ref, vmMap := v.Objects.allocMap(len(goMap))
 		if ptr != 0 {
 			if v.inputMapCache == nil {
 				v.inputMapCache = make(map[uintptr]uint32, 4)
@@ -1135,9 +1136,10 @@ func (v *VM) resetColdState() {
 		}
 	}
 
-	if v.multiScratchDirty {
+	if v.multiScratchDirty || v.multiScratchBusy {
 		clearValueSlice(v.multiScratch[:])
 		v.multiScratchDirty = false
+		v.multiScratchBusy = false
 	}
 
 	if v.inputMapCache != nil {
@@ -1376,30 +1378,37 @@ func (v *VM) runLoop(minDepth int) error {
 	return v.runLoopRecover(minDepth)
 }
 
+func (v *VM) releaseMultiScratch(useScratch bool) {
+	if useScratch {
+		clearValueSlice(v.multiScratch[:])
+		v.multiScratchDirty = false
+		v.multiScratchBusy = false
+	}
+}
+
 func (v *VM) runLoopRecover(minDepth int) (runErr error) {
 	prevInHostCall := v.inHostCall
 	prevHostCallPC := v.hostCallPC
+	prevScratchBusy := v.multiScratchBusy
 	v.inHostCall = false
 	v.hostCallPC = 0
 	defer func() {
+		wasInHostCall := v.inHostCall
+		panicPC := v.hostCallPC
+		v.inHostCall = prevInHostCall
+		v.hostCallPC = prevHostCallPC
+		v.multiScratchBusy = prevScratchBusy
 		if r := recover(); r != nil {
-			if v.inHostCall {
-				panicPC := v.hostCallPC
-				v.inHostCall = prevInHostCall
-				v.hostCallPC = prevHostCallPC
-				if v.multiScratchDirty {
+			if wasInHostCall {
+				if !prevScratchBusy && v.multiScratchDirty {
 					clearValueSlice(v.multiScratch[:])
 					v.multiScratchDirty = false
 				}
 				runErr = v.unwindError(minDepth, v.runErr(panicPC, fmt.Sprintf("builtin panic: %v", r)))
 				return
 			}
-			v.inHostCall = prevInHostCall
-			v.hostCallPC = prevHostCallPC
 			panic(r)
 		}
-		v.inHostCall = prevInHostCall
-		v.hostCallPC = prevHostCallPC
 	}()
 	err := v.runLoopInner(minDepth)
 	if err != nil {
@@ -2216,7 +2225,7 @@ reloadFrame:
 		case OpNewMap:
 			n := int(inst.B())
 			srcBase := base + uint32(inst.C())
-			ref, m := v.Objects.AllocMap(n)
+			ref, m := v.Objects.allocMap(n)
 			for i := 0; i < n; i++ {
 				kvKey := regs[srcBase+uint32(i*2)]
 				kvVal := regs[srcBase+uint32(i*2+1)]
@@ -2436,9 +2445,10 @@ reloadFrame:
 			if isMultiBuf {
 				v.hasColdState = true
 				capNeeded := int(site.RetBase)
-				if capNeeded <= len(v.multiScratch) {
+				if !v.multiScratchBusy && capNeeded <= len(v.multiScratch) {
 					dst = v.multiScratch[:]
 					useScratch = true
+					v.multiScratchBusy = true
 					v.multiScratchDirty = true
 				} else {
 					dst = make([]Value, capNeeded)
@@ -2454,41 +2464,21 @@ reloadFrame:
 			regs = v.regs
 			frame = &v.frames[frameIdx]
 			if err != nil {
-				if isMultiBuf {
-					clearValueSlice(dst)
-					if useScratch {
-						v.multiScratchDirty = false
-					}
-				}
+				v.releaseMultiScratch(useScratch)
 				return v.wrapBuiltinErr(curPC, err)
 			}
 			if nRet < 0 {
-				if isMultiBuf {
-					clearValueSlice(dst)
-					if useScratch {
-						v.multiScratchDirty = false
-					}
-				}
+				v.releaseMultiScratch(useScratch)
 				return v.runErr(curPC, fmt.Sprintf("builtin %q returned negative count %d", spec.FullName(), nRet))
 			}
 			if v.exited || (hasSignal && v.signalTriggered()) {
-				if isMultiBuf {
-					clearValueSlice(dst)
-					if useScratch {
-						v.multiScratchDirty = false
-					}
-				}
+				v.releaseMultiScratch(useScratch)
 				v.exited = true
 				return nil
 			}
 			if v.frameExited {
 				v.frameExited = false
-				if isMultiBuf {
-					clearValueSlice(dst)
-					if useScratch {
-						v.multiScratchDirty = false
-					}
-				}
+				v.releaseMultiScratch(useScratch)
 				if v.handleFrameExit(minDepth) {
 					return nil
 				}
@@ -2496,10 +2486,7 @@ reloadFrame:
 			}
 			if isMultiBuf {
 				if err := v.checkCallRetCount(prog.Profile, site, nRet, curPC); err != nil {
-					clearValueSlice(dst)
-					if useScratch {
-						v.multiScratchDirty = false
-					}
+					v.releaseMultiScratch(useScratch)
 					return err
 				}
 				if nRet > 0 {
@@ -2511,10 +2498,7 @@ reloadFrame:
 				} else {
 					v.multiBuf = append(v.multiBuf, NilValue())
 				}
-				clearValueSlice(dst)
-				if useScratch {
-					v.multiScratchDirty = false
-				}
+				v.releaseMultiScratch(useScratch)
 			} else if err := v.checkCallRetCount(prog.Profile, site, nRet, curPC); err != nil {
 				return err
 			}

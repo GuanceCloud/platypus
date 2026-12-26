@@ -340,7 +340,9 @@ func (s *ObjectStore) SetList(ref uint32, list []Value) {
 	}
 }
 
-func (s *ObjectStore) AllocMap(initCap int) (uint32, map[string]Value) {
+// allocMap allocates a VM-owned map eligible for bounded cleared recycling on
+// Reset when initCap <= maxPooledMapEntries.
+func (s *ObjectStore) allocMap(initCap int) (uint32, map[string]Value) {
 	var m map[string]Value
 	if initCap <= maxPooledMapEntries && len(s.freeMaps) > 0 {
 		last := len(s.freeMaps) - 1
@@ -357,6 +359,16 @@ func (s *ObjectStore) AllocMap(initCap int) (uint32, map[string]Value) {
 		s.mapPoolable |= uint64(1) << uint(idx)
 	}
 	return uint32(idx + 1), m
+}
+
+// AllocMap allocates a new map in the ObjectStore. Because the raw Go map is
+// returned directly to callers who may retain or mutate it outside VM opcodes,
+// maps created via AllocMap opt out of freeMaps recycling.
+func (s *ObjectStore) AllocMap(initCap int) (uint32, map[string]Value) {
+	m := make(map[string]Value, initCap)
+	s.Maps = append(s.Maps, m)
+	s.dirty = true
+	return uint32(len(s.Maps)), m
 }
 
 func (s *ObjectStore) getMap(ref uint32) (map[string]Value, bool) {
@@ -535,7 +547,7 @@ func (s *ObjectStore) fromAnyRec(val any, dtype ast.DType, depth int, seen map[f
 				}
 			}
 		}
-		ref, m := s.AllocMap(len(raw))
+		ref, m := s.allocMap(len(raw))
 		rv := MapRefValue(ref)
 		if key.ptr != 0 {
 			if seen == nil {

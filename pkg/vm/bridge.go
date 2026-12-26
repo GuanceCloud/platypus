@@ -373,7 +373,7 @@ func (s *bridgeSyncState) fromAnyRec(
 				return MapRefValue(ref)
 			}
 		}
-		ref, m := store.AllocMap(len(raw))
+		ref, m := store.allocMap(len(raw))
 		if ptr != 0 {
 			if seenMaps == nil {
 				seenMaps = make(map[uintptr]uint32, 4)

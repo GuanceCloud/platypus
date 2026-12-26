@@ -856,6 +856,130 @@ helper()
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "builtin panic: hand-assembled boom")
 	})
+	t.Run("reentrant_multi_scratch_isolation_and_panic_cleanup", func(t *testing.T) {
+		var sawOuterIntactAfterChild bool
+		var sawOuterIntactAfterChildPanic bool
+		var outerPanicAfterChild bool
+		var outerPanicAfterChildPanic bool
+
+		reg := NewRegistryBuilder().
+			MustRegister(&FunctionSpec{
+				Name:    "inner_multi",
+				MinArgs: 0,
+				MaxArgs: 0,
+				Invoke: func(_ *VM, _ *CallSite, _ []Value, dst []Value) (int, error) {
+					dst[0] = StringValue("inner_secret")
+					return 1, nil
+				},
+			}).
+			MustRegister(&FunctionSpec{
+				Name:    "child_boom",
+				MinArgs: 0,
+				MaxArgs: 0,
+				Invoke: func(_ *VM, _ *CallSite, _ []Value, _ []Value) (int, error) {
+					panic("child boom")
+				},
+			}).
+			MustRegister(&FunctionSpec{
+				Name:    "outer_reentrant",
+				MinArgs: 0,
+				MaxArgs: 0,
+				Invoke: func(v *VM, _ *CallSite, _ []Value, dst []Value) (int, error) {
+					dst[0] = StringValue("outer_before")
+					if err := v.CallRef("child_ok.p"); err != nil {
+						return 0, err
+					}
+					sawOuterIntactAfterChild = dst[0].Kind == KindString && dst[0].Str == "outer_before"
+					if outerPanicAfterChild {
+						dst[0] = StringValue("leaked_after_reentrant")
+						panic("outer boom after reentrant")
+					}
+					return 1, nil
+				},
+			}).
+			MustRegister(&FunctionSpec{
+				Name:    "outer_reentrant_child_panic",
+				MinArgs: 0,
+				MaxArgs: 0,
+				Invoke: func(v *VM, _ *CallSite, _ []Value, dst []Value) (int, error) {
+					dst[0] = StringValue("outer_held")
+					err := v.CallRef("child_panic.p")
+					if err == nil {
+						return 0, fmt.Errorf("expected child panic error")
+					}
+					sawOuterIntactAfterChildPanic = dst[0].Kind == KindString && dst[0].Str == "outer_held"
+					if outerPanicAfterChildPanic {
+						dst[0] = StringValue("leaked_after_child_panic")
+						panic("outer boom after child panic")
+					}
+					return 1, nil
+				},
+			}).
+			Build()
+
+		progs, errs := CompileBundle(map[string]string{
+			"parent_a.p":    `if false { use("child_ok.p") }; a, b = outer_reentrant(), 1`,
+			"parent_b.p":    `if false { use("child_panic.p") }; a, b = outer_reentrant_child_panic(), 1`,
+			"child_ok.p":    `c, d = inner_multi(), 2`,
+			"child_panic.p": `child_boom()`,
+		}, CompileOptions{
+			Profile:  ProfilePipelineV1,
+			Registry: reg,
+		})
+		require.Empty(t, errs)
+
+		assertScratchClean := func(v *VM) {
+			assert.False(t, v.multiScratchBusy, "multiScratchBusy must be false")
+			assert.False(t, v.multiScratchDirty, "multiScratchDirty must be false")
+			for i, sv := range v.multiScratch {
+				assert.Equal(t, Value{}, sv, "multiScratch[%d] must be cleared", i)
+			}
+		}
+
+		// Repro A (normal return): nested multi-return must not clobber outer dst.
+		v := Acquire()
+		defer Release(v)
+		outerPanicAfterChild = false
+		sawOuterIntactAfterChild = false
+		require.NoError(t, v.Execute(progs["parent_a.p"], ExecOptions{}))
+		assert.True(t, sawOuterIntactAfterChild, "outer dst[0] must survive nested multi-return call")
+		gotA, ok := v.LocalValue("a")
+		require.True(t, ok)
+		assert.Equal(t, "outer_before", gotA.Str)
+		assertScratchClean(v)
+
+		// Repro A (outer panic after nested multi-return): multiScratch must be wiped.
+		outerPanicAfterChild = true
+		sawOuterIntactAfterChild = false
+		err := v.Execute(progs["parent_a.p"], ExecOptions{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "outer boom after reentrant")
+		assert.True(t, sawOuterIntactAfterChild)
+		assertScratchClean(v)
+		v.Reset()
+		assertScratchClean(v)
+
+		// Repro B (child panic caught, outer returns normally): outer dst must survive child panic.
+		outerPanicAfterChildPanic = false
+		sawOuterIntactAfterChildPanic = false
+		require.NoError(t, v.Execute(progs["parent_b.p"], ExecOptions{}))
+		assert.True(t, sawOuterIntactAfterChildPanic, "outer dst[0] must survive child panic recovery")
+		gotA, ok = v.LocalValue("a")
+		require.True(t, ok)
+		assert.Equal(t, "outer_held", gotA.Str)
+		assertScratchClean(v)
+
+		// Repro B (child panic caught, outer then writes secret and panics): multiScratch must be wiped.
+		outerPanicAfterChildPanic = true
+		sawOuterIntactAfterChildPanic = false
+		err = v.Execute(progs["parent_b.p"], ExecOptions{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "outer boom after child panic")
+		assert.True(t, sawOuterIntactAfterChildPanic)
+		assertScratchClean(v)
+		v.Reset()
+		assertScratchClean(v)
+	})
 }
 
 func TestWave2ForInMapDeterminismZeroAllocAndPoolSafety(t *testing.T) {
@@ -1013,6 +1137,16 @@ for i = 0; i < 20; i += 1 {
 		require.True(t, exists)
 		v.Reset()
 		assert.Empty(t, v.Objects.freeMaps, "map exposed via exported GetMap must not be recycled")
+
+		// Map allocated via exported ObjectStore.AllocMap must opt out of pooling
+		// so external callers retaining the map are never wiped/aliased across Reset.
+		extRef, extMap := v.Objects.AllocMap(4)
+		extMap["keep"] = StringValue("retained_value")
+		require.NotZero(t, extRef)
+		v.dirty = true
+		v.Reset()
+		assert.Empty(t, v.Objects.freeMaps, "map created via exported AllocMap must not be recycled")
+		assert.Equal(t, StringValue("retained_value"), extMap["keep"], "externally allocated map must not be wiped on Reset")
 	})
 
 	t.Run("concurrent_for_in_map_and_fused_loop_race_free", func(t *testing.T) {
