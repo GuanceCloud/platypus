@@ -72,6 +72,10 @@
     diagGrokContainer: document.getElementById("diag-grok-container"),
   };
 
+  function compareKeys(a, b) {
+    return a.localeCompare(b);
+  }
+
   function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className) {
@@ -280,9 +284,9 @@
     renderGutterAndHighlights();
     updateCursorStatus();
     if (preset.expect_error) {
-      runCheck(true);
+      void runCheck(true);
     } else {
-      runExecute();
+      void runExecute();
     }
   }
 
@@ -438,10 +442,10 @@
     const output = data.output || {};
 
     const rows = [];
-    Object.keys(added).sort().forEach(function (k) {
+    Object.keys(added).sort(compareKeys).forEach(function (k) {
       rows.push({ kind: "ADDED", cls: "ok", key: k, type: added[k].type, val: formatValue(added[k].value) });
     });
-    Object.keys(modified).sort().forEach(function (k) {
+    Object.keys(modified).sort(compareKeys).forEach(function (k) {
       const m = modified[k];
       rows.push({
         kind: "MODIFIED",
@@ -451,7 +455,7 @@
         val: formatValue(m.before) + "  ->  " + formatValue(m.after),
       });
     });
-    Object.keys(removed).sort().forEach(function (k) {
+    Object.keys(removed).sort(compareKeys).forEach(function (k) {
       rows.push({ kind: "REMOVED", cls: "err", key: k, type: removed[k].type, val: formatValue(removed[k].value) });
     });
 
@@ -496,7 +500,7 @@
       const card = el("div", "card");
       card.appendChild(el("div", "section-heading", "Point Tags"));
       const grid = el("div", "kv-grid");
-      Object.keys(data.tags).sort().forEach(function (k) {
+      Object.keys(data.tags).sort(compareKeys).forEach(function (k) {
         grid.appendChild(el("span", "kv-chip", k + "=" + data.tags[k]));
       });
       card.appendChild(grid);
@@ -562,7 +566,7 @@
       return "return " + st.return_values.map(formatValue).join(", ");
     }
     if (st.locals_diff) {
-      const keys = Object.keys(st.locals_diff).sort();
+      const keys = Object.keys(st.locals_diff).sort(compareKeys);
       if (keys.length > 0) {
         return keys.map(function (k) { return k + "=" + formatValue(st.locals_diff[k]); }).join(", ");
       }
@@ -670,7 +674,7 @@
     }
 
     // Local diffs on this step
-    const diffKeys = st.locals_diff ? Object.keys(st.locals_diff).sort() : [];
+    const diffKeys = st.locals_diff ? Object.keys(st.locals_diff).sort(compareKeys) : [];
     const removedKeys = Array.isArray(st.removed_locals) ? st.removed_locals : [];
     if (diffKeys.length > 0 || removedKeys.length > 0) {
       frag.appendChild(el("div", "section-heading", "Step Local Variable Diff"));
@@ -686,7 +690,7 @@
 
     // Reconstructed current frame locals
     const activeLocals = reconstructLocalsAt(clamped);
-    const localKeys = Object.keys(activeLocals).sort();
+    const localKeys = Object.keys(activeLocals).sort(compareKeys);
     frag.appendChild(el("div", "section-heading", "Frame Locals Snapshot (" + localKeys.length + ")"));
     if (localKeys.length === 0) {
       frag.appendChild(el("div", "empty-state", "No local variables bound in this frame yet."));
@@ -832,14 +836,14 @@
   els.profileBtns.forEach(function (btn) {
     btn.addEventListener("click", function () {
       setProfile(btn.getAttribute("data-profile"));
-      runCheck(false);
+      void runCheck(false);
     });
   });
 
   els.abiBtns.forEach(function (btn) {
     btn.addEventListener("click", function () {
       setWave1(btn.getAttribute("data-abi") === "wave1");
-      runCheck(false);
+      void runCheck(false);
     });
   });
 
@@ -849,10 +853,10 @@
     });
   });
 
-  els.btnCheck.addEventListener("click", function () { runCheck(true); });
-  els.btnCheckInline.addEventListener("click", function () { runCheck(true); });
-  els.btnRun.addEventListener("click", function () { runExecute(); });
-  els.btnRunInline.addEventListener("click", function () { runExecute(); });
+  els.btnCheck.addEventListener("click", function () { void runCheck(true); });
+  els.btnCheckInline.addEventListener("click", function () { void runCheck(true); });
+  els.btnRun.addEventListener("click", function () { void runExecute(); });
+  els.btnRunInline.addEventListener("click", function () { void runExecute(); });
 
   els.btnFormatJson.addEventListener("click", function () {
     const res = validateInputJSON();
@@ -923,13 +927,13 @@
   document.addEventListener("keydown", function (ev) {
     if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
       ev.preventDefault();
-      runExecute();
+      void runExecute();
     } else if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.key.toLowerCase() === "c") {
       ev.preventDefault();
-      runCheck(true);
+      void runCheck(true);
     }
   });
 
   initTheme();
-  fetchPresets();
+  void fetchPresets();
 })();

@@ -49,7 +49,7 @@ if grok(_, "^%{IPV4:client_ip} %{WORD:method} %{NOTSPACE:path} %{INT:status:int}
 }
 `,
 			Input: map[string]any{
-				"message":   "10.24.8.19 POST /api/v1/checkout 502 642.5ms",
+				"message":   "198.51.100.19 POST /api/v1/checkout 502 642.5ms",
 				"host":      "edge-01",
 				"debug_raw": "internal-trace-payload",
 			},

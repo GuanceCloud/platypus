@@ -8,11 +8,11 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"runtime"
-	"strings"
 	"syscall"
 
 	"github.com/GuanceCloud/platypus/pkg/mcp"
@@ -54,7 +54,7 @@ func newUICmd() *cobra.Command {
 			defer stop()
 
 			return srv.ListenAndServe(ctx, func(boundAddr string) {
-				urlStr := "http://" + boundAddr
+				urlStr := (&url.URL{Scheme: "http", Host: boundAddr}).String()
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Platypus Playground listening on %s\n", urlStr)
 				if openBrowser {
 					if openErr := openBrowserFn(urlStr); openErr != nil {
@@ -94,7 +94,8 @@ func newMCPCmd() *cobra.Command {
 }
 
 func openBrowserURL(rawURL string) error {
-	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return fmt.Errorf("refusing to open non-http URL: %q", rawURL)
 	}
 	var c *exec.Cmd
