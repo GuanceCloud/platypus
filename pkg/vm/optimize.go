@@ -1206,6 +1206,11 @@ func instReadsWrites(
 				emitWrite(rawC + uint16(i))
 			}
 		}
+		// OpCallFn slides the callee frame to argBase and popSingleFrame clears
+		// [argBase, max(regHigh, argBase+callee.MaxRegs)) to KindUnbound.
+		for r := uint32(argBase); r < uint32(proto.MaxRegs); r++ {
+			emitWrite(uint16(r))
+		}
 
 	case OpReturn:
 		retBase := inst.A()
@@ -1689,6 +1694,7 @@ func analyzeInlineCandidates(prog *Program) ([]inlineCandidate, bool) {
 			op := inst.Op()
 			switch op {
 			case OpCallFn, OpCallRef, OpCallBuiltin, OpCallRawBuiltin,
+				OpLoadVarOrInput,
 				OpForIterNew, OpForIterNxt, OpForIterNxtKV,
 				OpExit, OpHalt,
 				OpMultiMark, OpMultiPush, OpMultiUnpack:
@@ -1705,7 +1711,7 @@ func analyzeInlineCandidates(prog *Program) ([]inlineCandidate, bool) {
 				markRangeNonDirect(inst.C(), int(inst.B()))
 			case OpNewMap:
 				markRangeNonDirect(inst.C(), int(inst.B())*2)
-			case OpLoadVarOrInput, OpRequireBound, OpJumpIfUnbound:
+			case OpRequireBound, OpJumpIfUnbound:
 				recordClearSlot(inst.A())
 			}
 			if !ok {

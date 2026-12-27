@@ -1078,6 +1078,112 @@ sl = sum_list([1, 2, 3, 4])
 		assert.Equal(t, true, o5.Bool())
 		assert.Equal(t, int64(10), sl.Int())
 	})
+
+	t.Run("fn_reading_input_does_not_leak_caller_dynamic_local_from_SetLocal", func(t *testing.T) {
+		reg := NewRegistryBuilder().
+			MustRegister(&FunctionSpec{
+				Name:    "set_dyn",
+				MinArgs: 0,
+				MaxArgs: 0,
+				Invoke: func(v *VM, _ *CallSite, _ []Value, _ []Value) (int, error) {
+					v.SetLocal("secret", IntValue(999))
+					return 0, nil
+				},
+			}).
+			Build()
+
+		src := `
+fn read_secret() {
+    return secret
+}
+set_dyn()
+r = read_secret()
+`
+		for _, disableOpt := range []bool{false, true} {
+			prog, err := CompileSource("dyn_local_iso.p", src, CompileOptions{
+				Profile:              ProfilePipelineV1,
+				Registry:             reg,
+				LanguageABI:          parser.LanguageABIWave1,
+				DisableOptimizations: disableOpt,
+			})
+			require.NoError(t, err)
+			assertProgramInvariants(t, prog)
+
+			v := Acquire()
+			require.NoError(t, v.Execute(prog, ExecOptions{
+				Input: &oracleInput{data: map[string]any{"secret": int64(42)}},
+			}))
+			got, ok := v.LocalValue("r")
+			require.True(t, ok, "disableOpt=%v", disableOpt)
+			assert.Equal(t, int64(42), got.Int(), "callee must read Input['secret']=42, never caller dynLocal 999 (disableOpt=%v)", disableOpt)
+			Release(v)
+		}
+	})
+
+	t.Run("OpCallFn_sliding_window_clobber_prevents_stale_const_and_checktype_elim", func(t *testing.T) {
+		// Hand-assembled program calling a non-inlineable callee (contains OpExit) at argBase=1.
+		// popSingleFrame clears R1..R2 to KindUnbound on return, so after OpCallFn:
+		//   - R1 must NOT be treated as still holding Int(42)
+		//   - a subsequent OpCheckType R1, int MUST remain and fail with unbound
+		//   - OpJumpIfUnbound R1 MUST NOT be folded away
+		makeProg := func(checkTypeAfter bool) *Program {
+			code := []Inst{
+				EncodeABx(OpLoadIntImm, 1, 42, 0),                // PC 0: R1 (temp) = 42
+				EncodeABC(OpCheckType, 1, uint16(KindInt), 0, 0), // PC 1: check R1 is int
+				EncodeABC(OpCallFn, 1, 1, 0, 1),                  // PC 2: R0 = callee(R1); wipes R1..R2 to Unbound!
+			}
+			if checkTypeAfter {
+				code = append(code,
+					EncodeABC(OpCheckType, 1, uint16(KindInt), 0, 0), // PC 3: must NOT be eliminated!
+					EncodeABC(OpHalt, 0, 0, 0, 0),                    // PC 4
+				)
+			} else {
+				code = append(code,
+					EncodeABC(OpJumpIfUnbound, 1, 0, 5, 0), // PC 3: must jump to PC 5 (R1 is Unbound)
+					EncodeABC(OpMove, 0, 1, 0, 0),          // PC 4: must NOT rewrite to LoadIntImm 0, 42
+					EncodeABC(OpHalt, 0, 0, 0, 0),          // PC 5
+				)
+			}
+			calleeStart := uint32(len(code))
+			// Callee (FnID 1): non-inlineable (contains unreachable OpExit or >16 insts? Use OpCallRef/OpExit).
+			// If R0 == 0 -> OpExit (never taken for R0=42), else return R0.
+			code = append(code,
+				EncodeABC(OpCmpIntImmJumpFalse, 0, 0, uint16(calleeStart+2), cmpImmEq),
+				EncodeABC(OpExit, 0, 0, 0, 0),
+				EncodeABC(OpReturn, 0, 1, 0, 0),
+			)
+			return &Program{
+				Name:      "callfn_clobber.p",
+				Profile:   ProfileArbiterV2,
+				Code:      code,
+				Positions: make([]token.LnColPos, len(code)),
+				Functions: []FunctionProto{
+					{Name: "entry", StartPC: 0, MaxRegs: 3, LocalNames: []string{"res"}},
+					{Name: "callee", StartPC: calleeStart, NumParams: 1, MaxRegs: 2},
+				},
+			}
+		}
+
+		// Case A: OpCheckType R1, int after OpCallFn must survive optimization and error at runtime.
+		pCheck := makeProg(true)
+		optimizeProgram(pCheck)
+		assertProgramInvariants(t, pCheck)
+		err := Run(pCheck, ExecOptions{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "type mismatch: expected int, got unbound")
+
+		// Case B: OpJumpIfUnbound R1 after OpCallFn must survive and take the jump (leaving res=42 from OpCallFn, not clobbered).
+		pJump := makeProg(false)
+		optimizeProgram(pJump)
+		assertProgramInvariants(t, pJump)
+		assert.Greater(t, countOp(pJump, OpJumpIfUnbound), 0, "OpJumpIfUnbound on clobbered argBase reg must not fold")
+		v := Acquire()
+		defer Release(v)
+		require.NoError(t, v.Execute(pJump, ExecOptions{}))
+		res, ok := v.LocalValue("res")
+		require.True(t, ok)
+		assert.Equal(t, int64(42), res.Int())
+	})
 }
 
 // ---- Benchmarks ----
