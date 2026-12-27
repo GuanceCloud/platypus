@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Platypus Playground</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="brand-title">Platypus Playground</span>
+        <span class="brand-badge">Local Sandbox</span>
+      </div>
+
+      <div class="toolbar">
+        <label class="control-group" for="preset-select">
+          <span class="control-label">Preset</span>
+          <select id="preset-select" class="select-input" aria-label="Select preset"></select>
+        </label>
+
+        <div class="segmented" role="group" aria-label="Evaluation Profile">
+          <button type="button" class="seg-btn is-active" data-profile="pipeline" id="profile-pipeline">Pipeline v1</button>
+          <button type="button" class="seg-btn" data-profile="arbiter" id="profile-arbiter">Arbiter v2</button>
+        </div>
+
+        <div class="segmented" role="group" aria-label="Language ABI">
+          <button type="button" class="seg-btn" data-abi="legacy" id="abi-legacy">Legacy</button>
+          <button type="button" class="seg-btn is-active" data-abi="wave1" id="abi-wave1">Wave 1</button>
+        </div>
+
+        <div class="action-group">
+          <button type="button" id="btn-check" class="btn btn-secondary" title="Check syntax, types, and Grok NFA (Ctrl/Cmd+Shift+C)">Check</button>
+          <button type="button" id="btn-run" class="btn btn-primary" title="Run & Trace script (Ctrl/Cmd+Enter)">Run &amp; Trace</button>
+          <button type="button" id="btn-theme" class="btn btn-ghost" title="Toggle Dark/Light theme">Light</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <!-- Left Pane: Script Editor -->
+      <section class="pane pane-editor" aria-label="Platypus Script Editor">
+        <div class="pane-header">
+          <div class="pane-title-wrap">
+            <span class="pane-title">Script</span>
+            <span id="preset-desc" class="pane-subtitle"></span>
+          </div>
+          <div class="pane-meta">
+            <span id="editor-status-pill" class="pill pill-neutral">Ready</span>
+          </div>
+        </div>
+
+        <div class="editor-container">
+          <div id="gutter" class="editor-gutter" aria-hidden="true"></div>
+          <div class="editor-surface">
+            <div id="line-highlights" class="editor-highlights" aria-hidden="true"></div>
+            <textarea
+              id="script-editor"
+              class="code-textarea"
+              spellcheck="false"
+              autocomplete="off"
+              autocapitalize="off"
+              aria-label="Platypus script source code"
+            ></textarea>
+          </div>
+        </div>
+
+        <div class="pane-footer">
+          <span id="cursor-pos" class="mono-muted">Ln 1, Col 1</span>
+          <span id="meta-summary" class="mono-muted">Min ABI: - | Effects: -</span>
+        </div>
+      </section>
+
+      <!-- Right Column: Input JSON (top) + Results Tabs (bottom) -->
+      <div class="right-column">
+        <section class="pane pane-input" aria-label="Input JSON Payload">
+          <div class="pane-header">
+            <div class="pane-title-wrap">
+              <span class="pane-title">Input JSON</span>
+              <span id="input-valid-badge" class="pill pill-ok">Valid JSON</span>
+            </div>
+            <div class="pane-actions">
+              <button type="button" id="btn-format-json" class="btn btn-xs btn-ghost">Format</button>
+              <button type="button" id="btn-check-inline" class="btn btn-xs btn-secondary">Check</button>
+              <button type="button" id="btn-run-inline" class="btn btn-xs btn-primary">Run &amp; Trace</button>
+            </div>
+          </div>
+
+          <textarea
+            id="input-editor"
+            class="code-textarea input-textarea"
+            spellcheck="false"
+            autocomplete="off"
+            autocapitalize="off"
+            aria-label="JSON input object"
+          ></textarea>
+
+          <div class="metrics-bar" id="metrics-bar">
+            <span id="metric-status" class="pill pill-neutral">Idle</span>
+            <span id="metric-duration" class="metric-chip">Duration: -</span>
+            <span id="metric-fuel" class="metric-chip">Fuel: -</span>
+            <span id="metric-steps" class="metric-chip">Steps: -</span>
+            <span id="metric-abi" class="metric-chip">Min ABI: -</span>
+          </div>
+        </section>
+
+        <section class="pane pane-results" aria-label="Execution Results and Analysis">
+          <div class="tab-bar" role="tablist">
+            <button type="button" class="tab-btn is-active" role="tab" aria-selected="true" data-tab="output">
+              Output &amp; Diff <span id="badge-output" class="tab-badge"></span>
+            </button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="trace">
+              Time-Travel Trace <span id="badge-trace" class="tab-badge"></span>
+            </button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="bytecode">
+              Bytecode &amp; Optimizer <span id="badge-bytecode" class="tab-badge"></span>
+            </button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="diagnostics">
+              Diagnostics &amp; Analysis <span id="badge-diagnostics" class="tab-badge"></span>
+            </button>
+          </div>
+
+          <!-- Tab 1: Output & Diff -->
+          <div class="tab-panel is-active" id="panel-output" role="tabpanel">
+            <div id="output-error-banner" class="banner banner-error is-hidden"></div>
+            <div id="output-diff-container" class="panel-section"></div>
+            <div id="output-extras-container" class="panel-section"></div>
+            <div class="panel-section">
+              <div class="section-heading">Final Output JSON</div>
+              <pre id="output-json-view" class="code-block">{}</pre>
+            </div>
+          </div>
+
+          <!-- Tab 2: Time-Travel Trace -->
+          <div class="tab-panel" id="panel-trace" role="tabpanel">
+            <div class="trace-controls">
+              <div class="trace-btn-group">
+                <button type="button" id="trace-first" class="btn btn-xs btn-secondary" title="First step">|&lt;</button>
+                <button type="button" id="trace-prev" class="btn btn-xs btn-secondary" title="Previous step">&lt; Prev</button>
+                <button type="button" id="trace-play" class="btn btn-xs btn-primary" title="Play/Pause replay">Play</button>
+                <button type="button" id="trace-next" class="btn btn-xs btn-secondary" title="Next step">Next &gt;</button>
+                <button type="button" id="trace-last" class="btn btn-xs btn-secondary" title="Last step">&gt;|</button>
+              </div>
+              <input type="range" id="trace-scrubber" class="trace-scrubber" min="0" max="0" value="0" aria-label="Trace step scrubber">
+              <select id="trace-speed" class="select-input select-xs" aria-label="Replay speed">
+                <option value="550">1x</option>
+                <option value="250">2x</option>
+                <option value="90">4x</option>
+              </select>
+              <span id="trace-counter" class="mono-muted trace-counter">0 / 0</span>
+            </div>
+
+            <div id="trace-inspector" class="trace-inspector"></div>
+
+            <div class="trace-table-wrap">
+              <table class="data-table trace-table">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Loc</th>
+                    <th>Event</th>
+                    <th>Fn</th>
+                    <th>Detail</th>
+                    <th>Fuel</th>
+                  </tr>
+                </thead>
+                <tbody id="trace-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Tab 3: Bytecode & Optimizer -->
+          <div class="tab-panel" id="panel-bytecode" role="tabpanel">
+            <div id="bytecode-summary" class="bytecode-summary"></div>
+            <div class="bytecode-split">
+              <div class="bytecode-col">
+                <div class="section-heading">Unoptimized (no_opt)</div>
+                <pre id="bytecode-noopt" class="code-block bytecode-pre"></pre>
+              </div>
+              <div class="bytecode-col">
+                <div class="section-heading">Optimized (opt)</div>
+                <pre id="bytecode-opt" class="code-block bytecode-pre"></pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 4: Diagnostics & Analysis -->
+          <div class="tab-panel" id="panel-diagnostics" role="tabpanel">
+            <div id="diag-list-container" class="panel-section"></div>
+            <div id="diag-meta-container" class="panel-section"></div>
+            <div id="diag-grok-container" class="panel-section"></div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+</body>
+</html>
