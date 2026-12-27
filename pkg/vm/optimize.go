@@ -1225,6 +1225,9 @@ func instReadsWrites(
 		for i := 0; i < cnt; i++ {
 			emitWrite(dstBase + uint16(i))
 		}
+
+	case OpDebugHook:
+		// Debug instrumentation does not read or write VM registers.
 	}
 }
 

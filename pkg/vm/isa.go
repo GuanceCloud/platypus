@@ -118,6 +118,9 @@ const (
 	OpMultiMark   // push len(multiBuf) mark
 	OpMultiPush   // push R[A] onto multiBuf
 	OpMultiUnpack // pop mark, verify count == B, copy into R[A..A+B-1]
+
+	// Debug / trace instrumentation (emitted only when CompileOptions.Debug is true)
+	OpDebugHook // Aux=DebugHookKind, A=payload1, B=payload2, C=payload3
 )
 
 // Inst is a fixed 64-bit register bytecode instruction:
@@ -182,6 +185,13 @@ const (
 	FrameFlagNone     uint8 = 0
 	FrameFlagRefRun   uint8 = 1 << 0 // isolated child script frame pushed by use() / CallRef
 	FrameFlagMultiBuf uint8 = 1 << 1 // OpReturn appends results to vm.multiBuf
+
+	// DebugHookKind values encoded in OpDebugHook.Aux().
+	DebugHookLine        uint8 = 0 // statement/line boundary
+	DebugHookCall        uint8 = 1 // script / user fn entry (A=fnID)
+	DebugHookReturn      uint8 = 2 // script / user fn return (A=retBase, B=retCount, C=1 on exit)
+	DebugHookBuiltinPre  uint8 = 3 // before builtin call (A=argBase or NoReg, B=builtinID, C=callSiteID)
+	DebugHookBuiltinPost uint8 = 4 // after builtin call (A=retBase or NoReg, B=builtinID, C=callSiteID)
 )
 
 // LocalVarDesc records the exact bytecode PC range [StartPC, EndPC) during
