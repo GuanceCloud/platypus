@@ -386,6 +386,7 @@ func (s *ObjectStore) SetList(ref uint32, list []Value) {
 				host[i] = s.toAnyForHostWrite(elem, 0, nil)
 			}
 		} else {
+			s.detachHostListCache(ref, host)
 			slot.flags = 0
 			slot.host = nil
 		}

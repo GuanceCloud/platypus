@@ -697,6 +697,10 @@ func (s *ObjectStore) BoxHostMap(goMap map[string]any) Value {
 
 // BoxHostList wraps a Go []any as an O(1) lazy write-through VM list.
 func (s *ObjectStore) BoxHostList(goList []any) Value {
+	if goList == nil {
+		ref, _ := s.allocListArena(0)
+		return ListRefValue(ref)
+	}
 	var key fromAnyKey
 	if len(goList) > 0 {
 		if ptr := reflect.ValueOf(goList).Pointer(); ptr != 0 {
@@ -722,6 +726,18 @@ func (s *ObjectStore) BoxHostList(goList []any) Value {
 		s.hostListCache[key] = ref
 	}
 	return ListRefValue(ref)
+}
+
+func (s *ObjectStore) detachHostListCache(ref uint32, host []any) {
+	if len(host) == 0 || s.hostListCache == nil {
+		return
+	}
+	if ptr := reflect.ValueOf(host).Pointer(); ptr != 0 {
+		key := fromAnyKey{ptr: ptr, length: len(host)}
+		if cachedRef, exists := s.hostListCache[key]; exists && cachedRef == ref {
+			delete(s.hostListCache, key)
+		}
+	}
 }
 
 func (s *ObjectStore) boxHostElem(raw any) Value {
@@ -1121,9 +1137,18 @@ func (s *ObjectStore) syncListFromBridge(ref uint32, goSlice []any, conv func(va
 	idx := ref - 1
 	slot := &s.listSlots[idx]
 	if slot.flags&listFlagHost != 0 {
-		// goSlice was passed directly as slot.host; if length changed, update reference.
+		// goSlice was passed directly as slot.host; if length changed, update reference and cache.
 		if len(slot.host) != len(goSlice) {
+			s.detachHostListCache(ref, slot.host)
 			slot.host = goSlice
+			if len(goSlice) > 0 {
+				if ptr := reflect.ValueOf(goSlice).Pointer(); ptr != 0 {
+					if s.hostListCache == nil {
+						s.hostListCache = make(map[fromAnyKey]uint32, 4)
+					}
+					s.hostListCache[fromAnyKey{ptr: ptr, length: len(goSlice)}] = ref
+				}
+			}
 		}
 		return
 	}

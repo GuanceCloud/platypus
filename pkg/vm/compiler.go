@@ -1116,6 +1116,50 @@ func chainHasStaticString(chain []*ast.Node, compatFloatEq bool) bool {
 	return false
 }
 
+// isPureNonTrappingExpr reports whether evaluating node is guaranteed to have
+// zero side effects and zero runtime errors. OpConcatN evaluates chain[2:]
+// before performing chain[0] + chain[1], so trailing operands must satisfy this
+// predicate to preserve exact left-to-right error and side-effect ordering.
+func (c *compiler) isPureNonTrappingExpr(node *ast.Node) bool {
+	node = unwrapParens(node)
+	if node == nil {
+		return true
+	}
+	switch node.NodeType {
+	case ast.TypeStringLiteral, ast.TypeIntegerLiteral, ast.TypeFloatLiteral,
+		ast.TypeBoolLiteral, ast.TypeNilLiteral, ast.TypeAttrExpr:
+		return true
+	case ast.TypeIdentifier:
+		if c.prog.Profile == ProfilePipelineV1 {
+			return true
+		}
+		slot, ok := c.resolveVar(node.Identifier().Name)
+		return ok && !c.maybeUnbound[slot]
+	default:
+		if _, foldedStr, ok := tryFoldConstExpr(node, c.prog.CompatFloatIntEq, 0); ok && !foldedStr {
+			return true
+		}
+		return false
+	}
+}
+
+func (c *compiler) canEmitConcatN(chain []*ast.Node) bool {
+	if len(chain) < 3 || len(chain) > maxConcatNOperands {
+		return false
+	}
+	if !chainHasStaticString(chain, c.prog.CompatFloatIntEq) {
+		return false
+	}
+	// chain[0] and chain[1] are always evaluated before the first binary `+`;
+	// every trailing operand chain[2:] must be pure and non-trapping.
+	for i := 2; i < len(chain); i++ {
+		if !c.isPureNonTrappingExpr(chain[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *compiler) tryCompileMapShape(ml *ast.MapLiteral, dst uint16) (bool, error) {
 	n := len(ml.KeyValeList)
 	rawKeys := make([]string, n)
@@ -2655,7 +2699,7 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 		saved := c.nextReg
 		if ae.Op == ast.ADD && c.optimizationsEnabled() {
 			chain := collectAddChain(node)
-			if len(chain) >= 3 && len(chain) <= maxConcatNOperands && chainHasStaticString(chain, c.prog.CompatFloatIntEq) {
+			if c.canEmitConcatN(chain) {
 				base, err := c.allocBlockRegs(len(chain), ae.OpPos)
 				if err != nil {
 					return err

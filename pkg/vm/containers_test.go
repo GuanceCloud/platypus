@@ -651,6 +651,23 @@ nl_len = len(nl)
 		outL, _ := store.ToAny(lVal)
 		assert.Equal(t, int64(777), outL.([]any)[0])
 		assert.Equal(t, int64(777), hostList[0])
+
+		// SetList with different length detaches hostList and clears stale hostListCache entry.
+		freshHost := []any{int64(1), int64(2)}
+		v1 := store.BoxHostList(freshHost)
+		store.SetList(v1.Ref, []Value{IntValue(10), IntValue(20), IntValue(30)})
+		v2 := store.BoxHostList(freshHost)
+		assert.NotEqual(t, v1.Ref, v2.Ref, "re-boxing detached hostList must allocate fresh handle instead of hitting stale cache")
+		len1, ok1 := store.ListLen(v1)
+		len2, ok2 := store.ListLen(v2)
+		require.True(t, ok1)
+		require.True(t, ok2)
+		assert.Equal(t, 3, len1)
+		assert.Equal(t, 2, len2)
+		require.NoError(t, store.listSetElem(v2.Ref, 0, IntValue(55)))
+		assert.Equal(t, int64(55), freshHost[0])
+		e10, _ := store.ListGet(v1, 0)
+		assert.Equal(t, int64(10), e10.Int())
 	})
 
 	t.Run("cyclic_host_containers_and_subslice_aliasing_and_debugger_json", func(t *testing.T) {
@@ -831,6 +848,73 @@ v_g14 = m["g14"]
 		assert.Equal(t, int64(10), gotInit.Int())
 		gotG14, _ := v.LocalValue("v_g14")
 		assert.Equal(t, int64(14), gotG14.Int())
+
+		// Unvisited nested host child returned or inserted+returned by Tier-2 legacy builtin
+		// MUST retain live aliasing to the backing host container!
+		legGetSub := NewLegacyV1FunctionSpec("leg_get_sub", nil, func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
+			val, _, err := runtime.RunStmt(ctx, expr.Param[0])
+			if err != nil {
+				return err
+			}
+			m := val.(map[string]any)
+			ctx.Regs.ReturnAppend(m["sub"], ast.Map)
+			return nil
+		}, EffectPure)
+		legInsertAndReturn := NewLegacyV1FunctionSpec("leg_insert_child", nil, func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
+			val, _, err := runtime.RunStmt(ctx, expr.Param[0])
+			if err != nil {
+				return err
+			}
+			m := val.(map[string]any)
+			child := map[string]any{"v": int64(1)}
+			m["added"] = child
+			ctx.Regs.ReturnAppend(child, ast.Map)
+			return nil
+		}, EffectPure)
+		legGetSubList := NewLegacyV1FunctionSpec("leg_get_sub_list", nil, func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
+			val, _, err := runtime.RunStmt(ctx, expr.Param[0])
+			if err != nil {
+				return err
+			}
+			m := val.(map[string]any)
+			ctx.Regs.ReturnAppend(m["arr"], ast.List)
+			return nil
+		}, EffectPure)
+
+		nestedHost := map[string]any{
+			"sub": map[string]any{"x": int64(1)},
+			"arr": []any{int64(10), int64(20)},
+		}
+		nestedIn := &hostMapInput{data: map[string]any{"hm": nestedHost}}
+		regAlias := NewRegistryBuilder().
+			MustRegister(&legGetSub).
+			MustRegister(&legInsertAndReturn).
+			MustRegister(&legGetSubList).
+			Build()
+		aliasProg, err := CompileSource("bridge_child_alias.p", `
+hm_ref = hm
+sub = leg_get_sub(hm_ref)
+sub["x"] = 99
+seen_x = hm_ref["sub"]["x"]
+added = leg_insert_child(hm_ref)
+added["v"] = 123
+seen_v = hm_ref["added"]["v"]
+arr = leg_get_sub_list(hm_ref)
+arr[0] = 777
+seen_a0 = hm_ref["arr"][0]
+`, CompileOptions{Profile: ProfilePipelineV1, Registry: regAlias})
+		require.NoError(t, err)
+		require.NoError(t, v.Execute(aliasProg, ExecOptions{Input: nestedIn}))
+
+		assert.Equal(t, int64(99), nestedHost["sub"].(map[string]any)["x"], "mutating returned unvisited host sub-map must write through")
+		assert.Equal(t, int64(123), nestedHost["added"].(map[string]any)["v"], "mutating legacy-inserted returned child map must write through")
+		assert.Equal(t, int64(777), nestedHost["arr"].([]any)[0], "mutating returned unvisited host sub-list must write through")
+		sx, _ := v.LocalValue("seen_x")
+		assert.Equal(t, int64(99), sx.Int())
+		sv, _ := v.LocalValue("seen_v")
+		assert.Equal(t, int64(123), sv.Int())
+		sa0, _ := v.LocalValue("seen_a0")
+		assert.Equal(t, int64(777), sa0.Int())
 	})
 }
 
@@ -1020,6 +1104,89 @@ out = join3("api", "v2", "metrics")
 		outVal, ok := v.LocalValue("out")
 		require.True(t, ok)
 		assert.Equal(t, "api/v2/metrics", outVal.Str)
+	})
+
+	t.Run("error_and_side_effect_ordering_guards", func(t *testing.T) {
+		boomCalled := 0
+		reg := NewRegistryBuilder().
+			MustRegister(&FunctionSpec{
+				Name:    "boom",
+				MinArgs: 0,
+				MaxArgs: 0,
+				Invoke: func(_ *VM, _ *CallSite, _ []Value, dst []Value) (int, error) {
+					boomCalled++
+					dst[0] = StringValue("!")
+					return 1, nil
+				},
+			}).
+			Build()
+
+		// 1. Trapping trailing expr (1 / z) must NOT preempt earlier type error (a + "bad").
+		divSrc := `a = 1; z = 0; r = a + "bad" + (1 / z)`
+		pDivOpt, err := CompileSource("div_order.p", divSrc, CompileOptions{Profile: ProfileArbiterV2})
+		require.NoError(t, err)
+		assert.False(t, programContainsOp(pDivOpt, OpConcatN), "trapping tail must not fold into OpConcatN")
+		errDiv := Run(pDivOpt, ExecOptions{})
+		require.Error(t, errDiv)
+		assert.Contains(t, errDiv.Error(), "unsupported operand type")
+
+		// 2. Side-effecting trailing call boom() must NOT execute if earlier a + "bad" fails.
+		callTypeSrc := `a = 1; r = a + "bad" + boom()`
+		pCallType, err := CompileSource("call_type_order.p", callTypeSrc, CompileOptions{Profile: ProfileArbiterV2, Registry: reg})
+		require.NoError(t, err)
+		boomCalled = 0
+		errCallType := Run(pCallType, ExecOptions{})
+		require.Error(t, errCallType)
+		assert.Contains(t, errCallType.Error(), "unsupported operand type")
+		assert.Equal(t, 0, boomCalled, "boom() must not be called when earlier + errors")
+
+		// 3. Side-effecting trailing call boom() must NOT execute if earlier concat exceeds MaxStringBytes.
+		callLimSrc := `a = "123456"; r = a + "789012" + boom()`
+		pCallLim, err := CompileSource("call_lim_order.p", callLimSrc, CompileOptions{Profile: ProfileArbiterV2, Registry: reg})
+		require.NoError(t, err)
+		boomCalled = 0
+		errCallLim := Run(pCallLim, ExecOptions{MaxStringBytes: 10})
+		require.Error(t, errCallLim)
+		assert.Contains(t, errCallLim.Error(), ErrMemoryLimitExceeded.Error())
+		assert.Equal(t, 0, boomCalled, "boom() must not be called when earlier + exceeds MaxStringBytes")
+
+		// 4. Possibly-unbound ArbiterV2 identifier (e.g., declared in for-loop post stmt)
+		//    in tail must NOT preempt earlier type error.
+		unboundSrc := `
+a = 1
+for i = 0; i < 2; u = "later" {
+    r = a + "bad" + u
+}
+`
+		pUnbound, err := CompileSource("unbound_order.p", unboundSrc, CompileOptions{Profile: ProfileArbiterV2})
+		require.NoError(t, err)
+		assert.False(t, programContainsOp(pUnbound, OpConcatN), "maybeUnbound ArbiterV2 identifier in tail must not fold into OpConcatN")
+		errUnbound := Run(pUnbound, ExecOptions{})
+		require.Error(t, errUnbound)
+		assert.Contains(t, errUnbound.Error(), "unsupported operand type")
+
+		// 5. Pure prefix before impure tail AND impure head with pure tail STILL fuse into OpConcatN!
+		prefixSrc := `a = "x"; b = "y"; r = a + "/" + b + "/" + boom()`
+		pPrefix, err := CompileSource("pure_prefix.p", prefixSrc, CompileOptions{Profile: ProfileArbiterV2, Registry: reg})
+		require.NoError(t, err)
+		assert.True(t, programContainsOp(pPrefix, OpConcatN), "pure prefix before impure tail should still fuse")
+		boomCalled = 0
+		v := Acquire()
+		defer Release(v)
+		require.NoError(t, v.Execute(pPrefix, ExecOptions{}))
+		assert.Equal(t, 1, boomCalled)
+		gotP, _ := v.LocalValue("r")
+		assert.Equal(t, "x/y/!", gotP.Str)
+
+		headSrc := `b = "y"; c = "z"; r = boom() + "/" + b + "/" + c`
+		pHead, err := CompileSource("impure_head.p", headSrc, CompileOptions{Profile: ProfileArbiterV2, Registry: reg})
+		require.NoError(t, err)
+		assert.True(t, programContainsOp(pHead, OpConcatN), "impure chain[0] with pure tail should fuse")
+		boomCalled = 0
+		require.NoError(t, v.Execute(pHead, ExecOptions{}))
+		assert.Equal(t, 1, boomCalled)
+		gotH, _ := v.LocalValue("r")
+		assert.Equal(t, "!/y/z", gotH.Str)
 	})
 }
 

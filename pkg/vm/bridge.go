@@ -362,21 +362,7 @@ func (s *bridgeSyncState) toAnyTracked(store *ObjectStore, v Value, depth int) (
 }
 
 func (s *bridgeSyncState) fromAnyTracked(store *ObjectStore, val any, dt ast.DType) Value {
-	return s.fromAnyRec(store, val, dt, 0, nil, nil)
-}
-
-func (s *bridgeSyncState) fromAnyRec(
-	store *ObjectStore,
-	val any,
-	dt ast.DType,
-	depth int,
-	seenMaps map[uintptr]uint32,
-	seenLists map[sliceIdentity]uint32,
-) Value {
 	if val == nil || dt == ast.Nil {
-		return NilValue()
-	}
-	if depth >= maxContainerDepth {
 		return NilValue()
 	}
 	switch dt {
@@ -385,86 +371,26 @@ func (s *bridgeSyncState) fromAnyRec(
 		if !ok {
 			return NilValue()
 		}
-		ptr := reflect.ValueOf(raw).Pointer()
-		if ptr != 0 && s.mapPtrToRef != nil {
+		if ptr := reflect.ValueOf(raw).Pointer(); ptr != 0 && s.mapPtrToRef != nil {
 			if ref, exists := s.mapPtrToRef[ptr]; exists {
 				return MapRefValue(ref)
 			}
 		}
-		if ptr != 0 && store.hostMapCache != nil {
-			if ref, exists := store.hostMapCache[ptr]; exists {
-				return MapRefValue(ref)
-			}
-		}
-		if ptr != 0 && seenMaps != nil {
-			if ref, exists := seenMaps[ptr]; exists {
-				return MapRefValue(ref)
-			}
-		}
-		if len(raw) <= smallMapMaxEntries {
-			ref := store.AllocSmallMap(len(raw))
-			if ptr != 0 {
-				if seenMaps == nil {
-					seenMaps = make(map[uintptr]uint32, 4)
-				}
-				seenMaps[ptr] = ref
-			}
-			for k, elem := range raw {
-				ev, edt := ast.DectDataType(elem)
-				store.MapSet(ref, k, s.fromAnyRec(store, ev, edt, depth+1, seenMaps, seenLists))
-			}
-			return MapRefValue(ref)
-		}
-		ref, m := store.allocHashMap(len(raw))
-		if ptr != 0 {
-			if seenMaps == nil {
-				seenMaps = make(map[uintptr]uint32, 4)
-			}
-			seenMaps[ptr] = ref
-		}
-		for k, elem := range raw {
-			ev, edt := ast.DectDataType(elem)
-			m[k] = s.fromAnyRec(store, ev, edt, depth+1, seenMaps, seenLists)
-		}
-		return MapRefValue(ref)
+		return store.BoxHostMap(raw)
 	case ast.List:
 		raw, ok := val.([]any)
 		if !ok {
 			return NilValue()
 		}
-		var id sliceIdentity
 		if len(raw) > 0 {
-			if ptr := reflect.ValueOf(raw).Pointer(); ptr != 0 {
-				id = sliceIdentity{ptr: ptr, length: len(raw)}
-				if s.listPtrToRef != nil {
-					if ref, exists := s.listPtrToRef[id]; exists {
-						return ListRefValue(ref)
-					}
-				}
-				if store.hostListCache != nil {
-					if ref, exists := store.hostListCache[fromAnyKey{ptr: id.ptr, length: id.length}]; exists {
-						return ListRefValue(ref)
-					}
-				}
-				if seenLists != nil {
-					if ref, exists := seenLists[id]; exists {
-						return ListRefValue(ref)
-					}
+			if ptr := reflect.ValueOf(raw).Pointer(); ptr != 0 && s.listPtrToRef != nil {
+				id := sliceIdentity{ptr: ptr, length: len(raw)}
+				if ref, exists := s.listPtrToRef[id]; exists {
+					return ListRefValue(ref)
 				}
 			}
 		}
-		ref, list := store.allocListArena(len(raw))
-		if id.ptr != 0 {
-			if seenLists == nil {
-				seenLists = make(map[sliceIdentity]uint32, 4)
-			}
-			seenLists[id] = ref
-		}
-		for i, elem := range raw {
-			ev, edt := ast.DectDataType(elem)
-			list[i] = s.fromAnyRec(store, ev, edt, depth+1, seenMaps, seenLists)
-		}
-		return ListRefValue(ref)
+		return store.BoxHostList(raw)
 	default:
 		return store.FromAny(val, dt)
 	}
