@@ -385,11 +385,11 @@ func instIsPureTempWrite(inst Inst) (uint16, bool) {
 func instCanFuseMove(op OpCode) (dstIsA bool, dstIsC bool) {
 	switch op {
 	case OpLoadConst, OpLoadIntImm, OpLoadNil, OpLoadBool, OpLoadUnbound, OpMove,
-		OpAdd, OpAddIntImm, OpSub, OpMul, OpMulIntImm, OpDiv, OpMod, OpModIntImm,
+		OpAdd, OpAddIntImm, OpConcatN, OpSub, OpMul, OpMulIntImm, OpDiv, OpMod, OpModIntImm,
 		OpNeg, OpPos, OpNot,
 		OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte,
 		OpIn, OpInConstList, OpInConstSet,
-		OpNewList, OpNewMap, OpIndexGet, OpSlice:
+		OpNewList, OpNewMap, OpNewMapShape, OpIndexGet, OpSlice:
 		return true, false
 	case OpLoadVarOrInput:
 		return false, true
@@ -1118,7 +1118,7 @@ func instReadsWrites(
 		emitRead(inst.B())
 		emitWrite(inst.A())
 
-	case OpNewList:
+	case OpNewList, OpConcatN:
 		n := int(inst.B())
 		base := inst.C()
 		for i := 0; i < n; i++ {
@@ -1131,6 +1131,17 @@ func instReadsWrites(
 		base := inst.C()
 		for i := 0; i < n; i++ {
 			emitRead(base + uint16(i))
+		}
+		emitWrite(inst.A())
+
+	case OpNewMapShape:
+		shapeID := int(inst.B())
+		if shapeID < len(prog.MapShapes) {
+			n := len(prog.MapShapes[shapeID].Keys)
+			base := inst.C()
+			for i := 0; i < n; i++ {
+				emitRead(base + uint16(i))
+			}
 		}
 		emitWrite(inst.A())
 
@@ -1710,10 +1721,15 @@ func analyzeInlineCandidates(prog *Program) ([]inlineCandidate, bool) {
 				if nRet > 1 {
 					markRangeNonDirect(inst.A(), nRet)
 				}
-			case OpNewList:
+			case OpNewList, OpConcatN:
 				markRangeNonDirect(inst.C(), int(inst.B()))
 			case OpNewMap:
 				markRangeNonDirect(inst.C(), int(inst.B())*2)
+			case OpNewMapShape:
+				shapeID := int(inst.B())
+				if shapeID < len(prog.MapShapes) {
+					markRangeNonDirect(inst.C(), len(prog.MapShapes[shapeID].Keys))
+				}
 			case OpRequireBound, OpJumpIfUnbound:
 				recordClearSlot(inst.A())
 			}
@@ -1804,7 +1820,7 @@ func mapInstRegs(inst Inst, mapReg func(uint16) uint16, off uint16, sliceSpecs *
 		OpIndexGet, OpIndexSet:
 		return setInstB(setInstA(inst, mapReg(inst.A())), mapReg(inst.B())).SetC(mapReg(inst.C())), true
 
-	case OpNewList, OpNewMap:
+	case OpNewList, OpNewMap, OpNewMapShape, OpConcatN:
 		return setInstA(inst, mapReg(inst.A())).SetC(inst.C() + off), true
 
 	case OpSlice:

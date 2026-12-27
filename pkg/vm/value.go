@@ -13,7 +13,6 @@ import (
 	"reflect"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
-	"github.com/spf13/cast"
 )
 
 // Kind identifies the runtime tag stored in a 32-byte Value.
@@ -285,17 +284,29 @@ type eqPair struct {
 // ObjectStore owns heap containers referenced by Value.Ref (1-based).
 // Containers are released on VM.Reset with bounded capacity guards.
 type ObjectStore struct {
-	Lists       [][]Value
-	Maps        []map[string]Value
-	Externals   []any
-	ConstLists  [][]Value // read-only view of Program.ConstLists during execution
+	Lists      [][]Value
+	Maps       []map[string]Value
+	Externals  []any
+	ConstLists [][]Value // read-only view of Program.ConstLists during execution
+
+	listSlots     []listSlot
+	listArena     []Value
+	listArenaUsed int
+
+	mapSlots          []mapSlot
+	mapEntryArena     []mapEntry
+	mapEntryArenaUsed int
+
+	hostMapCache  map[uintptr]uint32
+	hostListCache map[fromAnyKey]uint32
+
 	freeMaps    []map[string]Value
 	mapPoolable uint64 // bit i marks Maps[i] (i < 64) eligible for cleared reuse on Reset
 	dirty       bool
 }
 
-// ListSlice returns the backing slice for a KindList Value, supporting both
-// mutable ObjectStore lists and immutable Program.ConstLists.
+// ListSlice returns the backing slice for a KindList Value, supporting
+// immutable Program.ConstLists, VM lists, and lazy host lists.
 func (s *ObjectStore) ListSlice(v Value) ([]Value, bool) {
 	if v.Flags&ValueFlagConstList != 0 {
 		if v.Ref == 0 || int(v.Ref) > len(s.ConstLists) {
@@ -314,6 +325,7 @@ func (s *ObjectStore) AllocList(initCap int) (uint32, []Value) {
 		list = []Value{}
 	}
 	s.Lists = append(s.Lists, list)
+	s.listSlots = append(s.listSlots, listSlot{})
 	s.dirty = true
 	return uint32(len(s.Lists)), list
 }
@@ -323,42 +335,62 @@ func (s *ObjectStore) PutList(list []Value) uint32 {
 		list = []Value{}
 	}
 	s.Lists = append(s.Lists, list)
+	s.listSlots = append(s.listSlots, listSlot{})
 	s.dirty = true
 	return uint32(len(s.Lists))
 }
 
 func (s *ObjectStore) GetList(ref uint32) ([]Value, bool) {
-	if ref == 0 || int(ref) > len(s.Lists) {
+	if ref == 0 || int(ref) > len(s.listSlots) {
 		return nil, false
 	}
-	return s.Lists[ref-1], true
+	idx := ref - 1
+	slot := &s.listSlots[idx]
+	if slot.flags&listFlagHost != 0 {
+		host := slot.host
+		mat := make([]Value, len(host))
+		s.Lists[idx] = mat
+		slot.flags = listFlagHostSync
+		for i, elem := range host {
+			mat[i] = s.boxHostElem(elem)
+		}
+		return mat, true
+	}
+	if slot.flags&listFlagArena != 0 {
+		orig := s.Lists[idx]
+		cp := make([]Value, len(orig))
+		copy(cp, orig)
+		s.Lists[idx] = cp
+		slot.flags &^= listFlagArena
+		return cp, true
+	}
+	return s.Lists[idx], true
 }
 
 func (s *ObjectStore) SetList(ref uint32, list []Value) {
-	if ref > 0 && int(ref) <= len(s.Lists) {
-		s.Lists[ref-1] = list
+	if ref == 0 || int(ref) > len(s.listSlots) {
+		return
 	}
-}
-
-// allocMap allocates a VM-owned map eligible for bounded cleared recycling on
-// Reset when initCap <= maxPooledMapEntries.
-func (s *ObjectStore) allocMap(initCap int) (uint32, map[string]Value) {
-	var m map[string]Value
-	if initCap <= maxPooledMapEntries && len(s.freeMaps) > 0 {
-		last := len(s.freeMaps) - 1
-		m = s.freeMaps[last]
-		s.freeMaps[last] = nil
-		s.freeMaps = s.freeMaps[:last]
-	} else {
-		m = make(map[string]Value, initCap)
+	if list == nil {
+		list = []Value{}
 	}
-	idx := len(s.Maps)
-	s.Maps = append(s.Maps, m)
-	s.dirty = true
-	if initCap <= maxPooledMapEntries && idx < 64 {
-		s.mapPoolable |= uint64(1) << uint(idx)
+	idx := ref - 1
+	s.Lists[idx] = list
+	slot := &s.listSlots[idx]
+	slot.flags &^= listFlagArena
+	if slot.flags&(listFlagHost|listFlagHostSync) != 0 {
+		host := slot.host
+		if len(list) == len(host) {
+			slot.flags = listFlagHostSync
+			for i, elem := range list {
+				host[i] = s.toAnyForHostWrite(elem, 0, nil)
+			}
+		} else {
+			s.detachHostListCache(ref, host)
+			slot.flags = 0
+			slot.host = nil
+		}
 	}
-	return uint32(idx + 1), m
 }
 
 // AllocMap allocates a new map in the ObjectStore. Because the raw Go map is
@@ -367,15 +399,9 @@ func (s *ObjectStore) allocMap(initCap int) (uint32, map[string]Value) {
 func (s *ObjectStore) AllocMap(initCap int) (uint32, map[string]Value) {
 	m := make(map[string]Value, initCap)
 	s.Maps = append(s.Maps, m)
+	s.mapSlots = append(s.mapSlots, mapSlot{kind: mapKindHash})
 	s.dirty = true
 	return uint32(len(s.Maps)), m
-}
-
-func (s *ObjectStore) getMap(ref uint32) (map[string]Value, bool) {
-	if ref == 0 || int(ref) > len(s.Maps) {
-		return nil, false
-	}
-	return s.Maps[ref-1], true
 }
 
 func (s *ObjectStore) markMapUnpoolable(ref uint32) {
@@ -384,15 +410,34 @@ func (s *ObjectStore) markMapUnpoolable(ref uint32) {
 	}
 }
 
+// GetMap returns the Go map[string]Value for ref, transparently promoting small
+// flat maps and materializing lazy host maps on demand while preserving
+// write-through consistency and opting out of freeMaps recycling.
 func (s *ObjectStore) GetMap(ref uint32) (map[string]Value, bool) {
-	if ref == 0 || int(ref) > len(s.Maps) {
+	if ref == 0 || int(ref) > len(s.mapSlots) {
 		return nil, false
 	}
-	// External callers may mutate beyond bounds or retain the map; opt out of recycling.
-	if ref <= 64 {
-		s.mapPoolable &^= uint64(1) << uint(ref-1)
+	idx := ref - 1
+	slot := &s.mapSlots[idx]
+	switch slot.kind {
+	case mapKindHash:
+		// External callers may mutate beyond bounds or retain the map; opt out of recycling.
+		s.markMapUnpoolable(ref)
+		return s.Maps[idx], true
+	case mapKindFlat:
+		return s.promoteFlatToHash(ref, false, 0), true
+	default: // mapKindHost
+		host := slot.host
+		vmMap := make(map[string]Value, len(host))
+		s.Maps[idx] = vmMap
+		slot.kind = mapKindHash
+		slot.hostSync = true
+		s.markMapUnpoolable(ref)
+		for k, rawV := range host {
+			vmMap[k] = s.boxHostElem(rawV)
+		}
+		return vmMap, true
 	}
-	return s.Maps[ref-1], true
 }
 
 func (s *ObjectStore) AllocExternal(v any) uint32 {
@@ -409,20 +454,32 @@ func (s *ObjectStore) GetExternal(ref uint32) (any, bool) {
 }
 
 func (s *ObjectStore) Reset() {
-	if len(s.Lists) > 0 || cap(s.Lists) > maxPooledListSlots {
-		if cap(s.Lists) > maxPooledListSlots {
+	if len(s.Lists) > 0 || cap(s.Lists) > maxPooledListSlots || cap(s.listSlots) > maxPooledListSlots {
+		if cap(s.Lists) > maxPooledListSlots || cap(s.listSlots) > maxPooledListSlots {
 			s.Lists = nil
+			s.listSlots = nil
 		} else {
 			for i := range s.Lists {
 				s.Lists[i] = nil
+				s.listSlots[i] = listSlot{}
 			}
 			s.Lists = s.Lists[:0]
+			s.listSlots = s.listSlots[:0]
 		}
 	}
 
-	if len(s.Maps) > 0 || cap(s.Maps) > maxPooledMapSlots {
-		if cap(s.Maps) > maxPooledMapSlots {
+	if cap(s.listArena) > maxPooledListArena {
+		s.listArena = nil
+		s.listArenaUsed = 0
+	} else if s.listArenaUsed > 0 {
+		clearValueSlice(s.listArena[:s.listArenaUsed])
+		s.listArenaUsed = 0
+	}
+
+	if len(s.Maps) > 0 || cap(s.Maps) > maxPooledMapSlots || cap(s.mapSlots) > maxPooledMapSlots {
+		if cap(s.Maps) > maxPooledMapSlots || cap(s.mapSlots) > maxPooledMapSlots {
 			s.Maps = nil
+			s.mapSlots = nil
 			s.freeMaps = nil
 		} else {
 			poolable := s.mapPoolable
@@ -435,10 +492,40 @@ func (s *ObjectStore) Reset() {
 					s.freeMaps = append(s.freeMaps, m)
 				}
 				s.Maps[i] = nil
+				s.mapSlots[i] = mapSlot{}
 			}
 			s.Maps = s.Maps[:0]
+			s.mapSlots = s.mapSlots[:0]
 		}
 		s.mapPoolable = 0
+	}
+
+	if cap(s.mapEntryArena) > maxPooledMapEntryArena {
+		s.mapEntryArena = nil
+		s.mapEntryArenaUsed = 0
+	} else if s.mapEntryArenaUsed > 0 {
+		clearMapEntrySlice(s.mapEntryArena[:s.mapEntryArenaUsed])
+		s.mapEntryArenaUsed = 0
+	}
+
+	if s.hostMapCache != nil {
+		if len(s.hostMapCache) > maxPooledHostCacheEntries {
+			s.hostMapCache = nil
+		} else {
+			for k := range s.hostMapCache {
+				delete(s.hostMapCache, k)
+			}
+		}
+	}
+
+	if s.hostListCache != nil {
+		if len(s.hostListCache) > maxPooledHostCacheEntries {
+			s.hostListCache = nil
+		} else {
+			for k := range s.hostListCache {
+				delete(s.hostListCache, k)
+			}
+		}
 	}
 
 	if len(s.Externals) > 0 || cap(s.Externals) > maxPooledExtSlots {
@@ -475,27 +562,10 @@ func (s *ObjectStore) fromAnyRec(val any, dtype ast.DType, depth int, seen map[f
 	if val == nil || dtype == ast.Nil {
 		return NilValue()
 	}
+	if sv, ok := fromAnyScalar(val, dtype); ok {
+		return sv
+	}
 	switch dtype {
-	case ast.Int:
-		if n, ok := val.(int64); ok {
-			return IntValue(n)
-		}
-		return IntValue(cast.ToInt64(val))
-	case ast.Float:
-		if f, ok := val.(float64); ok {
-			return FloatValue(f)
-		}
-		return FloatValue(cast.ToFloat64(val))
-	case ast.Bool:
-		if b, ok := val.(bool); ok {
-			return BoolValue(b)
-		}
-		return BoolValue(cast.ToBool(val))
-	case ast.String:
-		if str, ok := val.(string); ok {
-			return StringValue(str)
-		}
-		return StringValue(cast.ToString(val))
 	case ast.List:
 		raw, ok := val.([]any)
 		if !ok {
@@ -516,8 +586,7 @@ func (s *ObjectStore) fromAnyRec(val any, dtype ast.DType, depth int, seen map[f
 				}
 			}
 		}
-		list := make([]Value, len(raw))
-		ref := s.PutList(list)
+		ref, list := s.allocListArena(len(raw))
 		rv := ListRefValue(ref)
 		if key.ptr != 0 {
 			if seen == nil {
@@ -547,7 +616,22 @@ func (s *ObjectStore) fromAnyRec(val any, dtype ast.DType, depth int, seen map[f
 				}
 			}
 		}
-		ref, m := s.allocMap(len(raw))
+		if len(raw) <= smallMapMaxEntries {
+			ref := s.AllocSmallMap(len(raw))
+			rv := MapRefValue(ref)
+			if key.ptr != 0 {
+				if seen == nil {
+					seen = make(map[fromAnyKey]Value, 4)
+				}
+				seen[key] = rv
+			}
+			for k, elem := range raw {
+				v, dt := ast.DectDataType(elem)
+				s.MapSet(ref, k, s.fromAnyRec(v, dt, depth+1, seen))
+			}
+			return rv
+		}
+		ref, m := s.allocHashMap(len(raw))
 		rv := MapRefValue(ref)
 		if key.ptr != 0 {
 			if seen == nil {
@@ -560,8 +644,6 @@ func (s *ObjectStore) fromAnyRec(val any, dtype ast.DType, depth int, seen map[f
 			m[k] = s.fromAnyRec(v, dt, depth+1, seen)
 		}
 		return rv
-	case ast.Void:
-		return VoidValue()
 	default:
 		return ExternalRefValue(s.AllocExternal(val))
 	}
@@ -589,7 +671,29 @@ func (s *ObjectStore) toAnyRec(v Value, depth int, seen map[objKey]any) (any, as
 	case KindString:
 		return v.Str, ast.String
 	case KindList:
-		list, ok := s.ListSlice(v)
+		if v.Flags&ValueFlagConstList == 0 {
+			if v.Ref == 0 || int(v.Ref) > len(s.listSlots) {
+				return []any{}, ast.List
+			}
+			idx := v.Ref - 1
+			slot := &s.listSlots[idx]
+			if slot.flags&listFlagHost != 0 {
+				return slot.host, ast.List
+			}
+			key := objKey{kind: KindList, ref: v.Ref, flags: v.Flags}
+			if seen != nil {
+				if prev, exists := seen[key]; exists {
+					return prev, ast.List
+				}
+			}
+			if depth >= maxContainerDepth {
+				return nil, ast.Nil
+			}
+			if slot.flags&listFlagHostSync != 0 {
+				return s.syncListSlotToHost(idx, depth, seen), ast.List
+			}
+		}
+		list, _, ok := s.listIterTarget(v)
 		if !ok {
 			return []any{}, ast.List
 		}
@@ -616,9 +720,13 @@ func (s *ObjectStore) toAnyRec(v Value, depth int, seen map[objKey]any) (any, as
 		}
 		return out, ast.List
 	case KindMap:
-		m, ok := s.getMap(v.Ref)
-		if !ok {
+		if v.Ref == 0 || int(v.Ref) > len(s.mapSlots) {
 			return map[string]any{}, ast.Map
+		}
+		idx := v.Ref - 1
+		slot := &s.mapSlots[idx]
+		if slot.kind == mapKindHost {
+			return slot.host, ast.Map
 		}
 		key := objKey{kind: KindMap, ref: v.Ref, flags: v.Flags}
 		if seen != nil {
@@ -629,6 +737,26 @@ func (s *ObjectStore) toAnyRec(v Value, depth int, seen map[objKey]any) (any, as
 		if depth >= maxContainerDepth {
 			return nil, ast.Nil
 		}
+		if slot.host != nil {
+			return s.syncMapSlotToHost(idx, depth, seen), ast.Map
+		}
+		if slot.kind == mapKindFlat {
+			entries := slot.entries
+			out := make(map[string]any, len(entries))
+			if seen != nil {
+				seen[key] = out
+			}
+			for i := range entries {
+				elem := entries[i].val
+				if (elem.Kind == KindList || elem.Kind == KindMap) && seen == nil {
+					seen = make(map[objKey]any, 4)
+					seen[key] = out
+				}
+				out[entries[i].key], _ = s.toAnyRec(elem, depth+1, seen)
+			}
+			return out, ast.Map
+		}
+		m := s.Maps[idx]
 		out := make(map[string]any, len(m))
 		if seen != nil {
 			seen[key] = out
@@ -660,11 +788,11 @@ func (s *ObjectStore) Truthy(v Value) bool {
 	case KindString:
 		return len(v.Str) != 0
 	case KindList:
-		list, ok := s.ListSlice(v)
-		return ok && len(list) != 0
+		n, ok := s.ListLen(v)
+		return ok && n != 0
 	case KindMap:
-		m, ok := s.getMap(v.Ref)
-		return ok && len(m) != 0
+		n, ok := s.MapLen(v.Ref)
+		return ok && n != 0
 	default:
 		return false
 	}
@@ -725,73 +853,12 @@ func (s *ObjectStore) equalRec(a, b Value, compatFloatIntEq, strict bool, depth 
 		if b.Kind != KindList {
 			return false
 		}
-		la, okA := s.ListSlice(a)
-		lb, okB := s.ListSlice(b)
-		if !okA || !okB || len(la) != len(lb) {
-			return false
-		}
-		pair := eqPair{kind: KindList, aRef: a.Ref, bRef: b.Ref, aFlags: a.Flags, bFlags: b.Flags}
-		if visited != nil {
-			if _, seen := visited[pair]; seen {
-				return true
-			}
-		}
-		if depth >= maxContainerDepth {
-			return a.Ref == b.Ref && a.Flags == b.Flags
-		}
-		if visited != nil {
-			visited[pair] = struct{}{}
-		}
-		for i := range la {
-			ea, eb := la[i], lb[i]
-			if (ea.Kind == KindList || ea.Kind == KindMap) && visited == nil {
-				visited = make(map[eqPair]struct{}, 4)
-				visited[pair] = struct{}{}
-			}
-			// Nested container elements use strict equality to match legacy
-			// reflect.DeepEqual semantics in rtutil.Compare.
-			if !s.equalRec(ea, eb, false, true, depth+1, visited) {
-				return false
-			}
-		}
-		return true
+		return s.equalListsRec(a, b, depth, visited)
 	case KindMap:
 		if b.Kind != KindMap {
 			return false
 		}
-		ma, okA := s.getMap(a.Ref)
-		mb, okB := s.getMap(b.Ref)
-		if !okA || !okB || len(ma) != len(mb) {
-			return false
-		}
-		pair := eqPair{kind: KindMap, aRef: a.Ref, bRef: b.Ref, aFlags: a.Flags, bFlags: b.Flags}
-		if visited != nil {
-			if _, seen := visited[pair]; seen {
-				return true
-			}
-		}
-		if depth >= maxContainerDepth {
-			return a.Ref == b.Ref && a.Flags == b.Flags
-		}
-		if visited != nil {
-			visited[pair] = struct{}{}
-		}
-		for k, va := range ma {
-			vb, exists := mb[k]
-			if !exists {
-				return false
-			}
-			if (va.Kind == KindList || va.Kind == KindMap) && visited == nil {
-				visited = make(map[eqPair]struct{}, 4)
-				visited[pair] = struct{}{}
-			}
-			// Nested container elements use strict equality to match legacy
-			// reflect.DeepEqual semantics in rtutil.Compare.
-			if !s.equalRec(va, vb, false, true, depth+1, visited) {
-				return false
-			}
-		}
-		return true
+		return s.equalMapsRec(a, b, depth, visited)
 	default:
 		va, _ := s.ToAny(a)
 		vb, _ := s.ToAny(b)

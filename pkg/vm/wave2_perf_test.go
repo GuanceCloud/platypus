@@ -1106,8 +1106,20 @@ for k, v in m {
 		v := Acquire()
 		defer Release(v)
 		require.NoError(t, v.Execute(prog1, ExecOptions{}))
+		assert.Equal(t, 2, v.Objects.mapEntryArenaUsed, "small map should use flat mapEntryArena without Go hash map")
 		v.Reset()
-		require.Len(t, v.Objects.freeMaps, 1, "small internal map should be recycled cleanly")
+		assert.Equal(t, 0, v.Objects.mapEntryArenaUsed, "mapEntryArena must reset usage counter")
+		for i, e := range v.Objects.mapEntryArena {
+			assert.Equal(t, mapEntry{}, e, "mapEntryArena[%d] must be zeroed on Reset", i)
+		}
+		assert.Empty(t, v.Objects.freeMaps, "small flat map should not allocate Go hash map into freeMaps")
+
+		// Medium hash map (> smallMapMaxEntries, <= maxPooledMapEntries) recycles cleanly via freeMaps.
+		progMed, err := CompileSource("med.p", `m = {"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13}`, CompileOptions{Profile: ProfileArbiterV2})
+		require.NoError(t, err)
+		require.NoError(t, v.Execute(progMed, ExecOptions{}))
+		v.Reset()
+		require.Len(t, v.Objects.freeMaps, 1, "medium internal hash map should be recycled cleanly")
 		assert.Empty(t, v.Objects.freeMaps[0], "recycled map must have 0 keys")
 
 		require.NoError(t, v.Execute(prog2, ExecOptions{}))

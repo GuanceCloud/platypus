@@ -43,6 +43,8 @@ func (op OpCode) String() string {
 		return "ADD"
 	case OpAddIntImm:
 		return "ADD_INT_IMM"
+	case OpConcatN:
+		return "CONCAT_N"
 	case OpSub:
 		return "SUB"
 	case OpMul:
@@ -119,6 +121,8 @@ func (op OpCode) String() string {
 		return "NEW_LIST"
 	case OpNewMap:
 		return "NEW_MAP"
+	case OpNewMapShape:
+		return "NEW_MAP_SHAPE"
 	case OpIndexGet:
 		return "INDEX_GET"
 	case OpIndexSet:
@@ -401,6 +405,8 @@ func (p *Program) FormatInst(pc uint32) string {
 		detail = fmt.Sprintf("R%d = R%d, R%d", a, b, c)
 	case OpAddIntImm, OpMulIntImm, OpModIntImm:
 		detail = fmt.Sprintf("R%d = R%d, %d", a, b, int16(c))
+	case OpConcatN:
+		detail = fmt.Sprintf("R%d = concat(n=%d, src=R%d)", a, b, c)
 	case OpNeg, OpPos, OpNot:
 		detail = fmt.Sprintf("R%d = R%d", a, b)
 	case OpInConstList:
@@ -452,6 +458,12 @@ func (p *Program) FormatInst(pc uint32) string {
 		detail = fmt.Sprintf("R%d = list(n=%d, src=R%d)", a, b, c)
 	case OpNewMap:
 		detail = fmt.Sprintf("R%d = map(pairs=%d, src=R%d)", a, b, c)
+	case OpNewMapShape:
+		extra := ""
+		if int(b) < len(p.MapShapes) {
+			extra = fmt.Sprintf(" ; keys=%d", len(p.MapShapes[b].Keys))
+		}
+		detail = fmt.Sprintf("R%d = map_shape[%d](src=R%d)%s", a, b, c, extra)
 	case OpIndexGet:
 		if aux != 0 {
 			detail = fmt.Sprintf("R%d = R%d[R%d] (intermediate)", a, b, c)
@@ -643,6 +655,25 @@ func (p *Program) Disassemble() string {
 				n = len(cs.Ints)
 			}
 			writef("    ConstSets[%d] (%s, len=%d)\n", i, cs.Kind.String(), n)
+		}
+	}
+	if len(p.MapShapes) > 0 {
+		writef("  MapShapes (%d):\n", len(p.MapShapes))
+		for i := range p.MapShapes {
+			keys := p.MapShapes[i].Keys
+			limit := len(keys)
+			if limit > 8 {
+				limit = 8
+			}
+			quoted := make([]string, 0, limit)
+			for j := 0; j < limit; j++ {
+				quoted = append(quoted, fmt.Sprintf("%q", keys[j]))
+			}
+			suffix := ""
+			if len(keys) > limit {
+				suffix = fmt.Sprintf(", ...(+%d)", len(keys)-limit)
+			}
+			writef("    MapShapes[%d] = {%s%s}\n", i, strings.Join(quoted, ", "), suffix)
 		}
 	}
 	if len(p.Builtins) > 0 {

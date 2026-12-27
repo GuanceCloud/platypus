@@ -1732,11 +1732,11 @@ func PureLenBuiltinSpec() *FunctionSpec {
 			case KindString:
 				n = int64(len(args[0].Str))
 			case KindList:
-				l, _ := v.Objects.ListSlice(args[0])
-				n = int64(len(l))
+				lLen, _ := v.Objects.ListLen(args[0])
+				n = int64(lLen)
 			case KindMap:
-				m, _ := v.Objects.GetMap(args[0].Ref)
-				n = int64(len(m))
+				mLen, _ := v.Objects.MapLen(args[0].Ref)
+				n = int64(mLen)
 			default:
 				return 0, fmt.Errorf("len() unsupported type: %s", args[0].Kind)
 			}
@@ -2027,7 +2027,7 @@ func safeToJSONRec(store *ObjectStore, v Value, depth int, budget *int, ancestor
 		if store == nil {
 			return []any{}
 		}
-		list, ok := store.ListSlice(v)
+		n, ok := store.ListLen(v)
 		if !ok {
 			return []any{}
 		}
@@ -2041,12 +2041,13 @@ func safeToJSONRec(store *ObjectStore, v Value, depth int, budget *int, ancestor
 		defer delete(ancestors, key)
 
 		*budget -= 2
-		out := make([]any, 0, len(list))
-		for i, elem := range list {
+		out := make([]any, 0, n)
+		for i := 0; i < n; i++ {
 			if *budget <= 0 {
-				out = append(out, fmt.Sprintf("...(+%d truncated)", len(list)-i))
+				out = append(out, fmt.Sprintf("...(+%d truncated)", n-i))
 				break
 			}
+			elem, _ := store.ListGet(v, i)
 			out = append(out, safeToJSONRec(store, elem, depth+1, budget, ancestors))
 		}
 		return out
@@ -2054,7 +2055,7 @@ func safeToJSONRec(store *ObjectStore, v Value, depth int, budget *int, ancestor
 		if store == nil {
 			return map[string]any{}
 		}
-		m, ok := store.getMap(v.Ref)
+		n, ok := store.MapLen(v.Ref)
 		if !ok {
 			return map[string]any{}
 		}
@@ -2067,11 +2068,12 @@ func safeToJSONRec(store *ObjectStore, v Value, depth int, budget *int, ancestor
 		}
 		defer delete(ancestors, key)
 
-		keys := make([]string, 0, len(m))
-		for k := range m {
-			keys = append(keys, k)
+		keys := make([]string, 0, n)
+		var alreadySorted bool
+		keys, alreadySorted = store.appendMapKeys(v.Ref, keys)
+		if !alreadySorted && len(keys) > 1 {
+			sort.Strings(keys)
 		}
-		sort.Strings(keys)
 
 		*budget -= 2
 		out := make(map[string]any, len(keys))
@@ -2081,7 +2083,8 @@ func safeToJSONRec(store *ObjectStore, v Value, depth int, budget *int, ancestor
 				break
 			}
 			*budget -= len(k) + 4
-			out[k] = safeToJSONRec(store, m[k], depth+1, budget, ancestors)
+			val, _ := store.MapGet(v.Ref, k)
+			out[k] = safeToJSONRec(store, val, depth+1, budget, ancestors)
 		}
 		return out
 	case KindExternal:

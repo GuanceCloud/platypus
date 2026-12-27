@@ -10,8 +10,6 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
-	"reflect"
-	"strings"
 	"sync"
 	"unicode/utf8"
 
@@ -86,20 +84,22 @@ type dynLocalEntry struct {
 }
 
 type iterState struct {
-	kind    Kind
-	list    []Value
-	keys    []string         // scratch slice reused across map iterations
-	mapVal  map[string]Value // map reference for OpForIterNxtKV
-	str     string           // source string for zero-alloc UTF-8 rune cursor
-	idx     int              // element index for list/map; byte offset for string
-	runeIdx int              // rune index for OpForIterNxtKV over string
-	active  bool
+	kind     Kind
+	list     []Value
+	hostList []any    // non-nil when iterating a lazy host []any
+	keys     []string // scratch slice reused across map iterations
+	mapRef   uint32   // ObjectStore map handle for OpForIterNxtKV
+	str      string   // source string for zero-alloc UTF-8 rune cursor
+	idx      int      // element index for list/map; byte offset for string
+	runeIdx  int      // rune index for OpForIterNxtKV over string
+	active   bool
 }
 
 func (st *iterState) reset() {
 	st.kind = KindUnbound
 	st.list = nil
-	st.mapVal = nil
+	st.hostList = nil
+	st.mapRef = 0
 	st.str = ""
 	st.idx = 0
 	st.runeIdx = 0
@@ -159,11 +159,6 @@ type VM struct {
 	multiScratchDirty bool
 	multiScratchBusy  bool
 	multiScratch      [16]Value
-
-	inputMapCache  map[uintptr]uint32
-	inputMapBack   map[uint32]map[string]any
-	inputListCache map[fromAnyKey]uint32
-	inputListBack  map[uint32][]any
 
 	mergedV1Funcs map[string]runtime.FuncCall
 	mergedV2Funcs map[string]*runtimev2.Fn
@@ -502,171 +497,7 @@ func (v *VM) ResolveKey(name string) (Value, bool) {
 }
 
 func (v *VM) boxInputValue(raw any, dt ast.DType) Value {
-	if dt != ast.Map && dt != ast.List {
-		return v.Objects.FromAny(raw, dt)
-	}
-	return v.boxInputRec(raw, dt, 0)
-}
-
-func (v *VM) boxInputRec(raw any, dt ast.DType, depth int) Value {
-	if raw == nil || dt == ast.Nil {
-		return NilValue()
-	}
-	switch dt {
-	case ast.Map:
-		goMap, ok := raw.(map[string]any)
-		if !ok {
-			return NilValue()
-		}
-		if depth >= maxContainerDepth {
-			return NilValue()
-		}
-		ptr := reflect.ValueOf(goMap).Pointer()
-		if ptr != 0 && v.inputMapCache != nil {
-			if ref, exists := v.inputMapCache[ptr]; exists {
-				return MapRefValue(ref)
-			}
-		}
-		ref, vmMap := v.Objects.allocMap(len(goMap))
-		if ptr != 0 {
-			if v.inputMapCache == nil {
-				v.inputMapCache = make(map[uintptr]uint32, 4)
-			}
-			v.inputMapCache[ptr] = ref
-		}
-		if v.inputMapBack == nil {
-			v.inputMapBack = make(map[uint32]map[string]any, 4)
-		}
-		v.inputMapBack[ref] = goMap
-		v.hasColdState = true
-		for k, elem := range goMap {
-			ev, edt := ast.DectDataType(elem)
-			vmMap[k] = v.boxInputRec(ev, edt, depth+1)
-		}
-		return MapRefValue(ref)
-
-	case ast.List:
-		goList, ok := raw.([]any)
-		if !ok {
-			return NilValue()
-		}
-		if depth >= maxContainerDepth {
-			return NilValue()
-		}
-		var key fromAnyKey
-		if len(goList) > 0 {
-			if ptr := reflect.ValueOf(goList).Pointer(); ptr != 0 {
-				key = fromAnyKey{ptr: ptr, length: len(goList)}
-				if v.inputListCache != nil {
-					if ref, exists := v.inputListCache[key]; exists {
-						return ListRefValue(ref)
-					}
-				}
-			}
-		}
-		vmList := make([]Value, len(goList))
-		ref := v.Objects.PutList(vmList)
-		if key.ptr != 0 {
-			if v.inputListCache == nil {
-				v.inputListCache = make(map[fromAnyKey]uint32, 4)
-			}
-			v.inputListCache[key] = ref
-		}
-		if v.inputListBack == nil {
-			v.inputListBack = make(map[uint32][]any, 4)
-		}
-		v.inputListBack[ref] = goList
-		v.hasColdState = true
-		for i, elem := range goList {
-			ev, edt := ast.DectDataType(elem)
-			vmList[i] = v.boxInputRec(ev, edt, depth+1)
-		}
-		return ListRefValue(ref)
-
-	default:
-		return v.Objects.FromAny(raw, dt)
-	}
-}
-
-func (v *VM) toAnyForHostWrite(val Value, depth int, seen map[objKey]any) any {
-	if val.Kind != KindMap && val.Kind != KindList {
-		goVal, _ := v.Objects.ToAny(val)
-		return goVal
-	}
-	if depth >= maxContainerDepth {
-		return nil
-	}
-	key := objKey{kind: val.Kind, ref: val.Ref, flags: val.Flags}
-	if seen != nil {
-		if prev, ok := seen[key]; ok {
-			return prev
-		}
-	}
-	if val.Kind == KindMap {
-		if v.inputMapBack != nil {
-			if goMap, ok := v.inputMapBack[val.Ref]; ok {
-				return goMap
-			}
-		}
-		vmMap, ok := v.Objects.getMap(val.Ref)
-		if !ok {
-			return map[string]any{}
-		}
-		out := make(map[string]any, len(vmMap))
-		if seen == nil {
-			seen = make(map[objKey]any, 4)
-		}
-		seen[key] = out
-		if v.inputMapBack == nil {
-			v.inputMapBack = make(map[uint32]map[string]any, 4)
-		}
-		v.inputMapBack[val.Ref] = out
-		v.hasColdState = true
-		if ptr := reflect.ValueOf(out).Pointer(); ptr != 0 {
-			if v.inputMapCache == nil {
-				v.inputMapCache = make(map[uintptr]uint32, 4)
-			}
-			v.inputMapCache[ptr] = val.Ref
-		}
-		for k, elem := range vmMap {
-			out[k] = v.toAnyForHostWrite(elem, depth+1, seen)
-		}
-		return out
-	}
-
-	if val.Flags&ValueFlagConstList == 0 && v.inputListBack != nil {
-		if goList, ok := v.inputListBack[val.Ref]; ok {
-			return goList
-		}
-	}
-	vmList, ok := v.Objects.ListSlice(val)
-	if !ok {
-		return []any{}
-	}
-	out := make([]any, len(vmList))
-	if seen == nil {
-		seen = make(map[objKey]any, 4)
-	}
-	seen[key] = out
-	if val.Flags&ValueFlagConstList == 0 {
-		if v.inputListBack == nil {
-			v.inputListBack = make(map[uint32][]any, 4)
-		}
-		v.inputListBack[val.Ref] = out
-		v.hasColdState = true
-		if len(out) > 0 {
-			if ptr := reflect.ValueOf(out).Pointer(); ptr != 0 {
-				if v.inputListCache == nil {
-					v.inputListCache = make(map[fromAnyKey]uint32, 4)
-				}
-				v.inputListCache[fromAnyKey{ptr: ptr, length: len(out)}] = val.Ref
-			}
-		}
-	}
-	for i, elem := range vmList {
-		out[i] = v.toAnyForHostWrite(elem, depth+1, seen)
-	}
-	return out
+	return v.Objects.BoxHostValue(raw, dt)
 }
 
 func (v *VM) rangeActiveLocals(fn func(name string, val Value)) {
@@ -1158,18 +989,6 @@ func (v *VM) resetColdState() {
 		v.multiScratchBusy = false
 	}
 
-	if v.inputMapCache != nil {
-		v.inputMapCache = nil
-	}
-	if v.inputMapBack != nil {
-		v.inputMapBack = nil
-	}
-	if v.inputListCache != nil {
-		v.inputListCache = nil
-	}
-	if v.inputListBack != nil {
-		v.inputListBack = nil
-	}
 	if v.mergedV1Funcs != nil {
 		v.mergedV1Funcs = nil
 	}
@@ -1687,6 +1506,11 @@ reloadFrame:
 			}
 			return v.runErr(curPC, formatValueError(ast.ADD, bv.Kind, KindInt).Error())
 
+		case OpConcatN:
+			if err := v.execConcatN(curPC, base+uint32(inst.A()), base+uint32(inst.C()), uint32(inst.B())); err != nil {
+				return err
+			}
+
 		case OpAdd:
 			a := base + uint32(inst.A())
 			lv := regs[base+uint32(inst.B())]
@@ -2053,31 +1877,9 @@ reloadFrame:
 
 		case OpIn:
 			a := base + uint32(inst.A())
-			lv := regs[base+uint32(inst.B())]
-			rv := regs[base+uint32(inst.C())]
-			found := false
-			switch rv.Kind {
-			case KindList:
-				list, _ := v.Objects.ListSlice(rv)
-				for i := range list {
-					if v.Objects.StrictEqual(lv, list[i]) {
-						found = true
-						break
-					}
-				}
-			case KindMap:
-				if lv.Kind != KindString {
-					return v.runErr(curPC, fmt.Sprintf("unsupported lhs data type: %s", lv.Kind))
-				}
-				m, _ := v.Objects.getMap(rv.Ref)
-				_, found = m[lv.Str]
-			case KindString:
-				if lv.Kind != KindString {
-					return v.runErr(curPC, fmt.Sprintf("unsupported lhs data type: %s", lv.Kind))
-				}
-				found = strings.Contains(rv.Str, lv.Str)
-			default:
-				return v.runErr(curPC, fmt.Sprintf("unsupported rhs data type: %s", rv.Kind))
+			found, err := v.execOpIn(curPC, regs[base+uint32(inst.B())], regs[base+uint32(inst.C())])
+			if err != nil {
+				return err
 			}
 			var b uint64
 			if found {
@@ -2261,35 +2063,26 @@ reloadFrame:
 		case OpNewList:
 			n := int(inst.B())
 			srcBase := base + uint32(inst.C())
-			list := make([]Value, n)
+			ref, list := v.Objects.allocListArena(n)
 			copy(list, regs[srcBase:srcBase+uint32(n)])
-			regs[base+uint32(inst.A())] = ListRefValue(v.Objects.PutList(list))
+			regs[base+uint32(inst.A())] = ListRefValue(ref)
 
 		case OpNewMap:
-			n := int(inst.B())
-			srcBase := base + uint32(inst.C())
-			ref, m := v.Objects.allocMap(n)
-			kv := regs[srcBase : srcBase+uint32(n*2)]
-			for i := 0; i < len(kv); i += 2 {
-				kvKey := kv[i]
-				kvVal := kv[i+1]
-				if kvKey.Kind != KindString {
-					return v.runErr(curPC, fmt.Sprintf("map key must be string, got %s", kvKey.Kind))
-				}
-				m[kvKey.Str] = kvVal
+			if err := v.execNewMap(curPC, base+uint32(inst.A()), uint32(inst.B()), base+uint32(inst.C())); err != nil {
+				return err
 			}
-			regs[base+uint32(inst.A())] = MapRefValue(ref)
+
+		case OpNewMapShape:
+			v.execNewMapShape(base+uint32(inst.A()), uint32(inst.B()), base+uint32(inst.C()))
 
 		case OpIndexGet:
 			a := base + uint32(inst.A())
 			obj := regs[base+uint32(inst.B())]
 			key := regs[base+uint32(inst.C())]
 			if obj.Kind == KindMap && key.Kind == KindString {
-				if m, ok := v.Objects.getMap(obj.Ref); ok {
-					if val, exists := m[key.Str]; exists {
-						regs[a] = val
-						continue
-					}
+				if val, exists := v.Objects.MapGet(obj.Ref, key.Str); exists {
+					regs[a] = val
+					continue
 				}
 				if inst.Aux() != 0 {
 					regs[a].SetUnbound()
@@ -2299,10 +2092,10 @@ reloadFrame:
 				continue
 			}
 			if obj.Kind == KindList && key.Kind == KindInt {
-				if list, ok := v.Objects.ListSlice(obj); ok {
-					idx := int(int64(key.Bits))
-					if idx >= 0 && idx < len(list) {
-						regs[a] = list[idx]
+				idx := int(int64(key.Bits))
+				if idx >= 0 {
+					if val, ok := v.Objects.ListGet(obj, idx); ok {
+						regs[a] = val
 						continue
 					}
 				}
@@ -2340,7 +2133,8 @@ reloadFrame:
 			st := &v.iters[slot]
 			// Preserve st.keys scratch capacity across map iterations.
 			st.list = nil
-			st.mapVal = nil
+			st.hostList = nil
+			st.mapRef = 0
 			st.str = ""
 			st.idx = 0
 			st.runeIdx = 0
@@ -2348,25 +2142,25 @@ reloadFrame:
 			st.active = true
 			switch obj.Kind {
 			case KindList:
-				list, _ := v.Objects.ListSlice(obj)
+				list, hostList, _ := v.Objects.listIterTarget(obj)
 				st.list = list
+				st.hostList = hostList
 			case KindMap:
-				m, _ := v.Objects.getMap(obj.Ref)
+				n, _ := v.Objects.MapLen(obj.Ref)
 				for i := range st.keys {
 					st.keys[i] = ""
 				}
-				if cap(st.keys) < len(m) {
-					st.keys = make([]string, 0, len(m))
+				if cap(st.keys) < n {
+					st.keys = make([]string, 0, n)
 				} else {
 					st.keys = st.keys[:0]
 				}
-				for k := range m {
-					st.keys = append(st.keys, k)
-				}
-				if len(st.keys) > 1 {
+				var alreadySorted bool
+				st.keys, alreadySorted = v.Objects.appendMapKeys(obj.Ref, st.keys)
+				if !alreadySorted && len(st.keys) > 1 {
 					sortStringsInPlace(st.keys)
 				}
-				st.mapVal = m
+				st.mapRef = obj.Ref
 			case KindString:
 				st.str = obj.Str
 			default:
@@ -2380,6 +2174,17 @@ reloadFrame:
 			dst := base + uint32(inst.B())
 			switch st.kind {
 			case KindList:
+				if st.hostList != nil {
+					if st.idx >= len(st.hostList) {
+						st.active = false
+						st.hostList = nil
+						pc = uint32(inst.C())
+						continue
+					}
+					regs[dst] = v.Objects.boxHostElem(st.hostList[st.idx])
+					st.idx++
+					continue
+				}
 				if st.idx >= len(st.list) {
 					st.active = false
 					st.list = nil
@@ -2395,7 +2200,7 @@ reloadFrame:
 						st.keys[i] = ""
 					}
 					st.keys = st.keys[:0]
-					st.mapVal = nil
+					st.mapRef = 0
 					pc = uint32(inst.C())
 					continue
 				}
@@ -2430,6 +2235,18 @@ reloadFrame:
 			_ = regs[valDst]
 			switch st.kind {
 			case KindList:
+				if st.hostList != nil {
+					if st.idx >= len(st.hostList) {
+						st.active = false
+						st.hostList = nil
+						pc = uint32(inst.C())
+						continue
+					}
+					regs[keyDst].SetInt(int64(st.idx))
+					regs[valDst] = v.Objects.boxHostElem(st.hostList[st.idx])
+					st.idx++
+					continue
+				}
 				if st.idx >= len(st.list) {
 					st.active = false
 					st.list = nil
@@ -2446,13 +2263,17 @@ reloadFrame:
 						st.keys[i] = ""
 					}
 					st.keys = st.keys[:0]
-					st.mapVal = nil
+					st.mapRef = 0
 					pc = uint32(inst.C())
 					continue
 				}
 				k := st.keys[st.idx]
 				regs[keyDst].SetString(k)
-				regs[valDst] = st.mapVal[k]
+				val, ok := v.Objects.MapGet(st.mapRef, k)
+				if !ok {
+					val = NilValue()
+				}
+				regs[valDst] = val
 				st.idx++
 			case KindString:
 				if st.idx >= len(st.str) {
@@ -3051,31 +2872,25 @@ func (v *VM) execIndexGet(obj, key Value, intermediate bool) (Value, error) {
 		if key.Kind != KindInt {
 			return Value{}, fmt.Errorf("list index must be int, got %s", key.Kind)
 		}
-		list, ok := v.Objects.ListSlice(obj)
+		length, ok := v.Objects.ListLen(obj)
 		if !ok {
 			return NilValue(), nil
 		}
 		idx := int(key.Int())
 		if idx < 0 {
-			idx = len(list) + idx
+			idx = length + idx
 		}
-		if idx < 0 || idx >= len(list) {
+		if idx < 0 || idx >= length {
 			return Value{}, fmt.Errorf("list index out of range: %d", key.Int())
 		}
-		return list[idx], nil
+		val, _ := v.Objects.ListGet(obj, idx)
+		return val, nil
 
 	case KindMap:
 		if key.Kind != KindString {
 			return Value{}, fmt.Errorf("map index must be string, got %s", key.Kind)
 		}
-		m, ok := v.Objects.getMap(obj.Ref)
-		if !ok {
-			if intermediate {
-				return UnboundValue(), nil
-			}
-			return NilValue(), nil
-		}
-		val, exists := m[key.Str]
+		val, exists := v.Objects.MapGet(obj.Ref, key.Str)
 		if !exists {
 			if intermediate {
 				return UnboundValue(), nil
@@ -3116,41 +2931,14 @@ func (v *VM) execIndexSet(obj, key, val Value) error {
 		if key.Kind != KindInt {
 			return fmt.Errorf("list index must be int, got %s", key.Kind)
 		}
-		list, ok := v.Objects.GetList(obj.Ref)
-		if !ok {
-			return errors.New("invalid list reference")
-		}
-		idx := int(key.Int())
-		if idx < 0 {
-			idx = len(list) + idx
-		}
-		if idx < 0 || idx >= len(list) {
-			return fmt.Errorf("list index out of range: %d", key.Int())
-		}
-		list[idx] = val
-		if v.inputListBack != nil {
-			if goList, ok := v.inputListBack[obj.Ref]; ok && idx < len(goList) {
-				goList[idx] = v.toAnyForHostWrite(val, 0, nil)
-			}
-		}
-		return nil
+		return v.Objects.listSetElem(obj.Ref, key.Int(), val)
 
 	case KindMap:
 		if key.Kind != KindString {
 			return fmt.Errorf("map key must be string, got %s", key.Kind)
 		}
-		m, ok := v.Objects.getMap(obj.Ref)
-		if !ok {
+		if !v.Objects.MapSet(obj.Ref, key.Str, val) {
 			return errors.New("invalid map reference")
-		}
-		m[key.Str] = val
-		if len(m) > maxPooledMapEntries {
-			v.Objects.markMapUnpoolable(obj.Ref)
-		}
-		if v.inputMapBack != nil {
-			if goMap, ok := v.inputMapBack[obj.Ref]; ok {
-				goMap[key.Str] = v.toAnyForHostWrite(val, 0, nil)
-			}
 		}
 		return nil
 
@@ -3180,8 +2968,7 @@ func (v *VM) execSlice(obj Value, spec SliceSpec, regs []Value, base uint32) (Va
 	case KindString:
 		length = len(obj.Str)
 	case KindList:
-		list, _ := v.Objects.ListSlice(obj)
-		length = len(list)
+		length, _ = v.Objects.ListLen(obj)
 	default:
 		return Value{}, errors.New("invalid obj type")
 	}
@@ -3243,7 +3030,7 @@ func (v *VM) execSlice(obj Value, spec SliceSpec, regs []Value, base uint32) (Va
 			if obj.Kind == KindString {
 				return StringValue(""), nil
 			}
-			ref, _ := v.Objects.AllocList(0)
+			ref, _ := v.Objects.allocListArena(0)
 			return ListRefValue(ref), nil
 		}
 		startInt = int(start64)
@@ -3259,7 +3046,7 @@ func (v *VM) execSlice(obj Value, spec SliceSpec, regs []Value, base uint32) (Va
 			if obj.Kind == KindString {
 				return StringValue(""), nil
 			}
-			ref, _ := v.Objects.AllocList(0)
+			ref, _ := v.Objects.allocListArena(0)
 			return ListRefValue(ref), nil
 		}
 		startInt = int(start64)
@@ -3289,7 +3076,7 @@ func (v *VM) execSlice(obj Value, spec SliceSpec, regs []Value, base uint32) (Va
 		return StringValue(string(buf)), nil
 	}
 
-	list, _ := v.Objects.ListSlice(obj)
+	list, hostList, _ := v.Objects.listIterTarget(obj)
 	var span int
 	if step > 0 {
 		span = endInt - startInt
@@ -3297,15 +3084,24 @@ func (v *VM) execSlice(obj Value, spec SliceSpec, regs []Value, base uint32) (Va
 		span = startInt - endInt
 	}
 	n := sliceCount(span, step)
-	out := make([]Value, n)
+	ref, out := v.Objects.allocListArena(n)
 	idx := startInt
-	for k := 0; k < n; k++ {
-		out[k] = list[idx]
-		if k+1 < n {
-			idx += int(step)
+	if hostList != nil {
+		for k := 0; k < n; k++ {
+			out[k] = v.Objects.boxHostElem(hostList[idx])
+			if k+1 < n {
+				idx += int(step)
+			}
+		}
+	} else {
+		for k := 0; k < n; k++ {
+			out[k] = list[idx]
+			if k+1 < n {
+				idx += int(step)
+			}
 		}
 	}
-	return ListRefValue(v.Objects.PutList(out)), nil
+	return ListRefValue(ref), nil
 }
 
 // LocalValue inspects an active top-level local variable after Execute (for testing/oracle).

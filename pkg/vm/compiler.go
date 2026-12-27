@@ -738,6 +738,7 @@ type compiler struct {
 	loops []loopContext
 
 	constIndex           map[constKey]uint16
+	mapShapesByLen       map[int][]uint16
 	keyIndex             map[string]uint16
 	builtinIDs           map[string]uint16
 	inputSet             map[string]struct{}
@@ -1041,6 +1042,165 @@ func (c *compiler) internConstSet(cs ConstSet, pos token.LnColPos) (uint16, erro
 	idx := uint16(len(c.prog.ConstSets))
 	c.prog.ConstSets = append(c.prog.ConstSets, cs)
 	return idx, nil
+}
+
+func (c *compiler) internMapShape(keys []string) (uint16, bool) {
+	n := len(keys)
+	if c.mapShapesByLen != nil {
+		for _, id := range c.mapShapesByLen[n] {
+			existing := c.prog.MapShapes[id].Keys
+			same := true
+			for i := 0; i < n; i++ {
+				if existing[i] != keys[i] {
+					same = false
+					break
+				}
+			}
+			if same {
+				return id, true
+			}
+		}
+	}
+	if len(c.prog.MapShapes) > math.MaxUint16 {
+		return 0, false
+	}
+	id := uint16(len(c.prog.MapShapes))
+	c.prog.MapShapes = append(c.prog.MapShapes, MapShape{Keys: keys})
+	if c.mapShapesByLen == nil {
+		c.mapShapesByLen = make(map[int][]uint16)
+	}
+	c.mapShapesByLen[n] = append(c.mapShapesByLen[n], id)
+	return id, true
+}
+
+const maxConcatNOperands = 255
+
+// collectAddChain flattens a left-associative `+` chain `(((e0 + e1) + e2) ...)`
+// into exact left-to-right operand order without altering parenthesized RHS grouping.
+func collectAddChain(node *ast.Node) []*ast.Node {
+	var rev []*ast.Node
+	cur := node
+	for cur != nil {
+		if cur.NodeType == ast.TypeParenExpr {
+			cur = cur.ParenExpr().Param
+			continue
+		}
+		if cur.NodeType == ast.TypeArithmeticExpr && cur.ArithmeticExpr().Op == ast.ADD {
+			ae := cur.ArithmeticExpr()
+			rev = append(rev, ae.RHS)
+			cur = ae.LHS
+			continue
+		}
+		rev = append(rev, cur)
+		break
+	}
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+	return rev
+}
+
+func chainHasStaticString(chain []*ast.Node, compatFloatEq bool) bool {
+	for _, n := range chain {
+		unwrapped := unwrapParens(n)
+		if unwrapped == nil {
+			continue
+		}
+		if unwrapped.NodeType == ast.TypeStringLiteral {
+			return true
+		}
+		if v, _, ok := tryFoldConstExpr(unwrapped, compatFloatEq, 0); ok && v.Kind == KindString {
+			return true
+		}
+	}
+	return false
+}
+
+// isPureNonTrappingExpr reports whether evaluating node is guaranteed to have
+// zero side effects and zero runtime errors. OpConcatN evaluates chain[2:]
+// before performing chain[0] + chain[1], so trailing operands must satisfy this
+// predicate to preserve exact left-to-right error and side-effect ordering.
+func (c *compiler) isPureNonTrappingExpr(node *ast.Node) bool {
+	node = unwrapParens(node)
+	if node == nil {
+		return true
+	}
+	switch node.NodeType {
+	case ast.TypeStringLiteral, ast.TypeIntegerLiteral, ast.TypeFloatLiteral,
+		ast.TypeBoolLiteral, ast.TypeNilLiteral, ast.TypeAttrExpr:
+		return true
+	case ast.TypeIdentifier:
+		if c.prog.Profile == ProfilePipelineV1 {
+			return true
+		}
+		slot, ok := c.resolveVar(node.Identifier().Name)
+		return ok && !c.maybeUnbound[slot]
+	default:
+		if _, foldedStr, ok := tryFoldConstExpr(node, c.prog.CompatFloatIntEq, 0); ok && !foldedStr {
+			return true
+		}
+		return false
+	}
+}
+
+func (c *compiler) canEmitConcatN(chain []*ast.Node) bool {
+	if len(chain) < 3 || len(chain) > maxConcatNOperands {
+		return false
+	}
+	if !chainHasStaticString(chain, c.prog.CompatFloatIntEq) {
+		return false
+	}
+	// chain[0] and chain[1] are always evaluated before the first binary `+`;
+	// every trailing operand chain[2:] must be pure and non-trapping.
+	for i := 2; i < len(chain); i++ {
+		if !c.isPureNonTrappingExpr(chain[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *compiler) tryCompileMapShape(ml *ast.MapLiteral, dst uint16) (bool, error) {
+	n := len(ml.KeyValeList)
+	rawKeys := make([]string, n)
+	keySeen := make(map[string]struct{}, n)
+	uniqueKeys := make([]string, 0, n)
+	for i, kv := range ml.KeyValeList {
+		kNode := unwrapParens(kv[0])
+		if kNode == nil || kNode.NodeType != ast.TypeStringLiteral {
+			return false, nil
+		}
+		k := kNode.StringLiteral().Val
+		rawKeys[i] = k
+		if _, dup := keySeen[k]; !dup {
+			keySeen[k] = struct{}{}
+			uniqueKeys = append(uniqueKeys, k)
+		}
+	}
+	sort.Strings(uniqueKeys)
+	shapeID, ok := c.internMapShape(uniqueKeys)
+	if !ok {
+		return false, nil
+	}
+	keySlot := make(map[string]int, len(uniqueKeys))
+	for i, k := range uniqueKeys {
+		keySlot[k] = i
+	}
+
+	saved := c.nextReg
+	base, err := c.allocBlockRegs(len(uniqueKeys), ml.LBrace)
+	if err != nil {
+		return true, err
+	}
+	for i, kv := range ml.KeyValeList {
+		slot := keySlot[rawKeys[i]]
+		if err := c.compileExpr(kv[1], base+uint16(slot)); err != nil {
+			return true, err
+		}
+	}
+	c.emit(EncodeABC(OpNewMapShape, dst, shapeID, base, 0), ml.LBrace)
+	c.restoreTemp(saved)
+	return true, nil
 }
 
 func (c *compiler) evalConstListElem(node *ast.Node) (Value, bool) {
@@ -2537,6 +2697,23 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 	case ast.TypeArithmeticExpr:
 		ae := node.ArithmeticExpr()
 		saved := c.nextReg
+		if ae.Op == ast.ADD && c.optimizationsEnabled() {
+			chain := collectAddChain(node)
+			if c.canEmitConcatN(chain) {
+				base, err := c.allocBlockRegs(len(chain), ae.OpPos)
+				if err != nil {
+					return err
+				}
+				for i, opNode := range chain {
+					if err := c.compileExpr(opNode, base+uint16(i)); err != nil {
+						return err
+					}
+				}
+				c.emit(EncodeABC(OpConcatN, dst, uint16(len(chain)), base, 0), ae.OpPos)
+				c.restoreTemp(saved)
+				return nil
+			}
+		}
 		if rv, ok := c.evalConstListElem(ae.RHS); ok && rv.Kind == KindInt {
 			val := rv.Int()
 			if val >= math.MinInt16 && val <= math.MaxInt16 {
@@ -2801,6 +2978,11 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 		}
 		for _, kv := range ml.KeyValeList {
 			if err := c.checkMapKeyLiteral(kv[0]); err != nil {
+				return err
+			}
+		}
+		if n > 0 && c.optimizationsEnabled() {
+			if ok, err := c.tryCompileMapShape(ml, dst); ok || err != nil {
 				return err
 			}
 		}

@@ -51,6 +51,7 @@ const (
 	// Arithmetic & unary
 	OpAdd       // R[A] = R[B] + R[C]
 	OpAddIntImm // R[A] = R[B] + int64(int16(C))  (fast int64 path, falls back on non-int)
+	OpConcatN   // R[A] = concat/add B operands starting at R[C] (single-alloc fast path for strings)
 	OpSub       // R[A] = R[B] - R[C]
 	OpMul       // R[A] = R[B] * R[C]
 	OpMulIntImm // R[A] = R[B] * int64(int16(C))  (fast int64 path, falls back on non-int)
@@ -100,6 +101,7 @@ const (
 	// Containers, indexing & slicing
 	OpNewList      // R[A] = new list of B elements starting at R[C]
 	OpNewMap       // R[A] = new map of B k/v pairs starting at R[C]
+	OpNewMapShape  // R[A] = new map from MapShapes[B] with value regs starting at R[C]
 	OpIndexGet     // R[A] = R[B][R[C]]
 	OpIndexSet     // R[A][R[B]] = R[C]
 	OpSlice        // R[A] = slice(R[B], spec=SliceSpecs[C])
@@ -250,6 +252,12 @@ type ConstSet struct {
 	Ints map[int64]struct{}
 }
 
+// MapShape is an immutable compile-time key descriptor for map literals whose
+// keys are all compile-time string literals (deduplicated, sorted ascending).
+type MapShape struct {
+	Keys []string
+}
+
 // Program is an immutable, concurrency-safe compiled bytecode artifact.
 type Program struct {
 	Name             string
@@ -265,6 +273,7 @@ type Program struct {
 	Consts     []Value
 	ConstLists [][]Value  // immutable hoisted constant list literals
 	ConstSets  []ConstSet // immutable compile-time hash sets for O(1) `in` / `not in`
+	MapShapes  []MapShape // immutable static key shapes for literal maps
 	Keys       []string   // static key table (for Input fallback & InputProjection)
 	SliceSpecs []SliceSpec
 	CallSites  []CallSite
