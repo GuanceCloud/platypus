@@ -275,6 +275,43 @@ func (s *bridgeSyncState) finishBridgeCall(v *VM, rangeStack func(func(string, *
 	return false
 }
 
+func (s *bridgeSyncState) trackList(key objKey, ref uint32, track bool, out []any) {
+	if s.seenToAny == nil {
+		s.seenToAny = make(map[objKey]any, 4)
+	}
+	s.seenToAny[key] = out
+	if !track {
+		return
+	}
+	if s.trackedLists == nil {
+		s.trackedLists = make(map[uint32][]any, 4)
+	}
+	s.trackedLists[ref] = out
+	if len(out) > 0 {
+		if s.listPtrToRef == nil {
+			s.listPtrToRef = make(map[sliceIdentity]uint32, 4)
+		}
+		s.listPtrToRef[sliceIdentity{ptr: reflect.ValueOf(out).Pointer(), length: len(out)}] = ref
+	}
+}
+
+func (s *bridgeSyncState) trackMap(key objKey, ref uint32, out map[string]any) {
+	if s.seenToAny == nil {
+		s.seenToAny = make(map[objKey]any, 4)
+	}
+	s.seenToAny[key] = out
+	if s.trackedMaps == nil {
+		s.trackedMaps = make(map[uint32]map[string]any, 4)
+	}
+	s.trackedMaps[ref] = out
+	if ptr := reflect.ValueOf(out).Pointer(); ptr != 0 {
+		if s.mapPtrToRef == nil {
+			s.mapPtrToRef = make(map[uintptr]uint32, 4)
+		}
+		s.mapPtrToRef[ptr] = ref
+	}
+}
+
 func (s *bridgeSyncState) toAnyTracked(store *ObjectStore, v Value, depth int) (any, ast.DType) {
 	if v.Kind != KindList && v.Kind != KindMap {
 		return store.ToAny(v)
@@ -289,52 +326,38 @@ func (s *bridgeSyncState) toAnyTracked(store *ObjectStore, v Value, depth int) (
 		}
 	}
 	if v.Kind == KindList {
-		list, ok := store.ListSlice(v)
+		mutable := v.Flags&ValueFlagConstList == 0
+		if mutable {
+			if hostList, isHost := store.isListLazyHost(v.Ref); isHost {
+				s.trackList(key, v.Ref, true, hostList)
+				return hostList, ast.List
+			}
+		}
+		list, _, ok := store.listIterTarget(v)
 		if !ok {
 			return []any{}, ast.List
 		}
 		out := make([]any, len(list))
-		if s.seenToAny == nil {
-			s.seenToAny = make(map[objKey]any, 4)
-		}
-		s.seenToAny[key] = out
-		if v.Flags&ValueFlagConstList == 0 {
-			if s.trackedLists == nil {
-				s.trackedLists = make(map[uint32][]any, 4)
-			}
-			s.trackedLists[v.Ref] = out
-			if len(out) > 0 {
-				if s.listPtrToRef == nil {
-					s.listPtrToRef = make(map[sliceIdentity]uint32, 4)
-				}
-				s.listPtrToRef[sliceIdentity{ptr: reflect.ValueOf(out).Pointer(), length: len(out)}] = v.Ref
-			}
-		}
+		s.trackList(key, v.Ref, mutable, out)
 		for i := range list {
 			out[i], _ = s.toAnyTracked(store, list[i], depth+1)
 		}
 		return out, ast.List
 	}
-	m, ok := store.GetMap(v.Ref)
+	if hostMap, isHost := store.isMapLazyHost(v.Ref); isHost {
+		s.trackMap(key, v.Ref, hostMap)
+		return hostMap, ast.Map
+	}
+	n, ok := store.MapLen(v.Ref)
 	if !ok {
 		return map[string]any{}, ast.Map
 	}
-	out := make(map[string]any, len(m))
-	if s.seenToAny == nil {
-		s.seenToAny = make(map[objKey]any, 4)
-	}
-	s.seenToAny[key] = out
-	if s.trackedMaps == nil {
-		s.trackedMaps = make(map[uint32]map[string]any, 4)
-	}
-	s.trackedMaps[v.Ref] = out
-	if s.mapPtrToRef == nil {
-		s.mapPtrToRef = make(map[uintptr]uint32, 4)
-	}
-	s.mapPtrToRef[reflect.ValueOf(out).Pointer()] = v.Ref
-	for k, elem := range m {
+	out := make(map[string]any, n)
+	s.trackMap(key, v.Ref, out)
+	store.MapRange(v.Ref, func(k string, elem Value) bool {
 		out[k], _ = s.toAnyTracked(store, elem, depth+1)
-	}
+		return true
+	})
 	return out, ast.Map
 }
 
@@ -368,12 +391,31 @@ func (s *bridgeSyncState) fromAnyRec(
 				return MapRefValue(ref)
 			}
 		}
+		if ptr != 0 && store.hostMapCache != nil {
+			if ref, exists := store.hostMapCache[ptr]; exists {
+				return MapRefValue(ref)
+			}
+		}
 		if ptr != 0 && seenMaps != nil {
 			if ref, exists := seenMaps[ptr]; exists {
 				return MapRefValue(ref)
 			}
 		}
-		ref, m := store.allocMap(len(raw))
+		if len(raw) <= smallMapMaxEntries {
+			ref := store.AllocSmallMap(len(raw))
+			if ptr != 0 {
+				if seenMaps == nil {
+					seenMaps = make(map[uintptr]uint32, 4)
+				}
+				seenMaps[ptr] = ref
+			}
+			for k, elem := range raw {
+				ev, edt := ast.DectDataType(elem)
+				store.MapSet(ref, k, s.fromAnyRec(store, ev, edt, depth+1, seenMaps, seenLists))
+			}
+			return MapRefValue(ref)
+		}
+		ref, m := store.allocHashMap(len(raw))
 		if ptr != 0 {
 			if seenMaps == nil {
 				seenMaps = make(map[uintptr]uint32, 4)
@@ -399,6 +441,11 @@ func (s *bridgeSyncState) fromAnyRec(
 						return ListRefValue(ref)
 					}
 				}
+				if store.hostListCache != nil {
+					if ref, exists := store.hostListCache[fromAnyKey{ptr: id.ptr, length: id.length}]; exists {
+						return ListRefValue(ref)
+					}
+				}
 				if seenLists != nil {
 					if ref, exists := seenLists[id]; exists {
 						return ListRefValue(ref)
@@ -406,8 +453,7 @@ func (s *bridgeSyncState) fromAnyRec(
 				}
 			}
 		}
-		list := make([]Value, len(raw))
-		ref := store.PutList(list)
+		ref, list := store.allocListArena(len(raw))
 		if id.ptr != 0 {
 			if seenLists == nil {
 				seenLists = make(map[sliceIdentity]uint32, 4)
@@ -427,56 +473,14 @@ func (s *bridgeSyncState) fromAnyRec(
 func (s *bridgeSyncState) pullTaskLocals(v *VM, rangeStack func(fn func(key string, val *runtime.Varb) bool)) {
 	// Step 1: Propagate in-place mutations of synced maps & lists back to ObjectStore
 	// so every VM alias to those handles immediately observes updates (e.g. delete(m, k)).
+	conv := func(val any, dt ast.DType) Value {
+		return s.fromAnyTracked(&v.Objects, val, dt)
+	}
 	for ref, goMap := range s.trackedMaps {
-		vmMap, ok := v.Objects.GetMap(ref)
-		if !ok {
-			continue
-		}
-		for k := range vmMap {
-			if _, exists := goMap[k]; !exists {
-				delete(vmMap, k)
-			}
-		}
-		for k, rawV := range goMap {
-			dv, dt := ast.DectDataType(rawV)
-			vmMap[k] = s.fromAnyTracked(&v.Objects, dv, dt)
-		}
-		if v.inputMapBack != nil {
-			if hostMap, exists := v.inputMapBack[ref]; exists {
-				for k := range hostMap {
-					if _, ok := goMap[k]; !ok {
-						delete(hostMap, k)
-					}
-				}
-				for k, rawV := range goMap {
-					hostMap[k] = rawV
-				}
-			}
-		}
+		v.Objects.syncMapFromBridge(ref, goMap, conv)
 	}
 	for ref, goSlice := range s.trackedLists {
-		vmList, ok := v.Objects.GetList(ref)
-		if !ok {
-			continue
-		}
-		if len(vmList) == len(goSlice) {
-			for i, rawV := range goSlice {
-				dv, dt := ast.DectDataType(rawV)
-				vmList[i] = s.fromAnyTracked(&v.Objects, dv, dt)
-			}
-			if v.inputListBack != nil {
-				if hostSlice, exists := v.inputListBack[ref]; exists && len(hostSlice) == len(goSlice) {
-					copy(hostSlice, goSlice)
-				}
-			}
-		} else {
-			next := make([]Value, len(goSlice))
-			for i, rawV := range goSlice {
-				dv, dt := ast.DectDataType(rawV)
-				next[i] = s.fromAnyTracked(&v.Objects, dv, dt)
-			}
-			v.Objects.SetList(ref, next)
-		}
+		v.Objects.syncListFromBridge(ref, goSlice, conv)
 	}
 
 	// Step 2: Sync back newly created or reassigned locals in the bridge task stack.
