@@ -70,6 +70,7 @@ const (
 	OpGte         // R[A] = (R[B] >= R[C])
 	OpIn          // R[A] = (R[B] in R[C])
 	OpInConstList // R[A] = (R[B] in ConstLists[C])
+	OpInConstSet  // R[A] = (R[B] in ConstSets[C]); Aux!=0 negates (not in)
 
 	// Fused compare-and-jump-if-false superinstructions:
 	// jump to PC=C when comparison fails.
@@ -231,6 +232,14 @@ type FunctionProto struct {
 	Scopes     []ScopeRange
 }
 
+// ConstSet is an immutable compile-time hash set for O(1) constant `in` / `not in`
+// membership checks on homogeneous all-string or all-int64 lists.
+type ConstSet struct {
+	Kind Kind // KindString or KindInt
+	Strs map[string]struct{}
+	Ints map[int64]struct{}
+}
+
 // Program is an immutable, concurrency-safe compiled bytecode artifact.
 type Program struct {
 	Name             string
@@ -244,8 +253,9 @@ type Program struct {
 	Code       []Inst
 	Positions  []token.LnColPos
 	Consts     []Value
-	ConstLists [][]Value // immutable hoisted constant list literals
-	Keys       []string  // static key table (for Input fallback & InputProjection)
+	ConstLists [][]Value  // immutable hoisted constant list literals
+	ConstSets  []ConstSet // immutable compile-time hash sets for O(1) `in` / `not in`
+	Keys       []string   // static key table (for Input fallback & InputProjection)
 	SliceSpecs []SliceSpec
 	CallSites  []CallSite
 	Builtins   []*FunctionSpec

@@ -167,10 +167,11 @@ func (ctx *CompileContext) recordScopePatternRaw(name, val string) {
 
 // CompileOptions configures AST-to-bytecode compilation.
 type CompileOptions struct {
-	Profile          EvalProfile
-	Registry         *FunctionRegistry
-	CompatFloatIntEq bool
-	LanguageABI      parser.LanguageABI // 0 or LanguageABILegacy = legacy; LanguageABIWave1 = Wave 1
+	Profile              EvalProfile
+	Registry             *FunctionRegistry
+	CompatFloatIntEq     bool
+	LanguageABI          parser.LanguageABI // 0 or LanguageABILegacy = legacy; LanguageABIWave1 = Wave 1
+	DisableOptimizations bool               // disable compiler optimization passes (for debugging/diagnostics)
 }
 
 // CompileSource parses Platypus source and compiles its AST into an immutable Program.
@@ -303,6 +304,10 @@ func CompileAST(name string, stmts ast.Stmts, opts CompileOptions) (*Program, er
 			return nil, err
 		}
 		c.prog.Functions = append(c.prog.Functions, proto)
+	}
+
+	if !opts.DisableOptimizations {
+		optimizeProgram(c.prog)
 	}
 
 	if len(c.prog.Code) > math.MaxUint16+1 {
@@ -1014,6 +1019,57 @@ func (c *compiler) internConstList(vals []Value, pos token.LnColPos) (uint16, er
 	return idx, nil
 }
 
+func (c *compiler) internConstSet(cs ConstSet, pos token.LnColPos) (uint16, error) {
+	if len(c.prog.ConstSets) > math.MaxUint16 {
+		return 0, c.compileErr(pos, "constant set pool limit exceeded")
+	}
+	idx := uint16(len(c.prog.ConstSets))
+	c.prog.ConstSets = append(c.prog.ConstSets, cs)
+	return idx, nil
+}
+
+func (c *compiler) evalConstListElem(node *ast.Node) (Value, bool) {
+	if !c.opts.DisableOptimizations {
+		v, foldedStr, ok := tryFoldConstExpr(node, c.prog.CompatFloatIntEq, 0)
+		if ok && !foldedStr {
+			return v, true
+		}
+		return Value{}, false
+	}
+	return tryEvalConstScalar(node)
+}
+
+func (c *compiler) emitConstValue(v Value, foldedStr bool, dst uint16, pos token.LnColPos) error {
+	switch v.Kind {
+	case KindInt:
+		val := v.Int()
+		if val >= math.MinInt32 && val <= math.MaxInt32 {
+			c.emit(EncodeABx(OpLoadIntImm, dst, uint32(int32(val)), 0), pos)
+			return nil
+		}
+	case KindBool:
+		var b uint16
+		if v.Bool() {
+			b = 1
+		}
+		c.emit(EncodeABC(OpLoadBool, dst, b, 0, 0), pos)
+		return nil
+	case KindNil:
+		c.emit(EncodeABC(OpLoadNil, dst, 0, 0, 0), pos)
+		return nil
+	}
+	k, err := c.internConst(v, pos)
+	if err != nil {
+		return err
+	}
+	var aux uint8
+	if foldedStr && v.Kind == KindString {
+		aux = 1
+	}
+	c.emit(EncodeABC(OpLoadConst, dst, k, 0, aux), pos)
+	return nil
+}
+
 func (c *compiler) internKey(name string, pos token.LnColPos) (uint16, error) {
 	if c.prog.Profile == ProfilePipelineV1 && name == "_" {
 		name = "message"
@@ -1121,17 +1177,17 @@ func tryEvalConstScalar(node *ast.Node) (Value, bool) {
 	return Value{}, false
 }
 
-func isConstList(ll *ast.ListLiteral, allowNested bool) bool {
+func (c *compiler) isConstListNode(ll *ast.ListLiteral, allowNested bool) bool {
 	if ll == nil {
 		return false
 	}
 	for _, elem := range ll.List {
-		if _, ok := tryEvalConstScalar(elem); ok {
+		if _, ok := c.evalConstListElem(elem); ok {
 			continue
 		}
 		if allowNested {
 			unwrapped := unwrapParens(elem)
-			if unwrapped != nil && unwrapped.NodeType == ast.TypeListLiteral && isConstList(unwrapped.ListLiteral(), true) {
+			if unwrapped != nil && unwrapped.NodeType == ast.TypeListLiteral && c.isConstListNode(unwrapped.ListLiteral(), true) {
 				continue
 			}
 		}
@@ -1143,7 +1199,7 @@ func isConstList(ll *ast.ListLiteral, allowNested bool) bool {
 func (c *compiler) materializeConstList(ll *ast.ListLiteral, allowNested bool, pos token.LnColPos) (uint16, error) {
 	vals := make([]Value, 0, len(ll.List))
 	for _, elem := range ll.List {
-		if sv, ok := tryEvalConstScalar(elem); ok {
+		if sv, ok := c.evalConstListElem(elem); ok {
 			vals = append(vals, sv)
 			continue
 		}
@@ -1560,7 +1616,7 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 		return err
 	}
 	iterNode := unwrapParens(stmt.Iter)
-	if iterNode != nil && iterNode.NodeType == ast.TypeListLiteral && isConstList(iterNode.ListLiteral(), false) {
+	if iterNode != nil && iterNode.NodeType == ast.TypeListLiteral && c.isConstListNode(iterNode.ListLiteral(), false) {
 		// Hoist flat scalar constant list so for-in avoids per-execution heap list allocation.
 		listID, mErr := c.materializeConstList(iterNode.ListLiteral(), false, iterNode.StartPos())
 		if mErr != nil {
@@ -1769,6 +1825,22 @@ func (c *compiler) compileContinue(stmt *ast.ContinueStmt) error {
 // compileCondJumpFalse emits a fused compare-and-jump instruction when possible,
 // returning the PC whose C field must be patched with the false-branch target.
 func (c *compiler) compileCondJumpFalse(cond *ast.Node) (int, error) {
+	if !c.opts.DisableOptimizations && cond != nil {
+		if val, foldedStr, ok := tryFoldConstExpr(cond, c.prog.CompatFloatIntEq, 0); ok && !foldedStr {
+			saved := c.nextReg
+			condReg, err := c.allocReg(cond.StartPos())
+			if err != nil {
+				return 0, err
+			}
+			if err := c.emitConstValue(val, false, condReg, cond.StartPos()); err != nil {
+				return 0, err
+			}
+			jpc := c.emit(EncodeABC(OpJumpIfFalse, condReg, 0, 0, 0), cond.StartPos())
+			c.restoreTemp(saved)
+			return jpc, nil
+		}
+	}
+
 	if cond != nil && cond.NodeType == ast.TypeConditionalExpr {
 		ce := cond.ConditionalExpr()
 		var fusedOp OpCode
@@ -1789,7 +1861,7 @@ func (c *compiler) compileCondJumpFalse(cond *ast.Node) (int, error) {
 		}
 		if fusedOp != OpNop {
 			saved := c.nextReg
-			if rv, ok := tryEvalConstScalar(ce.RHS); ok && rv.Kind == KindInt {
+			if rv, ok := c.evalConstListElem(ce.RHS); ok && rv.Kind == KindInt {
 				val := rv.Int()
 				if val >= math.MinInt16 && val <= math.MaxInt16 {
 					lReg, err := c.compileExprToReg(ce.LHS)
@@ -1852,7 +1924,7 @@ func (c *compiler) compileExprToReg(node *ast.Node) (uint16, error) {
 func (c *compiler) compileOperandToReg(node *ast.Node, allowConstList bool) (uint16, error) {
 	if allowConstList {
 		unwrapped := unwrapParens(node)
-		if unwrapped != nil && unwrapped.NodeType == ast.TypeListLiteral && isConstList(unwrapped.ListLiteral(), true) {
+		if unwrapped != nil && unwrapped.NodeType == ast.TypeListLiteral && c.isConstListNode(unwrapped.ListLiteral(), true) {
 			listID, err := c.materializeConstList(unwrapped.ListLiteral(), true, unwrapped.StartPos())
 			if err != nil {
 				return 0, err
@@ -2318,6 +2390,15 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 	}
 	defer c.leaveCompileDepth()
 
+	if !c.opts.DisableOptimizations {
+		switch node.NodeType {
+		case ast.TypeUnaryExpr, ast.TypeArithmeticExpr, ast.TypeConditionalExpr:
+			if val, foldedStr, ok := tryFoldConstExpr(node, c.prog.CompatFloatIntEq, 0); ok {
+				return c.emitConstValue(val, foldedStr, dst, node.StartPos())
+			}
+		}
+	}
+
 	switch node.NodeType {
 	case ast.TypeIntegerLiteral:
 		lit := node.IntegerLiteral()
@@ -2395,8 +2476,8 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 	case ast.TypeArithmeticExpr:
 		ae := node.ArithmeticExpr()
 		saved := c.nextReg
-		if ae.RHS != nil && ae.RHS.NodeType == ast.TypeIntegerLiteral {
-			val := ae.RHS.IntegerLiteral().Val
+		if rv, ok := c.evalConstListElem(ae.RHS); ok && rv.Kind == KindInt {
+			val := rv.Int()
 			if val >= math.MinInt16 && val <= math.MaxInt16 {
 				var immOp OpCode
 				switch ae.Op {
@@ -2538,10 +2619,26 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 		ie := node.InExpr()
 		saved := c.nextReg
 		rhsNode := unwrapParens(ie.RHS)
-		if rhsNode != nil && rhsNode.NodeType == ast.TypeListLiteral && isConstList(rhsNode.ListLiteral(), true) {
+		if rhsNode != nil && rhsNode.NodeType == ast.TypeListLiteral && c.isConstListNode(rhsNode.ListLiteral(), true) {
 			lReg, err := c.compileExprToReg(ie.LHS)
 			if err != nil {
 				return err
+			}
+			if !c.opts.DisableOptimizations {
+				if cs, ok := tryBuildConstSet(rhsNode.ListLiteral(), c.evalConstListElem); ok {
+					setID, err := c.internConstSet(cs, rhsNode.StartPos())
+					if err != nil {
+						return err
+					}
+					var aux uint8
+					if ie.Negated {
+						c.markWave1()
+						aux = 1
+					}
+					c.emit(EncodeABC(OpInConstSet, dst, lReg, setID, aux), ie.OpPos)
+					c.restoreTemp(saved)
+					return nil
+				}
 			}
 			listID, err := c.materializeConstList(rhsNode.ListLiteral(), true, rhsNode.StartPos())
 			if err != nil {

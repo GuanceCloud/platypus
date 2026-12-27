@@ -1254,26 +1254,35 @@ if "500" == 500 { cmp_str_eq = 1 }
 cmp_str_neq = 0
 if "500" != 500 { cmp_str_neq = 1 }
 `
-		prog, err := CompileSource("imm_ok.p", src, CompileOptions{Profile: ProfileArbiterV2})
-		require.NoError(t, err)
-		assert.True(t, programContainsOp(prog, OpMulIntImm))
-		assert.True(t, programContainsOp(prog, OpModIntImm))
-		assert.True(t, programContainsOp(prog, OpCmpIntImmJumpFalse))
+		// Compile with optimizations disabled to ensure immediate opcodes are exercised directly,
+		// and also verify identical results with optimizations enabled.
+		for _, disableOpt := range []bool{true, false} {
+			prog, err := CompileSource("imm_ok.p", src, CompileOptions{
+				Profile:              ProfileArbiterV2,
+				DisableOptimizations: disableOpt,
+			})
+			require.NoError(t, err)
+			if disableOpt {
+				assert.True(t, programContainsOp(prog, OpMulIntImm))
+				assert.True(t, programContainsOp(prog, OpModIntImm))
+				assert.True(t, programContainsOp(prog, OpCmpIntImmJumpFalse))
+			}
 
-		v := Acquire()
-		defer Release(v)
-		require.NoError(t, v.Execute(prog, ExecOptions{}))
+			v := Acquire()
+			require.NoError(t, v.Execute(prog, ExecOptions{}))
 
-		for name, want := range map[string]int64{
-			"a": 21, "c": 5, "d": 2, "e": 1, "f": 0, "g": 0, "cmp_float": 1, "cmp_str_eq": 0, "cmp_str_neq": 1,
-		} {
-			got, ok := v.LocalValue(name)
-			require.True(t, ok, name)
-			assert.Equal(t, want, got.Int(), name)
+			for name, want := range map[string]int64{
+				"a": 21, "c": 5, "d": 2, "e": 1, "f": 0, "g": 0, "cmp_float": 1, "cmp_str_eq": 0, "cmp_str_neq": 1,
+			} {
+				got, ok := v.LocalValue(name)
+				require.True(t, ok, name)
+				assert.Equal(t, want, got.Int(), name)
+			}
+			gotB, ok := v.LocalValue("b")
+			require.True(t, ok)
+			assert.Equal(t, 10.0, gotB.Float())
+			Release(v)
 		}
-		gotB, ok := v.LocalValue("b")
-		require.True(t, ok)
-		assert.Equal(t, 10.0, gotB.Float())
 
 		// Error cases: float mod, string mul/mod/ordered-cmp.
 		errCases := []struct {

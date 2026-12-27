@@ -139,6 +139,7 @@ type VM struct {
 	hasColdState   bool
 	inHostCall     bool
 	hostCallPC     uint32
+	batchOptsDirty bool
 
 	Objects ObjectStore
 	iters   []iterState
@@ -166,6 +167,7 @@ type VM struct {
 
 	mergedV1Funcs map[string]runtime.FuncCall
 	mergedV2Funcs map[string]*runtimev2.Fn
+	batchOpts     ExecOptions
 
 	bridgeV1     *runtime.Task
 	bridgeV1Busy bool
@@ -1016,7 +1018,15 @@ func (v *VM) wrapBuiltinErr(curPC uint32, err error) error {
 // bounded capacity guards to prevent oversized scripts from bloating the pool.
 func (v *VM) Reset() {
 	if !v.dirty {
+		if v.batchOptsDirty {
+			v.batchOpts = ExecOptions{}
+			v.batchOptsDirty = false
+		}
 		return
+	}
+	if v.batchOptsDirty {
+		v.batchOpts = ExecOptions{}
+		v.batchOptsDirty = false
 	}
 	if cap(v.regs) > maxPooledRegs {
 		v.regs = make([]Value, 64)
@@ -1248,12 +1258,21 @@ func (v *VM) ExecuteBatch(prog *Program, baseOpts ExecOptions, count int, bind f
 		return nil
 	}
 	for i := 0; i < count; i++ {
-		opts := baseOpts
-		bind(i, &opts)
-		if err := v.executeOpts(prog, &opts); err != nil {
+		if v.dirty {
+			v.batchOptsDirty = false
+			v.Reset()
+		}
+		v.batchOpts = baseOpts
+		v.batchOptsDirty = true
+		bind(i, &v.batchOpts)
+		if err := v.executeOpts(prog, &v.batchOpts); err != nil {
+			v.batchOpts = ExecOptions{}
+			v.batchOptsDirty = false
 			return err
 		}
 	}
+	v.batchOpts = ExecOptions{}
+	v.batchOptsDirty = false
 	return nil
 }
 
@@ -1551,6 +1570,11 @@ reloadFrame:
 			goto reloadFrame
 
 		case OpLoadConst:
+			if inst.Aux() != 0 {
+				if err := v.checkConstStringBytes(curPC, inst.B()); err != nil {
+					return err
+				}
+			}
 			regs[base+uint32(inst.A())] = consts[inst.B()]
 
 		case OpLoadIntImm:
@@ -2082,6 +2106,9 @@ reloadFrame:
 			}
 			regs[a].setBoolBits(b)
 
+		case OpInConstSet:
+			regs[base+uint32(inst.A())].setBoolBits(execInConstSet(&prog.ConstSets[inst.C()], &regs[base+uint32(inst.B())], inst.Aux()))
+
 		case OpJump:
 			pc = uint32(inst.C())
 
@@ -2171,11 +2198,12 @@ reloadFrame:
 			aux := inst.Aux()
 			step := int64(int8(aux<<2) >> 2)
 			cmpKind := aux >> 6
-			iv := regs[idxSlot]
+			idxPtr := &regs[idxSlot]
+			iv := *idxPtr
 			lv := regs[limSlot]
 			if iv.Kind == KindInt && lv.Kind == KindInt {
 				next := int64(iv.Bits) + step
-				regs[idxSlot].Bits = uint64(next)
+				idxPtr.Bits = uint64(next)
 				if hasGuard {
 					if fuelEnabled {
 						v.fuel--
@@ -2226,9 +2254,10 @@ reloadFrame:
 			n := int(inst.B())
 			srcBase := base + uint32(inst.C())
 			ref, m := v.Objects.allocMap(n)
-			for i := 0; i < n; i++ {
-				kvKey := regs[srcBase+uint32(i*2)]
-				kvVal := regs[srcBase+uint32(i*2+1)]
+			kv := regs[srcBase : srcBase+uint32(n*2)]
+			for i := 0; i < len(kv); i += 2 {
+				kvKey := kv[i]
+				kvVal := kv[i+1]
 				if kvKey.Kind != KindString {
 					return v.runErr(curPC, fmt.Sprintf("map key must be string, got %s", kvKey.Kind))
 				}
@@ -2383,6 +2412,7 @@ reloadFrame:
 			st := &v.iters[slot]
 			keyDst := base + uint32(inst.B())
 			valDst := keyDst + 1
+			_ = regs[valDst]
 			switch st.kind {
 			case KindList:
 				if st.idx >= len(st.list) {
@@ -2749,6 +2779,33 @@ reloadFrame:
 			return v.runErr(curPC, fmt.Sprintf("unknown opcode: %d", inst.Op()))
 		}
 	}
+}
+
+//go:noinline
+func execInConstSet(cs *ConstSet, lv *Value, negated uint8) uint64 {
+	found := false
+	if lv.Kind == cs.Kind {
+		if cs.Kind == KindString {
+			_, found = cs.Strs[lv.Str]
+		} else {
+			_, found = cs.Ints[int64(lv.Bits)]
+		}
+	}
+	if negated != 0 {
+		found = !found
+	}
+	if found {
+		return 1
+	}
+	return 0
+}
+
+//go:noinline
+func (v *VM) checkConstStringBytes(curPC uint32, constIdx uint16) error {
+	if v.maxStringBytes > 0 && len(v.prog.Consts[constIdx].Str) > v.maxStringBytes {
+		return v.runErr(curPC, ErrMemoryLimitExceeded.Error())
+	}
+	return nil
 }
 
 func (v *VM) evalCmpIntImmSlow(lv Value, imm int64, cmpKind uint8, compatFloatEq bool) (bool, error) {
