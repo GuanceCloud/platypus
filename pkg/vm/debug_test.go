@@ -412,7 +412,7 @@ emit("child_len", c2)
 	assert.Error(t, err)
 
 	// Mutation inside watch expression MUST NOT mutate parent VM locals.
-	_, err = dbg.EvalWatch(`m["k"] = 999`)
+	_, _ = dbg.EvalWatch(`m["k"] = 999`)
 	// Assignment inside parens may fail to parse or run in isolated clone; either way m["k"] stays 1.
 	wM, err := dbg.EvalWatch(`m["k"]`)
 	require.NoError(t, err)

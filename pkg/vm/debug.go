@@ -1156,7 +1156,7 @@ func (d *DebugController) matchBreakpoint(v *VM, script string, line int, curPC 
 	}
 
 	d.mu.Lock()
-	var candidates []*bpEntry
+	candidates := make([]*bpEntry, 0, len(d.bpOrder))
 	for _, id := range d.bpOrder {
 		entry, ok := d.bps[id]
 		if !ok || entry.bp.Disabled || entry.bp.Line != line {
