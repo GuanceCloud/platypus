@@ -12,7 +12,8 @@
 	},
 	"publisher": "GuanceCloud",
 	"categories": [
-		"Programming Languages"
+		"Programming Languages",
+		"Debuggers"
 	],
 	"keywords": [
 		"observability",
@@ -22,7 +23,8 @@
 		"vscode": "^1.63.0"
 	},
 	"activationEvents": [
-		"onLanguage:platypus"
+		"onLanguage:platypus",
+		"onDebug:platypus"
 	],
 	"main": "./client/out/extension",
 	"contributes": {
@@ -67,6 +69,114 @@
 				"language": "platypus",
 				"scopeName": "source.platypus",
 				"path": "./syntaxes/platypus.tmLanguage.json"
+			}
+		],
+		"debuggers": [
+			{
+				"type": "platypus",
+				"label": "Platypus Debugger",
+				"languages": [
+					"platypus"
+				],
+				"runtime": "platypus",
+				"runtimeArgs": [
+					"dap"
+				],
+				"configurationAttributes": {
+					"launch": {
+						"required": [
+							"program"
+						],
+						"properties": {
+							"program": {
+								"type": "string",
+								"description": "Path to the Platypus script (.p) to debug.",
+								"default": "${file}"
+							},
+							"workspace": {
+								"type": "string",
+								"description": "Optional workspace directory for multi-script use() bundles."
+							},
+							"profile": {
+								"type": "string",
+								"enum": [
+									"pipeline",
+									"arbiter"
+								],
+								"default": "pipeline",
+								"description": "VM evaluation profile: pipeline (v1) or arbiter (v2)."
+							},
+							"wave1": {
+								"type": "boolean",
+								"default": true,
+								"description": "Enable Wave 1 syntax extensions (fn, while, for k,v, ??, not in)."
+							},
+							"input": {
+								"type": [
+									"object",
+									"string"
+								],
+								"default": {
+									"message": ""
+								},
+								"description": "Inline JSON object payload or input file path."
+							},
+							"inputFile": {
+								"type": "string",
+								"description": "Optional path to a JSON or text input file."
+							},
+							"stopOnEntry": {
+								"type": "boolean",
+								"default": true,
+								"description": "Pause execution on the first executable line."
+							},
+							"stopOnError": {
+								"type": "boolean",
+								"default": true,
+								"description": "Pause execution when a runtime error occurs."
+							},
+							"fuel": {
+								"type": "integer",
+								"default": 100000,
+								"description": "Deterministic VM instruction fuel budget (0 = unlimited)."
+							}
+						}
+					}
+				},
+				"initialConfigurations": [
+					{
+						"type": "platypus",
+						"request": "launch",
+						"name": "Debug Platypus Script",
+						"program": "${file}",
+						"profile": "pipeline",
+						"wave1": true,
+						"input": {
+							"message": ""
+						},
+						"stopOnEntry": true,
+						"stopOnError": true
+					}
+				],
+				"configurationSnippets": [
+					{
+						"label": "Platypus: Launch Script",
+						"description": "Launch and debug a Platypus script via `platypus dap`",
+						"body": {
+							"type": "platypus",
+							"request": "launch",
+							"name": "Debug Platypus Script",
+							"program": "^\"\\${file}\"",
+							"profile": "pipeline",
+							"wave1": true,
+							"input": {
+								"message": ""
+							},
+							"stopOnEntry": true,
+							"stopOnError": true
+						}
+					}
+				]
 			}
 		]
 	},
