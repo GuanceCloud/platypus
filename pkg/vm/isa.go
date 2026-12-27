@@ -70,6 +70,7 @@ const (
 	OpGte         // R[A] = (R[B] >= R[C])
 	OpIn          // R[A] = (R[B] in R[C])
 	OpInConstList // R[A] = (R[B] in ConstLists[C])
+	OpInConstSet  // R[A] = (R[B] in ConstSets[C]); Aux!=0 negates (not in)
 
 	// Fused compare-and-jump-if-false superinstructions:
 	// jump to PC=C when comparison fails.
@@ -117,6 +118,9 @@ const (
 	OpMultiMark   // push len(multiBuf) mark
 	OpMultiPush   // push R[A] onto multiBuf
 	OpMultiUnpack // pop mark, verify count == B, copy into R[A..A+B-1]
+
+	// Debug / trace instrumentation (emitted only when CompileOptions.Debug is true)
+	OpDebugHook // Aux=DebugHookKind, A=payload1, B=payload2, C=payload3
 )
 
 // Inst is a fixed 64-bit register bytecode instruction:
@@ -181,6 +185,13 @@ const (
 	FrameFlagNone     uint8 = 0
 	FrameFlagRefRun   uint8 = 1 << 0 // isolated child script frame pushed by use() / CallRef
 	FrameFlagMultiBuf uint8 = 1 << 1 // OpReturn appends results to vm.multiBuf
+
+	// DebugHookKind values encoded in OpDebugHook.Aux().
+	DebugHookLine        uint8 = 0 // statement/line boundary
+	DebugHookCall        uint8 = 1 // script / user fn entry (A=fnID)
+	DebugHookReturn      uint8 = 2 // script / user fn return (A=retBase, B=retCount, C=1 on exit)
+	DebugHookBuiltinPre  uint8 = 3 // before builtin call (A=argBase or NoReg, B=builtinID, C=callSiteID)
+	DebugHookBuiltinPost uint8 = 4 // after builtin call (A=retBase or NoReg, B=builtinID, C=callSiteID)
 )
 
 // LocalVarDesc records the exact bytecode PC range [StartPC, EndPC) during
@@ -231,6 +242,14 @@ type FunctionProto struct {
 	Scopes     []ScopeRange
 }
 
+// ConstSet is an immutable compile-time hash set for O(1) constant `in` / `not in`
+// membership checks on homogeneous all-string or all-int64 lists.
+type ConstSet struct {
+	Kind Kind // KindString or KindInt
+	Strs map[string]struct{}
+	Ints map[int64]struct{}
+}
+
 // Program is an immutable, concurrency-safe compiled bytecode artifact.
 type Program struct {
 	Name             string
@@ -244,8 +263,9 @@ type Program struct {
 	Code       []Inst
 	Positions  []token.LnColPos
 	Consts     []Value
-	ConstLists [][]Value // immutable hoisted constant list literals
-	Keys       []string  // static key table (for Input fallback & InputProjection)
+	ConstLists [][]Value  // immutable hoisted constant list literals
+	ConstSets  []ConstSet // immutable compile-time hash sets for O(1) `in` / `not in`
+	Keys       []string   // static key table (for Input fallback & InputProjection)
 	SliceSpecs []SliceSpec
 	CallSites  []CallSite
 	Builtins   []*FunctionSpec
