@@ -436,11 +436,12 @@ html, body {
 .tab-bar {
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding: 0 8px;
+  flex-wrap: wrap;
+  row-gap: 2px;
+  column-gap: 4px;
+  padding: 2px 8px 0;
   border-bottom: 1px solid var(--border);
   background: var(--bg-surface);
-  overflow-x: auto;
   flex-shrink: 0;
 }
 
@@ -669,10 +670,11 @@ html, body {
 
 .bytecode-split {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 8px;
   flex: 1;
   min-height: 0;
+  min-width: 0;
 }
 
 .bytecode-col {
@@ -686,7 +688,11 @@ html, body {
 .bytecode-pre {
   flex: 1;
   min-height: 160px;
+  max-width: 100%;
   white-space: pre;
+  word-break: normal;
+  overflow-x: auto;
+  overflow-y: auto;
   font-size: 11.5px;
 }
 
@@ -742,7 +748,8 @@ html, body {
 @media (max-width: 960px) {
   body { overflow: auto; }
   .app-shell { height: auto; min-height: 100vh; }
-  .workspace { grid-template-columns: 1fr; }
-  .right-column { grid-template-rows: 220px auto; }
-  .bytecode-split { grid-template-columns: 1fr; }
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+  .right-column { grid-template-rows: 220px auto; min-width: 0; }
+  .bytecode-split { grid-template-columns: minmax(0, 1fr); }
+  .tab-btn { padding: 7px 8px; font-size: 11.5px; }
 }
