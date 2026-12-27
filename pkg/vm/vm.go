@@ -172,7 +172,8 @@ type VM struct {
 	bridgeV2     *runtimev2.Task
 	bridgeV2Busy bool
 
-	debugHook func(v *VM, curPC uint32, inst Inst) error
+	debugHook    func(v *VM, curPC uint32, inst Inst) error
+	debugErrHook func(v *VM, err error)
 }
 
 var vmPool = sync.Pool{
@@ -950,6 +951,9 @@ func (v *VM) handleFrameExit(minDepth int) bool {
 }
 
 func (v *VM) unwindError(minDepth int, err error) error {
+	if v.debugErrHook != nil {
+		v.onDebugError(err)
+	}
 	targetLen := minDepth
 	if targetLen == 0 {
 		targetLen = 1
@@ -1175,6 +1179,9 @@ func (v *VM) resetColdState() {
 	if v.debugHook != nil {
 		v.debugHook = nil
 	}
+	if v.debugErrHook != nil {
+		v.debugErrHook = nil
+	}
 	v.hasColdState = false
 }
 
@@ -1221,6 +1228,9 @@ func (v *VM) posAt(pc uint32) token.LnColPos {
 }
 
 func (v *VM) runErr(pc uint32, msg string) error {
+	if v.debugErrHook != nil && len(v.frames) > 0 {
+		v.frames[len(v.frames)-1].PC = pc
+	}
 	name := ""
 	if v.prog != nil {
 		name = v.prog.Name

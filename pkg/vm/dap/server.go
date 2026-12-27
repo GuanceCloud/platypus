@@ -40,6 +40,11 @@ type varRefEntry struct {
 	data    any
 }
 
+type pendingBPGroup struct {
+	source Source
+	bps    []SourceBreakpoint
+}
+
 // Server serves the Debug Adapter Protocol over an arbitrary io.Reader / io.Writer pair.
 type Server struct {
 	r   io.Reader
@@ -58,7 +63,7 @@ type Server struct {
 	execOpts      vm.ExecOptions
 	scriptPaths   map[string]string // scriptName -> filesystem path
 	pathToScript  map[string]string // cleaned path -> scriptName
-	pendingBPs    map[string][]SourceBreakpoint
+	pendingBPs    map[string]pendingBPGroup
 	launched      bool
 	configured    bool
 	disconnecting bool
@@ -81,7 +86,7 @@ func NewServer(r io.Reader, w io.Writer, cfg ServerConfig) *Server {
 		cfg:          cfg,
 		scriptPaths:  make(map[string]string),
 		pathToScript: make(map[string]string),
-		pendingBPs:   make(map[string][]SourceBreakpoint),
+		pendingBPs:   make(map[string]pendingBPGroup),
 		varRefs:      make(map[int]varRefEntry),
 	}
 }
@@ -229,9 +234,11 @@ func (s *Server) loadScriptsForLaunch(args *LaunchArguments) (string, map[string
 	scripts := make(map[string]string)
 	for k, v := range s.cfg.Scripts {
 		scripts[k] = v
+		s.registerScriptPath(k, k)
 	}
 	for k, v := range args.Scripts {
 		scripts[k] = v
+		s.registerScriptPath(k, k)
 	}
 
 	entryName := args.Program
@@ -262,6 +269,7 @@ func (s *Server) loadScriptsForLaunch(args *LaunchArguments) (string, map[string
 			entryName = "main.p"
 		}
 		scripts[entryName] = args.Source
+		s.registerScriptPath(entryName, entryName)
 	} else if entryName != "" {
 		if _, exists := scripts[entryName]; !exists {
 			base := filepath.Base(entryName)
@@ -447,14 +455,15 @@ func (s *Server) handleLaunch(ctx context.Context, req *Request) error {
 	s.configured = false
 	s.disconnecting = false
 	s.sessionCancel = cancel
-	pendingCopy := make(map[string][]SourceBreakpoint, len(s.pendingBPs))
-	for k, v := range s.pendingBPs {
-		pendingCopy[k] = v
+	pendingCopy := make([]pendingBPGroup, 0, len(s.pendingBPs))
+	for _, grp := range s.pendingBPs {
+		pendingCopy = append(pendingCopy, grp)
 	}
 	s.stateMu.Unlock()
 
-	for scriptName, rawBPs := range pendingCopy {
-		_, _ = applyBreakpointsToController(dbg, scriptName, rawBPs, s.sourceForScript(scriptName))
+	for _, grp := range pendingCopy {
+		scriptName := s.resolveSourceScript(grp.source)
+		_, _ = applyBreakpointsToController(dbg, scriptName, grp.bps, s.sourceForScript(scriptName))
 	}
 
 	return s.sendResponse(req, nil)
@@ -544,8 +553,15 @@ func (s *Server) handleSetBreakpoints(req *Request) error {
 		src.Path = scriptName
 	}
 
+	pendingKey := args.Source.Path
+	if pendingKey != "" {
+		pendingKey = filepath.Clean(pendingKey)
+	} else {
+		pendingKey = scriptName
+	}
+
 	s.stateMu.Lock()
-	s.pendingBPs[scriptName] = rawBPs
+	s.pendingBPs[pendingKey] = pendingBPGroup{source: args.Source, bps: rawBPs}
 	dbg := s.dbg
 	s.stateMu.Unlock()
 

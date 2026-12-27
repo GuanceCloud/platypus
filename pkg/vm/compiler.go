@@ -1503,7 +1503,6 @@ func (c *compiler) compileFor(stmt *ast.ForStmt) error {
 	c.pushScope(true)
 	loopScopeDepth := len(c.scopes) // body scopes start strictly deeper than this
 
-	c.emitDebugHook(DebugHookLine, 0, 0, 0, stmt.ForPos)
 	if stmt.Init != nil {
 		var initErr error
 		if c.opts.Debug && stmt.Init.StartPos().Ln == stmt.ForPos.Ln {
@@ -1551,6 +1550,7 @@ func (c *compiler) compileFor(stmt *ast.ForStmt) error {
 		return c.compileErr(stmt.ForPos, "jump target out of range: %d", condPC)
 	}
 	c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 0), stmt.ForPos)
+	c.emitDebugHook(DebugHookLine, 0, 0, 0, stmt.ForPos)
 
 	exitJumpPC := -1
 	if stmt.Cond != nil {
@@ -1570,16 +1570,15 @@ func (c *compiler) compileFor(stmt *ast.ForStmt) error {
 	}
 
 	postPC := len(c.prog.Code)
-	if c.opts.Debug {
-		loopPos := stmt.ForPos
-		if stmt.Loop != nil && stmt.Loop.StartPos().Ln > 0 {
-			loopPos = stmt.Loop.StartPos()
-		}
-		c.emitDebugHook(DebugHookLine, 0, 0, 0, loopPos)
-	}
 	if stmt.Loop != nil {
-		if err := c.compileStmtNoHook(stmt.Loop); err != nil {
-			return err
+		var loopErr error
+		if c.opts.Debug && stmt.Loop.StartPos().Ln == stmt.ForPos.Ln {
+			loopErr = c.compileStmtNoHook(stmt.Loop)
+		} else {
+			loopErr = c.compileStmt(stmt.Loop)
+		}
+		if loopErr != nil {
+			return loopErr
 		}
 	}
 
@@ -1607,8 +1606,6 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 	if stmt.Varb == nil || stmt.Varb.NodeType != ast.TypeIdentifier {
 		return c.compileErr(stmt.ForPos, "for-in loop variable must be an identifier")
 	}
-
-	c.emitDebugHook(DebugHookLine, 0, 0, 0, stmt.ForPos)
 
 	iterReg, err := c.allocReg(stmt.ForPos)
 	if err != nil {
@@ -1688,6 +1685,7 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 		}
 		c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 0), stmt.ForPos)
 		nextPC = c.emit(EncodeABC(OpForIterNxtKV, iterSlot, keySlot, 0, 0), stmt.ForPos)
+		c.emitDebugHook(DebugHookLine, 0, 0, 0, stmt.ForPos)
 	} else {
 		varSlot, varErr := c.declareOrResolveVar(stmt.Varb.Identifier().Name, stmt.Varb.StartPos())
 		if varErr != nil {
@@ -1699,6 +1697,7 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 		}
 		c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 0), stmt.ForPos)
 		nextPC = c.emit(EncodeABC(OpForIterNxt, iterSlot, varSlot, 0, 0), stmt.ForPos)
+		c.emitDebugHook(DebugHookLine, 0, 0, 0, stmt.ForPos)
 	}
 
 	if stmt.Body != nil {
@@ -1709,18 +1708,13 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 		c.popScope(true, stmt.Body.RBracePos)
 	}
 
-	continuePC := loopPC
-	if c.opts.Debug {
-		continuePC = len(c.prog.Code)
-		c.emitDebugHook(DebugHookLine, 0, 0, 0, stmt.ForPos)
-	}
 	c.emit(EncodeABC(OpJump, 0, 0, uint16(loopPC), 0), stmt.ForPos)
 	endPC := len(c.prog.Code)
 	if err := c.patchJump(nextPC, endPC, stmt.ForPos); err != nil {
 		return err
 	}
 
-	if err := c.finishLoop(endPC, continuePC, stmt.ForPos); err != nil {
+	if err := c.finishLoop(endPC, loopPC, stmt.ForPos); err != nil {
 		return err
 	}
 

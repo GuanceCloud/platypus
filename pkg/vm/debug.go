@@ -289,6 +289,7 @@ type DebugController struct {
 
 	// VM-goroutine-only stepping & tracking state (never mutated by caller while running).
 	started         bool
+	errorNotified   bool
 	stepMode        StepAction
 	stepTargetDepth int
 	lastStopScript  string
@@ -440,9 +441,16 @@ func (d *DebugController) Events() <-chan StopEvent {
 	return d.eventsCh
 }
 
+func (d *DebugController) doneChan() <-chan struct{} {
+	d.mu.Lock()
+	ch := d.execDoneCh
+	d.mu.Unlock()
+	return ch
+}
+
 // Done returns a channel that is closed when ExecuteDebug completes.
 func (d *DebugController) Done() <-chan struct{} {
-	return d.execDoneCh
+	return d.doneChan()
 }
 
 // WaitStop waits for the next debugger pause event, returning (ev, true, nil) on
@@ -453,10 +461,11 @@ func (d *DebugController) WaitStop(ctx context.Context) (StopEvent, bool, error)
 	if ctx != nil {
 		ctxDone = ctx.Done()
 	}
+	execDoneCh := d.doneChan()
 	select {
 	case ev := <-d.eventsCh:
 		return ev, true, nil
-	case <-d.execDoneCh:
+	case <-execDoneCh:
 		return StopEvent{}, false, nil
 	case <-d.closeCh:
 		return StopEvent{}, false, nil
@@ -914,6 +923,17 @@ func (v *VM) execDebugHook(curPC uint32, inst Inst) error {
 	return v.debugHook(v, curPC, inst)
 }
 
+// onDebugError notifies an active debugger or trace recorder before unwindError
+// pops inner fn/use() call frames and clears their registers.
+//
+//go:noinline
+func (v *VM) onDebugError(err error) {
+	if v.debugErrHook == nil {
+		return
+	}
+	v.debugErrHook(v, err)
+}
+
 // ExecuteDebug runs prog interactively under the control of dbg.
 // prog must be compiled with CompileOptions{Debug: true} (or instrumented via
 // InstrumentForDebug); otherwise ErrProgramNotDebug is returned for non-trivial programs.
@@ -937,6 +957,7 @@ func (v *VM) ExecuteDebug(prog *Program, opts ExecOptions, dbg *DebugController)
 	var execErr error
 	defer func() {
 		v.debugHook = nil
+		v.debugErrHook = nil
 		dbg.markExecDone(execErr)
 	}()
 
@@ -944,14 +965,27 @@ func (v *VM) ExecuteDebug(prog *Program, opts ExecOptions, dbg *DebugController)
 		v.Reset()
 	}
 	v.debugHook = dbg.handleHook
+	if dbg.stopOnError {
+		v.debugErrHook = dbg.handleErrorBeforeUnwind
+	}
 	v.hasColdState = true
 
 	execErr = v.executeOpts(prog, &opts)
-	if execErr != nil && !errors.Is(execErr, ErrDebugStopped) && dbg.stopOnError && dbg.isStoppedOrCancelled() == nil {
+	if execErr != nil && !dbg.errorNotified && !errors.Is(execErr, ErrDebugStopped) && dbg.stopOnError && dbg.isStoppedOrCancelled() == nil {
+		dbg.errorNotified = true
 		ev := dbg.buildErrorStopEvent(v, execErr)
 		_, _ = dbg.pause(v, ev)
 	}
 	return execErr
+}
+
+func (d *DebugController) handleErrorBeforeUnwind(v *VM, err error) {
+	if err == nil || d.errorNotified || !d.stopOnError || errors.Is(err, ErrDebugStopped) || d.isStoppedOrCancelled() != nil {
+		return
+	}
+	d.errorNotified = true
+	ev := d.buildErrorStopEvent(v, err)
+	_, _ = d.pause(v, ev)
 }
 
 func (d *DebugController) beginRun() error {
@@ -972,6 +1006,7 @@ func (d *DebugController) beginRun() error {
 	}
 	d.running = true
 	d.started = false
+	d.errorNotified = false
 	d.stepMode = StepContinue
 	d.stepTargetDepth = 0
 	d.hasLastStop = false
@@ -1042,6 +1077,13 @@ func (d *DebugController) handleHook(v *VM, curPC uint32, inst Inst) error {
 	d.lastCol = col
 	d.lastPC = curPC
 	d.lastDepth = depth
+
+	// Clear same-line continuation dedup as soon as execution moves to another
+	// script/line/frame or jumps backward (e.g. loop back-edge on the same line).
+	if d.hasLastStop &&
+		(d.lastStopScript != script || d.lastStopLine != line || d.lastStopDepth != depth || curPC <= d.lastStopPC) {
+		d.hasLastStop = false
+	}
 
 	if !d.started {
 		d.started = true
@@ -1280,14 +1322,41 @@ func extractErrorLocation(err error, fallbackScript string, fallbackLine, fallba
 	return script, line, col
 }
 
-func (d *DebugController) buildErrorStopEvent(v *VM, err error) StopEvent {
-	script, line, col := extractErrorLocation(err, d.lastScript, d.lastLine, d.lastCol)
-	fnName := d.lastFn
-	pc := d.lastPC
-	depth := d.lastDepth
-	if depth == 0 && len(v.frames) > 0 {
+func resolveErrorLocation(
+	v *VM,
+	err error,
+	fallbackScript, fallbackFn string,
+	fallbackLine, fallbackCol int,
+	fallbackPC uint32,
+	fallbackDepth int,
+) (script, fnName string, line, col int, pc uint32, depth int) {
+	fnName = fallbackFn
+	pc = fallbackPC
+	depth = fallbackDepth
+	if len(v.frames) > 0 {
 		depth = len(v.frames)
+		topPC := v.frames[len(v.frames)-1].PC
+		curScript, curFn, curLine, curCol := currentLocation(v, topPC)
+		if curScript != "" {
+			fallbackScript = curScript
+		}
+		if curFn != "" {
+			fnName = curFn
+		}
+		if curLine > 0 {
+			fallbackLine = curLine
+			fallbackCol = curCol
+		}
+		pc = topPC
 	}
+	script, line, col = extractErrorLocation(err, fallbackScript, fallbackLine, fallbackCol)
+	return script, fnName, line, col, pc, depth
+}
+
+func (d *DebugController) buildErrorStopEvent(v *VM, err error) StopEvent {
+	script, fnName, line, col, pc, depth := resolveErrorLocation(
+		v, err, d.lastScript, d.lastFn, d.lastLine, d.lastCol, d.lastPC, d.lastDepth,
+	)
 	return StopEvent{
 		Reason: StopReasonError,
 		Script: script,
@@ -1681,10 +1750,15 @@ func PureLenBuiltinSpec() *FunctionSpec {
 
 func compileDebugExprProgram(stmts ast.Stmts, hostProg *Program, extra *FunctionRegistry) (*Program, error) {
 	reg := buildPureEvalRegistry(hostProg, extra)
+	compatFloatEq := false
+	if hostProg != nil {
+		compatFloatEq = hostProg.CompatFloatIntEq
+	}
 	subProg, err := CompileAST("<debug-expr>", stmts, CompileOptions{
-		Profile:     ProfilePipelineV1,
-		Registry:    reg,
-		LanguageABI: parser.LanguageABIWave1,
+		Profile:          ProfilePipelineV1,
+		Registry:         reg,
+		CompatFloatIntEq: compatFloatEq,
+		LanguageABI:      parser.LanguageABIWave1,
 	})
 	if err != nil {
 		return nil, err

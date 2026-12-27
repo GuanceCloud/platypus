@@ -1025,3 +1025,249 @@ func TestExecuteTraceBuiltinPanicRecordsPendingBuiltinError(t *testing.T) {
 	assert.Equal(t, "boom_panic", last.Builtin.Name)
 	assert.Contains(t, last.Error, "builtin panic")
 }
+
+func TestDebuggerForAndForInHeaderBreakpoints(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Unconditional breakpoint on C-style for header hits every iteration (not just once).
+	t.Run("c_for_unconditional_and_conditional_header", func(t *testing.T) {
+		src := "acc = 0\nfor i = 0; i < 4; i += 1 {\n    acc += i\n}\ndone = acc\n"
+		prog, err := CompileSource("cfor.p", src, CompileOptions{Profile: ProfileArbiterV2, Debug: true})
+		require.NoError(t, err)
+
+		// Unconditional on line 2 -> hits for i=0,1,2,3,4.
+		dbg := NewDebugController(DebugOptions{Context: ctx})
+		_, err = dbg.AddBreakpoint(Breakpoint{Script: "cfor.p", Line: 2})
+		require.NoError(t, err)
+		done := make(chan error, 1)
+		go func() {
+			v := Acquire()
+			defer Release(v)
+			done <- v.ExecuteDebug(prog, ExecOptions{}, dbg)
+		}()
+		var seenI []string
+		for {
+			ev, ok, wErr := dbg.WaitStop(ctx)
+			require.NoError(t, wErr)
+			if !ok {
+				break
+			}
+			assert.Equal(t, 2, ev.Line)
+			val, evalErr := dbg.EvalWatch("i")
+			require.NoError(t, evalErr)
+			seenI = append(seenI, val.Value)
+			require.NoError(t, dbg.Continue())
+		}
+		require.NoError(t, <-done)
+		assert.Equal(t, []string{"0", "1", "2", "3", "4"}, seenI)
+
+		// Conditional breakpoint i == 2 on line 2 -> stops BEFORE iteration 2 body runs (acc == 1, not 3!).
+		dbg2 := NewDebugController(DebugOptions{Context: ctx})
+		_, err = dbg2.AddBreakpoint(Breakpoint{Script: "cfor.p", Line: 2, Condition: "i == 2"})
+		require.NoError(t, err)
+		done2 := make(chan error, 1)
+		go func() {
+			v := Acquire()
+			defer Release(v)
+			done2 <- v.ExecuteDebug(prog, ExecOptions{}, dbg2)
+		}()
+		ev, ok, err := dbg2.WaitStop(ctx)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, 2, ev.Line)
+		accVal, err := dbg2.EvalWatch("acc")
+		require.NoError(t, err)
+		assert.Equal(t, "1", accVal.Value, "conditional bp on for header must fire before iteration 2 body runs")
+		require.NoError(t, dbg2.Continue())
+		_, ok, err = dbg2.WaitStop(ctx)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		require.NoError(t, <-done2)
+	})
+
+	// 2. Unconditional and conditional breakpoints on for-in header line.
+	t.Run("for_in_unconditional_and_conditional_header", func(t *testing.T) {
+		src := "acc = 0\nfor x in [10, 20, 30] {\n    acc += x\n}\ndone = acc\n"
+		prog, err := CompileSource("forin.p", src, CompileOptions{Profile: ProfileArbiterV2, Debug: true})
+		require.NoError(t, err)
+
+		dbg := NewDebugController(DebugOptions{Context: ctx})
+		_, err = dbg.AddBreakpoint(Breakpoint{Script: "forin.p", Line: 2})
+		require.NoError(t, err)
+		done := make(chan error, 1)
+		go func() {
+			v := Acquire()
+			defer Release(v)
+			done <- v.ExecuteDebug(prog, ExecOptions{}, dbg)
+		}()
+		var seenX []string
+		for {
+			ev, ok, wErr := dbg.WaitStop(ctx)
+			require.NoError(t, wErr)
+			if !ok {
+				break
+			}
+			assert.Equal(t, 2, ev.Line)
+			val, evalErr := dbg.EvalWatch("x")
+			require.NoError(t, evalErr)
+			seenX = append(seenX, val.Value)
+			require.NoError(t, dbg.Continue())
+		}
+		require.NoError(t, <-done)
+		assert.Equal(t, []string{"10", "20", "30"}, seenX)
+
+		// Conditional x == 20 stops BEFORE body runs (acc == 10).
+		dbg2 := NewDebugController(DebugOptions{Context: ctx})
+		_, err = dbg2.AddBreakpoint(Breakpoint{Script: "forin.p", Line: 2, Condition: "x == 20"})
+		require.NoError(t, err)
+		done2 := make(chan error, 1)
+		go func() {
+			v := Acquire()
+			defer Release(v)
+			done2 <- v.ExecuteDebug(prog, ExecOptions{}, dbg2)
+		}()
+		ev, ok, err := dbg2.WaitStop(ctx)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, 2, ev.Line)
+		accVal, err := dbg2.EvalWatch("acc")
+		require.NoError(t, err)
+		assert.Equal(t, "10", accVal.Value)
+		require.NoError(t, dbg2.Continue())
+		_, ok, err = dbg2.WaitStop(ctx)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		require.NoError(t, <-done2)
+	})
+}
+
+func TestDebuggerControllerReuseNoExecDoneRace(t *testing.T) {
+	prog, err := CompileSource("reuse.p", "a = 1\nb = a + 2\n", CompileOptions{
+		Profile: ProfileArbiterV2,
+		Debug:   true,
+	})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	dbg := NewDebugController(DebugOptions{Context: ctx})
+	for round := 0; round < 5; round++ {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			v := Acquire()
+			defer Release(v)
+			_ = v.ExecuteDebug(prog, ExecOptions{}, dbg)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = dbg.Done()
+			_, _, _ = dbg.WaitStop(ctx)
+		}()
+		wg.Wait()
+	}
+}
+
+func TestDebuggerStopOnErrorPreservesInnerFramesAndLocals(t *testing.T) {
+	scripts := map[string]string{
+		"main.p": `outer = 100
+use("child.p")
+`,
+		"child.p": `fn boom(x int) -> int {
+    z = 0
+    return x / z
+}
+res = boom(10)
+`,
+	}
+	progs, errs := CompileBundle(scripts, CompileOptions{
+		Profile:     ProfilePipelineV1,
+		LanguageABI: parser.LanguageABIWave1,
+		Debug:       true,
+	})
+	require.Empty(t, errs)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	dbg := NewDebugController(DebugOptions{Context: ctx, StopOnError: true})
+	done := make(chan error, 1)
+	go func() {
+		v := Acquire()
+		defer Release(v)
+		done <- v.ExecuteDebug(progs["main.p"], ExecOptions{}, dbg)
+	}()
+
+	ev, ok, err := dbg.WaitStop(ctx)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, StopReasonError, ev.Reason)
+	assert.Equal(t, "child.p", ev.Script)
+	assert.Equal(t, "boom", ev.Fn)
+	assert.Equal(t, 3, ev.Line)
+	assert.Equal(t, 3, ev.Depth)
+	assert.Contains(t, ev.Error, "division by zero")
+
+	// All 3 frames (boom -> child.p -> main.p) and their locals must remain intact!
+	frames, err := dbg.StackFrames()
+	require.NoError(t, err)
+	require.Len(t, frames, 3)
+	assert.Equal(t, "boom", frames[0].Fn)
+	assert.Equal(t, 3, frames[0].Line)
+	assert.Equal(t, "child.p", frames[1].Script)
+	assert.Equal(t, 5, frames[1].Line)
+	assert.Equal(t, "main.p", frames[2].Script)
+	assert.Equal(t, 2, frames[2].Line)
+
+	f0Locals, err := dbg.Locals(0)
+	require.NoError(t, err)
+	localMap := make(map[string]string, len(f0Locals))
+	for _, lv := range f0Locals {
+		localMap[lv.Name] = lv.Value
+	}
+	assert.Equal(t, "10", localMap["x"])
+	assert.Equal(t, "0", localMap["z"])
+
+	outerVal, err := dbg.EvalWatchInFrame(2, "outer")
+	require.NoError(t, err)
+	assert.Equal(t, "100", outerVal.Value)
+
+	require.NoError(t, dbg.Continue())
+	execErr := <-done
+	require.Error(t, execErr)
+	assert.Contains(t, execErr.Error(), "division by zero")
+}
+
+func TestDebuggerConditionPropagatesCompatFloatIntEq(t *testing.T) {
+	// With CompatFloatIntEq=true, 9007199254740992 == 9007199254740993 is true under float64 comparison;
+	// with CompatFloatIntEq=false, exact int64 comparison returns false.
+	src := "a = 9007199254740992\nb = 9007199254740993\nc = 1\n"
+	progCompat, err := CompileSource("compat.p", src, CompileOptions{
+		Profile:          ProfileArbiterV2,
+		CompatFloatIntEq: true,
+		Debug:            true,
+	})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	dbg := NewDebugController(DebugOptions{Context: ctx})
+	_, err = dbg.AddBreakpoint(Breakpoint{Script: "compat.p", Line: 3, Condition: "a == b"})
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() {
+		v := Acquire()
+		defer Release(v)
+		done <- v.ExecuteDebug(progCompat, ExecOptions{}, dbg)
+	}()
+	ev, ok, err := dbg.WaitStop(ctx)
+	require.NoError(t, err)
+	require.True(t, ok, "CompatFloatIntEq=true must propagate into breakpoint condition")
+	assert.Equal(t, 3, ev.Line)
+	require.NoError(t, dbg.Continue())
+	require.NoError(t, <-done)
+}

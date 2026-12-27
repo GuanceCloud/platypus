@@ -18,7 +18,11 @@ import (
 	"sync"
 )
 
-const maxDAPMessageBytes = 16 << 20 // 16 MiB safety bound for incoming DAP frames
+const (
+	maxDAPMessageBytes    = 16 << 20 // 16 MiB safety bound for incoming DAP frames
+	maxDAPHeaderLineBytes = 64 << 10 // 64 KiB safety bound per header line
+	maxDAPHeaderCount     = 64       // safety bound on header lines per message
+)
 
 // ProtocolMessage is the base header of every DAP message.
 type ProtocolMessage struct {
@@ -213,27 +217,49 @@ type OutputEventBody struct {
 	Output   string `json:"output"`
 }
 
+func readBoundedLine(br *bufio.Reader, maxLen int) (string, error) {
+	var buf []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(buf)+len(frag) > maxLen {
+			return "", errors.New("DAP header line exceeds maximum length")
+		}
+		buf = append(buf, frag...)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return string(buf), err
+	}
+}
+
 // ReadMessage reads a single Content-Length framed JSON message from br.
 func ReadMessage(br *bufio.Reader) ([]byte, error) {
 	contentLen := -1
+	sawAnyBytes := false
+	headerCount := 0
 	for {
-		line, err := br.ReadString('\n')
+		line, err := readBoundedLine(br, maxDAPHeaderLineBytes)
 		if err != nil {
-			if errors.Is(err, io.EOF) && len(line) == 0 && contentLen < 0 {
-				return nil, io.EOF
+			if errors.Is(err, io.EOF) {
+				if !sawAnyBytes && len(line) == 0 {
+					return nil, io.EOF
+				}
+				return nil, io.ErrUnexpectedEOF
 			}
 			return nil, err
 		}
+		sawAnyBytes = true
 		trimmed := strings.TrimRight(line, "\r\n")
 		if trimmed == "" {
-			if contentLen >= 0 {
-				break
-			}
-			continue
+			break
+		}
+		headerCount++
+		if headerCount > maxDAPHeaderCount {
+			return nil, errors.New("too many DAP headers")
 		}
 		colon := strings.IndexByte(trimmed, ':')
-		if colon < 0 {
-			continue
+		if colon <= 0 {
+			return nil, fmt.Errorf("malformed DAP header line: %q", trimmed)
 		}
 		key := strings.TrimSpace(trimmed[:colon])
 		val := strings.TrimSpace(trimmed[colon+1:])

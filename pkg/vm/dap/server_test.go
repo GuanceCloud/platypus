@@ -436,9 +436,108 @@ func TestDAPReadMessageFramingEdgeCases(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, payload, string(got))
 
+	// Clean EOF before any bytes.
 	_, err = ReadMessage(bufio.NewReader(strings.NewReader("")))
 	assert.ErrorIs(t, err, io.EOF)
 
+	// Invalid negative Content-Length.
 	_, err = ReadMessage(bufio.NewReader(strings.NewReader("Content-Length: -5\r\n\r\n")))
-	assert.Error(t, err)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid Content-Length")
+
+	// Missing Content-Length header must return error (NOT io.EOF!).
+	_, err = ReadMessage(bufio.NewReader(strings.NewReader("Content-Type: application/json\r\n\r\n{}")))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "missing Content-Length")
+
+	// Malformed header line without ':' must return error.
+	_, err = ReadMessage(bufio.NewReader(strings.NewReader("not-a-header\r\n\r\n")))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "malformed DAP header")
+
+	// Truncated headers + EOF must return io.ErrUnexpectedEOF (not clean io.EOF).
+	_, err = ReadMessage(bufio.NewReader(strings.NewReader("Content-Length: 20\r\n")))
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+	// Overlong header line without '\n' must be rejected without OOM.
+	overlong := strings.Repeat("A", maxDAPHeaderLineBytes+128)
+	_, err = ReadMessage(bufio.NewReader(strings.NewReader(overlong)))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeds maximum length")
+
+	// Server.Serve must propagate malformed header errors (not silently return nil).
+	var out strings.Builder
+	srv := NewServer(strings.NewReader("Content-Type: application/json\r\n\r\n{}"), &out, ServerConfig{})
+	err = srv.Serve(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "missing Content-Length")
+}
+
+func TestDAPNestedSlashScriptPathBreakpoints(t *testing.T) {
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	defer func() {
+		_ = c2sW.Close()
+		_ = s2cR.Close()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	srv := NewServer(c2sR, s2cW, ServerConfig{
+		DefaultProfile: vm.ProfilePipelineV1,
+		LanguageABI:    parser.LanguageABIWave1,
+	})
+	srvDone := make(chan error, 1)
+	go func() {
+		defer func() { _ = s2cW.Close() }()
+		srvDone <- srv.Serve(ctx)
+	}()
+
+	client := newDAPTestClient(t, s2cR, c2sW)
+
+	initSeq := client.sendRequest("initialize", nil)
+	require.Equal(t, true, client.waitResponse(initSeq)["success"])
+	client.waitEvent("initialized")
+
+	// Set breakpoint on nested slash script path BEFORE launch, AND verify it resolves cleanly!
+	launchSeq := client.sendRequest("launch", LaunchArguments{
+		Program: "main.p",
+		Scripts: map[string]string{
+			"main.p":      "x = 1\nuse(\"sub/child.p\")\ny = 2\n",
+			"sub/child.p": "a = 10\nb = a + 5\n",
+		},
+	})
+	require.Equal(t, true, client.waitResponse(launchSeq)["success"])
+
+	bpSeq := client.sendRequest("setBreakpoints", SetBreakpointsArguments{
+		Source:      Source{Name: "child.p", Path: "sub/child.p"},
+		Breakpoints: []SourceBreakpoint{{Line: 2}},
+	})
+	bpResp := client.waitResponse(bpSeq)
+	require.Equal(t, true, bpResp["success"])
+	bps := bpResp["body"].(map[string]any)["breakpoints"].([]any)
+	require.Len(t, bps, 1)
+	assert.Equal(t, true, bps[0].(map[string]any)["verified"])
+
+	cfgSeq := client.sendRequest("configurationDone", nil)
+	require.Equal(t, true, client.waitResponse(cfgSeq)["success"])
+
+	stopped := client.waitEvent("stopped")
+	assert.Equal(t, "breakpoint", stopped["body"].(map[string]any)["reason"])
+
+	stSeq := client.sendRequest("stackTrace", StackTraceArguments{ThreadID: 1})
+	frames := client.waitResponse(stSeq)["body"].(map[string]any)["stackFrames"].([]any)
+	require.Len(t, frames, 2)
+	assert.Equal(t, "sub/child.p", frames[0].(map[string]any)["source"].(map[string]any)["path"])
+	assert.Equal(t, float64(2), frames[0].(map[string]any)["line"])
+
+	contSeq := client.sendRequest("continue", map[string]any{"threadId": 1})
+	require.Equal(t, true, client.waitResponse(contSeq)["success"])
+	client.waitEvent("exited")
+	client.waitEvent("terminated")
+
+	discSeq := client.sendRequest("disconnect", nil)
+	require.Equal(t, true, client.waitResponse(discSeq)["success"])
+	require.NoError(t, <-srvDone)
 }

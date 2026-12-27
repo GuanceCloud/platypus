@@ -119,6 +119,7 @@ type traceRecorder struct {
 	lastDepth     int
 	lastFuelValid bool
 	lastFuel      int64
+	errorRecorded bool
 }
 
 // ExecuteTrace executes prog while recording a bounded, JSON-serializable
@@ -163,9 +164,16 @@ func (v *VM) ExecuteTrace(prog *Program, opts ExecOptions, topts TraceOptions) (
 		v.Reset()
 	}
 	v.debugHook = rec.handleHook
+	v.debugErrHook = func(v *VM, err error) {
+		if !rec.errorRecorded && err != nil {
+			rec.errorRecorded = true
+			rec.recordErrorStep(v, err)
+		}
+	}
 	v.hasColdState = true
 	defer func() {
 		v.debugHook = nil
+		v.debugErrHook = nil
 	}()
 
 	var start time.Time
@@ -180,7 +188,10 @@ func (v *VM) ExecuteTrace(prog *Program, opts ExecOptions, topts TraceOptions) (
 	}
 	if execErr != nil {
 		trace.Error = execErr.Error()
-		rec.recordErrorStep(v, execErr)
+		if !rec.errorRecorded {
+			rec.errorRecorded = true
+			rec.recordErrorStep(v, execErr)
+		}
 	}
 	return trace, execErr
 }
@@ -443,10 +454,9 @@ func (r *traceRecorder) handleHook(v *VM, curPC uint32, inst Inst) error {
 }
 
 func (r *traceRecorder) recordErrorStep(v *VM, execErr error) {
-	script, line, col := extractErrorLocation(execErr, r.lastScript, r.lastLine, r.lastCol)
-	fnName := r.lastFn
-	pc := r.lastPC
-	depth := r.lastDepth
+	script, fnName, line, col, pc, depth := resolveErrorLocation(
+		v, execErr, r.lastScript, r.lastFn, r.lastLine, r.lastCol, r.lastPC, r.lastDepth,
+	)
 
 	var bCall *TraceBuiltinCall
 	if len(r.builtinStack) > 0 {
