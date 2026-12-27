@@ -540,7 +540,7 @@
           });
         }
       }
-      if (st.event === "return") {
+      if (st.event === "return" && i < stepIdx) {
         delete localsByFrame[frameKey];
       }
     }

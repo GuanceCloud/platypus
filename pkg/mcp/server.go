@@ -133,9 +133,6 @@ func (s *Server) handleRawMessage(raw []byte) (RPCResponse, bool) {
 	}
 
 	if req.JSONRPC != "2.0" || req.Method == "" {
-		if req.IsNotification() && req.JSONRPC == "2.0" {
-			return RPCResponse{}, false
-		}
 		return RPCResponse{
 			JSONRPC: "2.0",
 			ID:      normalizeResponseID(req.ID),

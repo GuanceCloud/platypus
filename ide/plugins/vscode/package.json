@@ -112,14 +112,11 @@
 								"description": "Enable Wave 1 syntax extensions (fn, while, for k,v, ??, not in)."
 							},
 							"input": {
-								"type": [
-									"object",
-									"string"
-								],
+								"type": "object",
 								"default": {
 									"message": ""
 								},
-								"description": "Inline JSON object payload or input file path."
+								"description": "Inline JSON object input payload (use inputFile for a JSON or text file path)."
 							},
 							"inputFile": {
 								"type": "string",

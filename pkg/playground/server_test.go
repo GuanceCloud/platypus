@@ -178,6 +178,10 @@ func TestPresetsEndToEndCheckAndRun(t *testing.T) {
 				require.NotEmpty(t, chk.GrokAnalyses, "preset %s should report Grok NFA analysis", p.ID)
 				assert.Greater(t, chk.GrokAnalyses[0].Analysis.NumInst, 0)
 			}
+			if p.ID == "access-log-pipeline" {
+				assert.Equal(t, 0, chk.GrokAnalyses[0].Analysis.WildcardCount)
+				assert.Equal(t, "low", chk.GrokAnalyses[0].Analysis.Risk)
+			}
 			if p.ID == "arbiter-risk-scoring" {
 				assert.NotEmpty(t, run.Triggers)
 			}

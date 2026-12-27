@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/GuanceCloud/grok"
 	"github.com/GuanceCloud/platypus/pkg/ast"
@@ -393,14 +394,35 @@ func isWildcardAtom(re *syntax.Regexp) bool {
 			return isWildcardAtom(re.Sub[0])
 		}
 	case syntax.OpCharClass:
-		// Detect broad classes such as [\s\S] covering nearly all runes.
-		total := 0
-		for i := 0; i+1 < len(re.Rune); i += 2 {
-			total += int(re.Rune[i+1]-re.Rune[i]) + 1
-		}
-		return total >= 0x10000
+		return isWildcardCharClass(re.Rune)
 	}
 	return false
+}
+
+// isWildcardCharClass reports whether a sorted inclusive rune-range class
+// matches all Unicode code points (e.g. [\s\S]) or all code points except
+// '\n'/'\r' (e.g. [^\n], [^\r\n]). Narrower negated classes such as \S
+// (%{NOTSPACE}) or [^ ] return false.
+func isWildcardCharClass(ranges []rune) bool {
+	if len(ranges) < 2 {
+		return false
+	}
+	next := rune(0)
+	for i := 0; i+1 < len(ranges); i += 2 {
+		lo, hi := ranges[i], ranges[i+1]
+		for r := next; r < lo; r++ {
+			if r != '\n' && r != '\r' {
+				return false
+			}
+		}
+		next = hi + 1
+	}
+	for r := next; r <= unicode.MaxRune; r++ {
+		if r != '\n' && r != '\r' {
+			return false
+		}
+	}
+	return true
 }
 
 // ExtractScriptGrokPatterns statically walks stmts respecting lexical

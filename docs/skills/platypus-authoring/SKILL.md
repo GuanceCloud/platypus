@@ -9,7 +9,7 @@ Use this guide whenever writing, refactoring, reviewing, or debugging Platypus s
 
 ## 1. Mandatory Authoring Workflow
 
-Never ship or finalize a Platypus script without running this 4-step verification loop via the `platypus mcp` tools (or CLI/Web Playground equivalents):
+Never ship or finalize a Platypus script without running this 5-step verification loop via the `platypus mcp` tools (or CLI/Web Playground equivalents):
 
 ```text
 1. platypus_list_builtins  -> Confirm exact builtin names & signatures for the target profile
@@ -48,6 +48,7 @@ Choosing the wrong mental model causes subtle production bugs. Always confirm `p
 
 - **Map access**: Use bracket notation `data["user"]["id"]`, NOT `data.user.id` (`obj.field` evaluates to `nil` in Pipeline v1!).
 - **Mutating locals vs Point**: Assigning `x = "foo"` creates a local variable; call `add_key(x)` or `add_key(x, "foo")` to persist it onto the output point!
+- **Literal key names in Pipeline v1 builtins**: `add_key(k, v)`, `drop_key(k)`, and `rename(dst, src)` treat their key parameter as a literal field name (not an evaluated variable), so `add_key(k, v)` writes to field `"k"` rather than the string value of `k`. Always pass explicit field identifiers or string literals (in Arbiter v2, `emit(k, v)` evaluates `k` dynamically).
 - **Point field serialization**: In `input.Point`, setting a `list` or `map` onto a point field converts it to a JSON string. Keep structured manipulation in local variables and only call `add_key(...)` once finalized.
 - **`add_pattern` lexical scoping**: Custom Grok patterns are lexically block-scoped and cannot overwrite a pattern defined in the same or outer scope.
 
@@ -91,10 +92,12 @@ while i < retries {
 # 4. `for k, v in` over maps, lists, or UTF-8 strings + contextual `not in`
 #    Homogeneous string/int literal lists are hoisted into O(1) ConstSets by the optimizer!
 ignored = ["healthz", "metrics"]
+active_weight = 0
 if path not in ignored {
-    for k, v in {"tier": tier, "region": region} {
-        add_key(k, v)
+    for k, v in {"cpu": 30, "mem": 25} {
+        active_weight += v
     }
+    add_key(active_weight, active_weight)
 }
 
 # 5. Read-only postfix subscript on arbitrary expressions

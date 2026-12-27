@@ -287,7 +287,7 @@ if status >= 500 {
 	assert.Equal(t, float64(201), grokRes.SampleResults[0].Fields["code"])
 	assert.False(t, grokRes.SampleResults[1].Matched)
 
-	// 11. Malformed JSON -> -32700 Parse Error, followed by valid request!
+	// 11. Malformed JSON -> -32700 Parse Error, missing method -> -32600 Invalid Request, followed by valid request!
 	_, err = io.WriteString(c2sW, "{not valid json\n")
 	require.NoError(t, err)
 	badLine, err := br.ReadBytes('\n')
@@ -296,6 +296,15 @@ if status >= 500 {
 	require.NoError(t, json.Unmarshal(badLine, &badResp))
 	require.NotNil(t, badResp.Error)
 	assert.Equal(t, CodeParseError, badResp.Error.Code)
+
+	_, err = io.WriteString(c2sW, `{"jsonrpc":"2.0"}`+"\n")
+	require.NoError(t, err)
+	missingMethodLine, err := br.ReadBytes('\n')
+	require.NoError(t, err)
+	var missingMethodResp RPCResponse
+	require.NoError(t, json.Unmarshal(missingMethodLine, &missingMethodResp))
+	require.NotNil(t, missingMethodResp.Error)
+	assert.Equal(t, CodeInvalidRequest, missingMethodResp.Error.Code)
 
 	// 12. Oversized line (> 4096 bytes) -> -32600 Invalid Request, and stream stays aligned!
 	oversized := `{"jsonrpc":"2.0","id":10,"method":"ping","params":{"pad":"` + strings.Repeat("a", 5000) + `"}}` + "\n"
@@ -448,6 +457,30 @@ func TestGrokAnalysisEdgeCases(t *testing.T) {
 		assert.False(t, AnalyzeGrok(GrokCheckRequest{Pattern: `(?m)^a`}).AnchoredStart)
 		assert.True(t, AnalyzeGrok(GrokCheckRequest{Pattern: `(?:^a)?^b`}).AnchoredStart)
 		assert.False(t, AnalyzeGrok(GrokCheckRequest{Pattern: `(?:^a)?b`}).AnchoredStart)
+	})
+
+	t.Run("wildcard_char_class_precision", func(t *testing.T) {
+		ns := AnalyzeGrok(GrokCheckRequest{Pattern: `^%{NOTSPACE:a} %{NOTSPACE:b}$`})
+		assert.True(t, ns.Valid)
+		assert.Equal(t, 0, ns.WildcardCount)
+		assert.Equal(t, "low", ns.Risk)
+
+		negSpace := AnalyzeGrok(GrokCheckRequest{Pattern: `^[^ ]+ [^ ]+$`})
+		assert.True(t, negSpace.Valid)
+		assert.Equal(t, 0, negSpace.WildcardCount)
+		assert.Equal(t, "low", negSpace.Risk)
+
+		allRunes := AnalyzeGrok(GrokCheckRequest{Pattern: `^[\s\S]+$`})
+		assert.True(t, allRunes.Valid)
+		assert.Equal(t, 1, allRunes.WildcardCount)
+
+		noNL := AnalyzeGrok(GrokCheckRequest{Pattern: `^[^\n]+$`})
+		assert.True(t, noNL.Valid)
+		assert.Equal(t, 1, noNL.WildcardCount)
+
+		noCRLF := AnalyzeGrok(GrokCheckRequest{Pattern: `^[^\r\n]+$`})
+		assert.True(t, noCRLF.Valid)
+		assert.Equal(t, 1, noCRLF.WildcardCount)
 	})
 
 	t.Run("heavy_ipv6_and_wildcards_flagged", func(t *testing.T) {
