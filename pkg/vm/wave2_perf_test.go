@@ -676,9 +676,8 @@ for i = 0; i < 100; i += 1 {
 				opts.Signal = sig
 			}
 			require.NoError(t, v.Execute(prog, opts))
-			ran, ok := v.LocalValue("ran")
-			require.True(t, ok)
-			assert.Equal(t, int64(0), ran.Int(), "body must not execute when signal already set (v2=%v)", useV2)
+			_, ok := v.LocalValue("ran")
+			assert.False(t, ok, "script must exit immediately on entry when signal already set (v2=%v)", useV2)
 			Release(v)
 		}
 	})

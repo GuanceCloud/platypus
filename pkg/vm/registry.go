@@ -140,7 +140,7 @@ func cloneFunctionSpec(spec *FunctionSpec) *FunctionSpec {
 		return nil
 	}
 	cp := *spec
-	if len(spec.ArgModes) > 0 {
+	if spec.ArgModes != nil {
 		modes := make([]ArgEvalMode, len(spec.ArgModes))
 		copy(modes, spec.ArgModes)
 		cp.ArgModes = modes
