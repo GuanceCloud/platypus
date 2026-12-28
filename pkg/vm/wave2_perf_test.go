@@ -1097,7 +1097,8 @@ for k, v in m {
 	})
 
 	t.Run("map_pool_isolation_bounds_and_external_getmap_optout", func(t *testing.T) {
-		prog1, err := CompileSource("m1.p", `m = {"secret": "val1", "other": "val2"}`, CompileOptions{Profile: ProfileArbiterV2})
+		// Use a runtime value so the map exercises OpNewMapShape + flat mapEntryArena rather than OpLoadConstMap.
+		prog1, err := CompileSource("m1.p", `v = "val1"; m = {"secret": v, "other": "val2"}`, CompileOptions{Profile: ProfileArbiterV2})
 		require.NoError(t, err)
 		prog2, err := CompileSource("m2.p", `m = {}; cnt = 0; for k in m { cnt += 1 }`, CompileOptions{Profile: ProfileArbiterV2})
 		require.NoError(t, err)
@@ -1113,8 +1114,8 @@ for k, v in m {
 		}
 		assert.Empty(t, v.Objects.freeMaps, "small flat map should not allocate Go hash map into freeMaps")
 
-		// Medium hash map (> smallMapMaxEntries, <= maxPooledMapEntries) recycles cleanly via freeMaps.
-		progMed, err := CompileSource("med.p", `m = {"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13}`, CompileOptions{Profile: ProfileArbiterV2})
+		// Medium dynamic hash map (> smallMapMaxEntries, <= maxPooledMapEntries) recycles cleanly via freeMaps.
+		progMed, err := CompileSource("med.p", `x = 0; m = {"k0":x,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13}`, CompileOptions{Profile: ProfileArbiterV2})
 		require.NoError(t, err)
 		require.NoError(t, v.Execute(progMed, ExecOptions{}))
 		v.Reset()
@@ -1129,12 +1130,20 @@ for k, v in m {
 		// Oversized map (> maxPooledMapEntries) must NOT be recycled.
 		v.Reset()
 		v.Objects.freeMaps = nil
-		progBig, err := CompileSource("big.p", `
-m = {}
-for i = 0; i < 20; i += 1 {
-    if i == 0 { m["k0"] = 1 } elif i == 1 { m["k1"] = 1 } elif i == 2 { m["k2"] = 1 } elif i == 3 { m["k3"] = 1 } elif i == 4 { m["k4"] = 1 } elif i == 5 { m["k5"] = 1 } elif i == 6 { m["k6"] = 1 } elif i == 7 { m["k7"] = 1 } elif i == 8 { m["k8"] = 1 } elif i == 9 { m["k9"] = 1 } elif i == 10 { m["k10"] = 1 } elif i == 11 { m["k11"] = 1 } elif i == 12 { m["k12"] = 1 } elif i == 13 { m["k13"] = 1 } elif i == 14 { m["k14"] = 1 } elif i == 15 { m["k15"] = 1 } elif i == 16 { m["k16"] = 1 } elif i == 17 { m["k17"] = 1 } elif i == 18 { m["k18"] = 1 } else { m["k19"] = 1 }
-}
-`, CompileOptions{Profile: ProfileArbiterV2})
+		var sb strings.Builder
+		sb.WriteString("x = 1; m = {")
+		for i := 0; i < maxPooledMapEntries+4; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			if i == 0 {
+				sb.WriteString(`"k0":x`)
+			} else {
+				fmt.Fprintf(&sb, `"k%d":%d`, i, i)
+			}
+		}
+		sb.WriteString("}")
+		progBig, err := CompileSource("big.p", sb.String(), CompileOptions{Profile: ProfileArbiterV2})
 		require.NoError(t, err)
 		require.NoError(t, v.Execute(progBig, ExecOptions{}))
 		v.Reset()

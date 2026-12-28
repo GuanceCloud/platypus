@@ -1278,6 +1278,9 @@ func (f *SSAFunc) renameInst(b int32, inst *SSAInst, topVal func(uint16) int32, 
 		}
 		inst.Def = pushDef(ssaValInst, inst.ImmA, ssaTypeMap)
 
+	case OpLoadConstMap:
+		inst.Def = pushDef(ssaValInst, inst.ImmA, ssaTypeMap)
+
 	case OpIndexSet:
 		inst.Args = []int32{topVal(inst.ImmA), topVal(inst.ImmB), topVal(inst.ImmC)}
 

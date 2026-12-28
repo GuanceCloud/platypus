@@ -1250,6 +1250,14 @@ func (f *SSAFunc) emitLoweredInst(
 		emit(EncodeABC(OpLoadConst, dst, inst.ImmB, 0, inst.Aux), pos)
 		mirrorDef(inst.Def)
 
+	case OpLoadConstMap:
+		dst, ok := defReg()
+		if !ok {
+			return ssaInternalError, "OpLoadConstMap missing allocated def register"
+		}
+		emit(EncodeABC(OpLoadConstMap, dst, inst.ImmB, 0, inst.Aux), pos)
+		mirrorDef(inst.Def)
+
 	case OpLoadIntImm:
 		dst, ok := defReg()
 		if !ok {

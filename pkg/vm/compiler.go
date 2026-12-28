@@ -1241,6 +1241,67 @@ func (c *compiler) canEmitConcatN(chain []*ast.Node) bool {
 	return true
 }
 
+func (c *compiler) internConstMap(cm ConstMap) (uint16, bool) {
+	if len(c.prog.ConstMaps) > math.MaxUint16 {
+		return 0, false
+	}
+	id := uint16(len(c.prog.ConstMaps))
+	c.prog.ConstMaps = append(c.prog.ConstMaps, cm)
+	return id, true
+}
+
+func (c *compiler) tryCompileConstMap(ml *ast.MapLiteral, dst uint16) (bool, error) {
+	n := len(ml.KeyValeList)
+	if n == 0 {
+		return false, nil
+	}
+	rawKeys := make([]string, n)
+	rawVals := make([]Value, n)
+	for i, kv := range ml.KeyValeList {
+		kNode := unwrapParens(kv[0])
+		if kNode == nil || kNode.NodeType != ast.TypeStringLiteral {
+			return false, nil
+		}
+		val, ok := c.evalConstListElem(kv[1])
+		if !ok {
+			return false, nil
+		}
+		rawKeys[i] = kNode.StringLiteral().Val
+		rawVals[i] = val
+	}
+
+	// Deduplicate preserving last-value-wins semantics, then sort ascending.
+	keySlot := make(map[string]int, n)
+	entries := make([]mapEntry, 0, n)
+	for i := 0; i < n; i++ {
+		k := rawKeys[i]
+		if slot, exists := keySlot[k]; exists {
+			entries[slot].val = rawVals[i]
+		} else {
+			keySlot[k] = len(entries)
+			entries = append(entries, mapEntry{key: k, val: rawVals[i]})
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].key < entries[j].key
+	})
+
+	cm := ConstMap{Entries: entries}
+	if len(entries) > smallMapMaxEntries {
+		h := make(map[string]Value, len(entries))
+		for i := range entries {
+			h[entries[i].key] = entries[i].val
+		}
+		cm.Hash = h
+	}
+	cmID, ok := c.internConstMap(cm)
+	if !ok {
+		return false, nil
+	}
+	c.emit(EncodeABC(OpLoadConstMap, dst, cmID, 0, 0), ml.LBrace)
+	return true, nil
+}
+
 func (c *compiler) tryCompileMapShape(ml *ast.MapLiteral, dst uint16) (bool, error) {
 	n := len(ml.KeyValeList)
 	rawKeys := make([]string, n)
@@ -3085,6 +3146,9 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 			}
 		}
 		if n > 0 && c.optimizationsEnabled() {
+			if ok, err := c.tryCompileConstMap(ml, dst); ok || err != nil {
+				return err
+			}
 			if ok, err := c.tryCompileMapShape(ml, dst); ok || err != nil {
 				return err
 			}

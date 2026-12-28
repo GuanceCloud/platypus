@@ -466,6 +466,26 @@ func findActiveLocalSlot(proto *FunctionProto, curPC uint32, name string) (uint1
 }
 
 func innermostScopeRange(prog *Program, proto *FunctionProto, curPC uint32) (uint32, uint32) {
+	if proto.scopesIndexed {
+		scopes := proto.Scopes
+		// Find rightmost scope with StartPC <= curPC (upper_bound - 1).
+		lo, hi := 0, len(scopes)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if scopes[mid].StartPC <= curPC {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		for cur := lo - 1; cur >= 0; cur = int(proto.scopeParents[cur]) {
+			sc := &scopes[cur]
+			if curPC < sc.EndPC {
+				return sc.StartPC, sc.EndPC
+			}
+		}
+		return 0, uint32(len(prog.Code))
+	}
 	var bestStart uint32
 	bestEnd := uint32(len(prog.Code))
 	bestDepth := -1
@@ -2423,6 +2443,13 @@ reloadFrame:
 			if err := v.execNewMapShape(curPC, base+uint32(inst.A()), uint32(inst.B()), base+uint32(inst.C())); err != nil {
 				return err
 			}
+
+		case OpLoadConstMap:
+			cm := &prog.ConstMaps[inst.B()]
+			if err := v.chargeContainerElems(len(cm.Entries)); err != nil {
+				return v.runErrCause(curPC, err)
+			}
+			regs[base+uint32(inst.A())] = MapRefValue(v.Objects.allocConstMapSlot(cm))
 
 		case OpIndexGet:
 			a := base + uint32(inst.A())

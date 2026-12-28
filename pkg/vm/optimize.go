@@ -397,7 +397,7 @@ func instCanFuseMove(op OpCode) (dstIsA bool, dstIsC bool) {
 		OpNeg, OpPos, OpNot,
 		OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte,
 		OpIn, OpInConstList, OpInConstSet,
-		OpNewList, OpNewMap, OpNewMapShape, OpIndexGet, OpSlice:
+		OpNewList, OpNewMap, OpNewMapShape, OpLoadConstMap, OpIndexGet, OpSlice:
 		return true, false
 	case OpLoadVarOrInput:
 		return false, true
@@ -549,8 +549,10 @@ func runPostSSACleanup(prog *Program) {
 		if fuseAdjacentMoves(prog) {
 			changed = true
 		}
-		if compactReachable(prog) {
-			changed = true
+		if round == 0 || changed {
+			if compactReachable(prog) {
+				changed = true
+			}
 		}
 		if !changed {
 			break
@@ -1070,7 +1072,7 @@ func instReadsWrites(
 			}
 		}
 
-	case OpLoadConst, OpLoadIntImm, OpLoadNil, OpLoadBool, OpLoadUnbound:
+	case OpLoadConst, OpLoadIntImm, OpLoadNil, OpLoadBool, OpLoadUnbound, OpLoadConstMap:
 		emitWrite(inst.A())
 
 	case OpMove, OpAddIntImm, OpMulIntImm, OpModIntImm,
@@ -1811,8 +1813,10 @@ func compactReachable(prog *Program) bool {
 	}
 	pcMap[n] = nextPC
 
-	newCode := make([]Inst, 0, keptCount)
-	newPos := make([]token.LnColPos, 0, keptCount)
+	// Compact Code and Positions in-place: w <= i always holds since we only drop instructions.
+	positions := prog.Positions
+	posLen := len(positions)
+	w := 0
 	for i := 0; i < n; i++ {
 		if flags[i]&flagKeep == 0 {
 			continue
@@ -1821,17 +1825,29 @@ func compactReachable(prog *Program) bool {
 		if instHasJumpTarget(inst.Op()) {
 			inst = inst.SetC(uint16(pcMap[inst.C()]))
 		}
-		newCode = append(newCode, inst)
-		if i < len(prog.Positions) {
-			newPos = append(newPos, prog.Positions[i])
-		} else {
-			newPos = append(newPos, token.InvalidLnColPos)
+		code[w] = inst
+		if w < posLen {
+			if i < posLen {
+				positions[w] = positions[i]
+			} else {
+				positions[w] = token.InvalidLnColPos
+			}
 		}
+		w++
+	}
+	prog.Code = code[:w]
+	if posLen >= w {
+		prog.Positions = positions[:w]
+	} else {
+		newPos := make([]token.LnColPos, w)
+		copy(newPos, positions[:posLen])
+		for i := posLen; i < w; i++ {
+			newPos[i] = token.InvalidLnColPos
+		}
+		prog.Positions = newPos
 	}
 
 	remapFunctionsMetadata(prog, pcMap)
-	prog.Code = newCode
-	prog.Positions = newPos
 	return true
 }
 
@@ -1852,29 +1868,34 @@ func remapFunctionsMetadata(prog *Program, pcMap []uint32) {
 		}
 
 		if len(fn.Locals) > 0 {
-			remapped := make([]LocalVarDesc, 0, len(fn.Locals))
+			w := 0
 			for j := range fn.Locals {
 				d := fn.Locals[j]
 				d.StartPC = clampMap(d.StartPC)
 				d.EndPC = clampMap(d.EndPC)
 				if d.StartPC < d.EndPC {
-					remapped = append(remapped, d)
+					fn.Locals[w] = d
+					w++
 				}
 			}
-			fn.Locals = remapped
+			for j := w; j < len(fn.Locals); j++ {
+				fn.Locals[j] = LocalVarDesc{}
+			}
+			fn.Locals = fn.Locals[:w]
 		}
 
 		if len(fn.Scopes) > 0 {
-			remapped := make([]ScopeRange, 0, len(fn.Scopes))
+			w := 0
 			for j := range fn.Scopes {
 				sc := fn.Scopes[j]
 				sc.StartPC = clampMap(sc.StartPC)
 				sc.EndPC = clampMap(sc.EndPC)
 				if sc.StartPC < sc.EndPC {
-					remapped = append(remapped, sc)
+					fn.Scopes[w] = sc
+					w++
 				}
 			}
-			fn.Scopes = remapped
+			fn.Scopes = fn.Scopes[:w]
 		}
 	}
 }
@@ -1909,7 +1930,7 @@ func instCanInline(op OpCode) bool {
 		OpDiv, OpMod,
 		OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte, OpIn,
 		OpIndexGet, OpIndexSet,
-		OpNewList, OpNewMap, OpNewMapShape, OpConcatN, OpSlice:
+		OpNewList, OpNewMap, OpNewMapShape, OpLoadConstMap, OpConcatN, OpSlice:
 		return true
 	default:
 		return false
@@ -2046,7 +2067,7 @@ func mapInstRegs(inst Inst, mapReg func(uint16) uint16, off uint16, sliceSpecs *
 	case OpNop, OpJump, OpCheckFuel:
 		return inst, true
 
-	case OpLoadConst, OpLoadIntImm, OpLoadNil, OpLoadBool, OpLoadUnbound,
+	case OpLoadConst, OpLoadIntImm, OpLoadNil, OpLoadBool, OpLoadUnbound, OpLoadConstMap,
 		OpRequireBound, OpJumpIfFalse, OpJumpIfTrue, OpJumpIfBoolFalse,
 		OpJumpIfBoolTrue, OpRequireBool, OpJumpIfUnbound, OpJumpIfNotNil,
 		OpCheckType, OpCmpIntImmJumpFalse:

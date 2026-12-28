@@ -966,7 +966,6 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 			}
 			fn.Locals = locals
 		}
-		fn.buildLocalIndex()
 		if len(fn.Scopes) > 0 {
 			scopes := make([]ScopeRange, len(fn.Scopes))
 			for j, sc := range fn.Scopes {
@@ -980,6 +979,7 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 			}
 			fn.Scopes = scopes
 		}
+		fn.buildLocalIndex()
 		newFuncs[i] = fn
 	}
 

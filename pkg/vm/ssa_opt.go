@@ -488,7 +488,7 @@ func (f *SSAFunc) evalSSAInstLattice(
 	case OpNewList:
 		updateVal(inst.Def, ssaLattice{typ: ssaTypeList})
 
-	case OpNewMap, OpNewMapShape:
+	case OpNewMap, OpNewMapShape, OpLoadConstMap:
 		updateVal(inst.Def, ssaLattice{typ: ssaTypeMap})
 
 	case OpConcatN:
