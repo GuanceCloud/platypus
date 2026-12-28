@@ -234,13 +234,14 @@ func (f *SSAFunc) analyzeSCCP() sccpResult {
 		}
 	}
 
-	// Initialize entry values (params = Any, uninitialized regs = Unbound).
+	// Initialize entry values (params = Any, top-level uninitialized regs = Unbound,
+	// non-top-level uninitialized regs = Any since OpCallFn sliding window does not zero them).
 	for _, id := range f.EntryDefs {
 		if id < 0 || int(id) >= numVals {
 			continue
 		}
 		v := f.Values[id]
-		if v.Kind == ssaValParam {
+		if v.Kind == ssaValParam || !f.IsTopLevel {
 			lat[id] = ssaLattice{typ: ssaTypeAny}
 		} else {
 			lat[id] = ssaLattice{
@@ -426,8 +427,7 @@ func (f *SSAFunc) evalSSAInstLattice(
 		})
 
 	case OpLoadConst:
-		if int(inst.ImmB) < len(f.Prog.Consts) {
-			cv := f.Prog.Consts[inst.ImmB]
+		if cv, ok := f.constAt(inst.ImmB); ok {
 			t := kindToSSAType(cv.Kind)
 			if inst.Aux == 0 && isScalarKind(cv.Kind) {
 				updateVal(inst.Def, ssaLattice{
@@ -790,12 +790,18 @@ func (f *SSAFunc) internProgramConst(v Value) (uint16, bool) {
 			return uint16(i), true
 		}
 	}
-	if len(f.Prog.Consts) > math.MaxUint16 {
+	base := len(f.Prog.Consts)
+	for i, existing := range f.extraConsts {
+		if constValuesIdentical(existing, v) {
+			return uint16(base + i), true
+		}
+	}
+	total := base + len(f.extraConsts)
+	if total > math.MaxUint16 {
 		return 0, false
 	}
-	idx := uint16(len(f.Prog.Consts))
-	f.Prog.Consts = append(f.Prog.Consts, v)
-	return idx, true
+	f.extraConsts = append(f.extraConsts, v)
+	return uint16(total), true
 }
 
 func markCmpBranch(blk *SSABlock, res bool, markEdge func(int32, int32)) {
@@ -1048,9 +1054,17 @@ func (f *SSAFunc) makeCSEKey(inst *SSAInst) (cseKey, bool) {
 	}
 
 	switch inst.Op {
-	case OpAddInt, OpMulInt, OpAddFloat, OpMulFloat, OpAdd, OpMul, OpEq, OpNeq:
-		// Canonicalize commutative pure expressions.
+	case OpAddInt, OpMulInt, OpEq, OpNeq:
+		// Canonicalize commutative integer/equality expressions.
 		if key.arg0 > key.arg1 {
+			key.arg0, key.arg1 = key.arg1, key.arg0
+		}
+	case OpAdd, OpMul:
+		// Only swap generic Add/Mul operands when neither operand is float
+		// (preserving exact float NaN payload order across architectures).
+		if key.arg0 >= 0 && key.arg1 >= 0 &&
+			f.Values[key.arg0].Type != ssaTypeFloat && f.Values[key.arg1].Type != ssaTypeFloat &&
+			key.arg0 > key.arg1 {
 			key.arg0, key.arg1 = key.arg1, key.arg0
 		}
 	case OpAddIntImm, OpMulIntImm:
@@ -1338,6 +1352,9 @@ func (f *SSAFunc) runLICM() int {
 					}
 					if !invariant {
 						continue
+					}
+					if f.budgetExceeded || len(f.Values) >= maxSSAValues-1 || len(f.Blocks) >= maxSSABlocks-1 {
+						return totalHoisted
 					}
 
 					if phID < 0 {
@@ -1700,6 +1717,9 @@ func (f *SSAFunc) optimize() bool {
 			anyChanged = true
 		} else {
 			break
+		}
+		if f.budgetExceeded || len(f.Values) > maxSSAValues || len(f.Blocks) > maxSSABlocks {
+			return false
 		}
 	}
 

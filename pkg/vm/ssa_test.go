@@ -8,9 +8,11 @@ package vm
 import (
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/GuanceCloud/platypus/pkg/parser"
+	"github.com/GuanceCloud/platypus/pkg/token"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1385,4 +1387,689 @@ func BenchmarkSSA_CommonSubexprCSE_Opt(b *testing.B) {
 
 func BenchmarkSSA_CommonSubexprCSE_NoOpt(b *testing.B) {
 	benchmarkSSASrc(b, "ssa_cse_noopt.p", benchSSACommonSubexprCSESrc, true)
+}
+
+// ---- 9. Codex Audit Soundness & Budget Regression Suite ----
+
+func TestSSACodexAuditRegressions(t *testing.T) {
+	t.Run("1_oom_budget_cap_skips_oversized_fn_cleanly", func(t *testing.T) {
+		var sb strings.Builder
+		const nVars = 150
+		for i := 0; i < nVars; i++ {
+			_, _ = fmt.Fprintf(&sb, "v%d = %d\n", i, i)
+		}
+		for i := 0; i < nVars; i++ {
+			_, _ = fmt.Fprintf(&sb, "v%d = ping(v%d)\n", i, i)
+		}
+		sb.WriteString("out = v0 + v149\n")
+
+		reg := NewRegistryBuilder().
+			MustRegister(&FunctionSpec{
+				Name:    "ping",
+				MinArgs: 1,
+				MaxArgs: 1,
+				Invoke: func(_ *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+					if len(dst) > 0 {
+						dst[0].SetInt(args[0].Int() + 1)
+					}
+					return 1, nil
+				},
+			}).
+			Build()
+
+		opts := CompileOptions{Profile: ProfilePipelineV1, Registry: reg}
+		progOpt, err := CompileSource("budget_cap.p", sb.String(), opts)
+		require.NoError(t, err)
+		assertProgramInvariants(t, progOpt)
+		assert.Nil(t, buildSSAFunc(progOpt, 0), "150x150 clobber fn must exceed SSA budget and skip cleanly")
+		assert.Contains(t, progOpt.DisassembleSSA(), "exceeds SSA budget")
+
+		noOptOpts := opts
+		noOptOpts.DisableOptimizations = true
+		progNoOpt, err := CompileSource("budget_cap_noopt.p", sb.String(), noOptOpts)
+		require.NoError(t, err)
+
+		vOpt, vNo := Acquire(), Acquire()
+		defer Release(vOpt)
+		defer Release(vNo)
+		require.NoError(t, vOpt.Execute(progOpt, ExecOptions{}))
+		require.NoError(t, vNo.Execute(progNoOpt, ExecOptions{}))
+		gotOpt, _ := vOpt.LocalValue("out")
+		gotNo, _ := vNo.LocalValue("out")
+		assert.Equal(t, gotNo, gotOpt)
+		assert.Equal(t, int64(151), gotOpt.Int())
+	})
+
+	t.Run("2_entry_loop_header_countdown_gets_synthetic_entry_and_phi", func(t *testing.T) {
+		src := `
+fn countdown(n) {
+    while n > 0 {
+        n = n - 1
+    }
+    return n
+}
+out = countdown(5)
+`
+		progOpt, ssaText, err := CompileSSA("entry_loop_countdown.p", src, CompileOptions{
+			Profile:     ProfileArbiterV2,
+			LanguageABI: parser.LanguageABIWave1,
+		})
+		require.NoError(t, err)
+		assertProgramInvariants(t, progOpt)
+		assert.Contains(t, ssaText, "; entry")
+		assert.Contains(t, ssaText, "= PHI(")
+
+		progNoOpt, err := CompileSource("entry_loop_countdown_noopt.p", src, CompileOptions{
+			Profile:              ProfileArbiterV2,
+			LanguageABI:          parser.LanguageABIWave1,
+			DisableOptimizations: true,
+		})
+		require.NoError(t, err)
+
+		vOpt, vNo := Acquire(), Acquire()
+		defer Release(vOpt)
+		defer Release(vNo)
+		require.NoError(t, vOpt.Execute(progOpt, ExecOptions{Fuel: 5000}))
+		require.NoError(t, vNo.Execute(progNoOpt, ExecOptions{Fuel: 5000}))
+		gotOpt, _ := vOpt.LocalValue("out")
+		gotNo, _ := vNo.LocalValue("out")
+		assert.Equal(t, gotNo, gotOpt)
+		assert.Equal(t, int64(0), gotOpt.Int())
+	})
+
+	t.Run("2_entry_loop_header_setlocal_stop_and_4_pinned_ret_ordering", func(t *testing.T) {
+		reg := NewRegistryBuilder().
+			MustRegister(&FunctionSpec{
+				Name:    "stop",
+				MinArgs: 0,
+				MaxArgs: 0,
+				Invoke: func(v *VM, _ *CallSite, _ []Value, dst []Value) (int, error) {
+					if len(dst) > 0 {
+						dst[0].SetBool(true)
+					}
+					v.SetLocal("x", BoolValue(false))
+					return 1, nil
+				},
+			}).
+			MustRegister(&FunctionSpec{
+				Name:    "stop2",
+				MinArgs: 0,
+				MaxArgs: 0,
+				Invoke: func(v *VM, _ *CallSite, _ []Value, dst []Value) (int, error) {
+					if len(dst) > 0 {
+						dst[0].SetBool(true)
+					}
+					if len(dst) > 1 {
+						dst[1].SetInt(77)
+					}
+					v.SetLocal("a", BoolValue(false))
+					return 2, nil
+				},
+			}).
+			Build()
+
+		cases := []struct {
+			name string
+			src  string
+			want Value
+		}{
+			{
+				name: "while_entry_header_stop",
+				src: `
+fn run(x) {
+    while x {
+        x = stop()
+    }
+    z = 2
+    return z + 1
+}
+out = run(true)
+`,
+				want: IntValue(3),
+			},
+			{
+				name: "interfering_old_copy_and_pinned_single_ret",
+				src: `
+fn run(x) {
+    old = x
+    x = stop()
+    if old && !x {
+        return 42
+    }
+    return -1
+}
+out = run(true)
+`,
+				want: IntValue(42),
+			},
+			{
+				name: "interfering_old_copy_and_multi_ret_parity",
+				src: `
+fn run(a) {
+    old = a
+    a, b = stop2()
+    if old && !a {
+        return b
+    }
+    return -1
+}
+out = run(true)
+`,
+				want: IntValue(-1),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				opts := CompileOptions{
+					Profile:     ProfileArbiterV2,
+					LanguageABI: parser.LanguageABIWave1,
+					Registry:    reg,
+				}
+				progOpt, err := CompileSource(tc.name+".p", tc.src, opts)
+				require.NoError(t, err)
+				assertProgramInvariants(t, progOpt)
+
+				noOptOpts := opts
+				noOptOpts.DisableOptimizations = true
+				progNoOpt, err := CompileSource(tc.name+"_noopt.p", tc.src, noOptOpts)
+				require.NoError(t, err)
+
+				vOpt, vNo := Acquire(), Acquire()
+				defer Release(vOpt)
+				defer Release(vNo)
+				require.NoError(t, vOpt.Execute(progOpt, ExecOptions{Fuel: 5000}))
+				require.NoError(t, vNo.Execute(progNoOpt, ExecOptions{Fuel: 5000}))
+				gotOpt, _ := vOpt.LocalValue("out")
+				gotNo, _ := vNo.LocalValue("out")
+				assert.Equal(t, tc.want, gotNo)
+				assert.Equal(t, gotNo, gotOpt)
+			})
+		}
+
+		// Hand-assembled direct pinned multi-return CallSite (RetBase=R0, RetCount=2)
+		// with interfering live older copy of R0: dst[0]=true then SetLocal("a", false)
+		// must leave a=false, old=true, b=77 in both NoOpt and SSA-Opt.
+		t.Run("direct_pinned_multi_ret_hand_assembled", func(t *testing.T) {
+			stop2Spec, ok := reg.Lookup("stop2")
+			require.True(t, ok)
+			makeProg := func() *Program {
+				code := []Inst{
+					EncodeABC(OpLoadBool, 0, 1, 0, 0),    // R0 ("a") = true
+					EncodeABC(OpMove, 2, 0, 0, 0),        // R2 ("old") = R0 (copy-propped -> R0 interferes!)
+					EncodeABC(OpCallBuiltin, 0, 0, 0, 0), // R0, R1 = stop2(); SetLocal("a", false)
+					EncodeABC(OpJumpIfFalse, 2, 0, 6, 0), // if !old -> fail
+					EncodeABC(OpJumpIfTrue, 0, 0, 6, 0),  // if a -> fail
+					EncodeABC(OpHalt, 0, 0, 0, 0),        // success: R1 ("b") == 77
+					EncodeABx(OpLoadIntImm, 1, 0xffffffff, 0),
+					EncodeABC(OpHalt, 0, 0, 0, 0),
+				}
+				return &Program{
+					Name:      "pinned_multi_ret.p",
+					Profile:   ProfileArbiterV2,
+					Builtins:  []*FunctionSpec{stop2Spec},
+					CallSites: []CallSite{{Name: "stop2", RetBase: 0, RetCount: 2, ArgCount: 0}},
+					Code:      code,
+					Positions: make([]token.LnColPos, len(code)),
+					Functions: []FunctionProto{
+						{
+							Name:       "entry",
+							StartPC:    0,
+							MaxRegs:    3,
+							LocalNames: []string{"a", "b", "old"},
+							Locals: []LocalVarDesc{
+								{Name: "a", Slot: 0, StartPC: 0, EndPC: uint32(len(code))},
+								{Name: "b", Slot: 1, StartPC: 0, EndPC: uint32(len(code))},
+								{Name: "old", Slot: 2, StartPC: 0, EndPC: uint32(len(code))},
+							},
+						},
+					},
+				}
+			}
+
+			pOpt := makeProg()
+			optimizeProgram(pOpt)
+			assertProgramInvariants(t, pOpt)
+			pNo := makeProg()
+
+			vOpt, vNo := Acquire(), Acquire()
+			defer Release(vOpt)
+			defer Release(vNo)
+			require.NoError(t, vOpt.Execute(pOpt, ExecOptions{}))
+			require.NoError(t, vNo.Execute(pNo, ExecOptions{}))
+			gotOpt, _ := vOpt.LocalValue("b")
+			gotNo, _ := vNo.LocalValue("b")
+			assert.Equal(t, int64(77), gotNo.Int())
+			assert.Equal(t, gotNo, gotOpt)
+		})
+	})
+
+	t.Run("2_hand_assembled_pc0_loop_not_folded_to_unbound", func(t *testing.T) {
+		makeProg := func() *Program {
+			code := []Inst{
+				EncodeABC(OpCheckFuel, 0, 0, 0, 0),     // PC 0 (loop header!)
+				EncodeABC(OpJumpIfUnbound, 0, 0, 3, 0), // PC 1
+				EncodeABC(OpHalt, 0, 0, 0, 0),          // PC 2
+				EncodeABx(OpLoadIntImm, 0, 1, 0),       // PC 3
+				EncodeABC(OpJump, 0, 0, 0, 0),          // PC 4 -> PC 0
+			}
+			return &Program{
+				Name:      "pc0_loop.p",
+				Profile:   ProfileArbiterV2,
+				Code:      code,
+				Positions: make([]token.LnColPos, len(code)),
+				Functions: []FunctionProto{
+					{Name: "entry", StartPC: 0, MaxRegs: 1, LocalNames: []string{"x"}},
+				},
+			}
+		}
+
+		pOpt := makeProg()
+		optimizeProgram(pOpt)
+		assertProgramInvariants(t, pOpt)
+		pNo := makeProg()
+
+		vOpt, vNo := Acquire(), Acquire()
+		defer Release(vOpt)
+		defer Release(vNo)
+		require.NoError(t, vOpt.Execute(pOpt, ExecOptions{Fuel: 1000}))
+		require.NoError(t, vNo.Execute(pNo, ExecOptions{Fuel: 1000}))
+		gotOpt, _ := vOpt.LocalValue("x")
+		gotNo, _ := vNo.LocalValue("x")
+		assert.Equal(t, gotNo, gotOpt)
+		assert.Equal(t, int64(1), gotOpt.Int())
+	})
+
+	t.Run("3_licm_builtin_writable_args_mutation_safe", func(t *testing.T) {
+		runCase := func(disableOpt bool) []int64 {
+			var seen []int64
+			reg := NewRegistryBuilder().
+				MustRegister(&FunctionSpec{
+					Name:    "inspect",
+					MinArgs: 1,
+					MaxArgs: 2,
+					Invoke: func(_ *VM, _ *CallSite, args []Value, _ []Value) (int, error) {
+						seen = append(seen, args[0].Int())
+						args[0].SetInt(99)
+						if len(args) > 1 {
+							seen = append(seen, args[1].Int())
+							args[1].SetInt(88)
+						}
+						return 0, nil
+					},
+				}).
+				Build()
+			src := `
+a = 3
+b = 4
+for i = 0; i < 3; i += 1 {
+    inspect(7)
+    inspect(a + b, 11)
+}
+`
+			prog, err := CompileSource("writable_args.p", src, CompileOptions{
+				Profile:              ProfileArbiterV2,
+				LanguageABI:          parser.LanguageABIWave1,
+				Registry:             reg,
+				DisableOptimizations: disableOpt,
+			})
+			require.NoError(t, err)
+			if !disableOpt {
+				assertProgramInvariants(t, prog)
+			}
+			v := Acquire()
+			defer Release(v)
+			require.NoError(t, v.Execute(prog, ExecOptions{}))
+			return seen
+		}
+
+		want := runCase(true)
+		got := runCase(false)
+		assert.Equal(t, []int64{7, 7, 11, 7, 7, 11, 7, 7, 11}, want)
+		assert.Equal(t, want, got)
+	})
+
+	t.Run("5_unpinned_for_iter_nxt_hand_assembled", func(t *testing.T) {
+		makeProg := func(kv bool) *Program {
+			consts := []Value{ConstListRefValue(0)}
+			constLists := [][]Value{{IntValue(10), IntValue(20), IntValue(30)}}
+			var code []Inst
+			if !kv {
+				code = []Inst{
+					EncodeABx(OpLoadIntImm, 0, 0, 0),    // R0 = sum = 0 (local "sum")
+					EncodeABC(OpLoadConst, 1, 0, 0, 0),  // R1 = [10,20,30]
+					EncodeABx(OpLoadIntImm, 2, 999, 0),  // R2 = dead temp to trigger compaction
+					EncodeABC(OpForIterNew, 0, 1, 0, 0), // push iter
+					EncodeABC(OpForIterNxt, 0, 4, 7, 0), // unpinned R4 = elem; jump PC 7 on done
+					EncodeABC(OpAdd, 0, 0, 4, 0),        // R0 += R4
+					EncodeABC(OpJump, 0, 0, 4, 0),       // loop
+					EncodeABC(OpHalt, 0, 0, 0, 0),       // PC 7
+				}
+			} else {
+				code = []Inst{
+					EncodeABx(OpLoadIntImm, 0, 0, 0),      // R0 = sum = 0
+					EncodeABC(OpLoadConst, 1, 0, 0, 0),    // R1 = [10,20,30]
+					EncodeABx(OpLoadIntImm, 2, 999, 0),    // R2 = dead temp
+					EncodeABC(OpForIterNew, 0, 1, 0, 0),   // push iter
+					EncodeABC(OpForIterNxtKV, 0, 4, 8, 0), // unpinned R4=idx, R5=val; jump PC 8
+					EncodeABC(OpAdd, 0, 0, 4, 0),          // R0 += idx
+					EncodeABC(OpAdd, 0, 0, 5, 0),          // R0 += val
+					EncodeABC(OpJump, 0, 0, 4, 0),         // loop
+					EncodeABC(OpHalt, 0, 0, 0, 0),         // PC 8
+				}
+			}
+			return &Program{
+				Name:       "unpinned_iter.p",
+				Profile:    ProfileArbiterV2,
+				Consts:     consts,
+				ConstLists: constLists,
+				Code:       code,
+				Positions:  make([]token.LnColPos, len(code)),
+				Functions: []FunctionProto{
+					{Name: "entry", StartPC: 0, MaxRegs: 6, LocalNames: []string{"sum"}},
+				},
+			}
+		}
+
+		for _, kv := range []bool{false, true} {
+			pOpt := makeProg(kv)
+			optimizeProgram(pOpt)
+			assertProgramInvariants(t, pOpt)
+			pNo := makeProg(kv)
+
+			vOpt, vNo := Acquire(), Acquire()
+			require.NoError(t, vOpt.Execute(pOpt, ExecOptions{}))
+			require.NoError(t, vNo.Execute(pNo, ExecOptions{}))
+			gotOpt, _ := vOpt.LocalValue("sum")
+			gotNo, _ := vNo.LocalValue("sum")
+			assert.Equal(t, gotNo, gotOpt)
+			Release(vOpt)
+			Release(vNo)
+		}
+	})
+
+	t.Run("6_M1_callfn_past_callee_maxregs_and_L1_atomic_rollback", func(t *testing.T) {
+		makeProg := func() *Program {
+			// PC 0..7: entry computes constant float (1.5 + 2.5 -> interns const 4.0 during SCCP),
+			// sets R2 = 99, calls callee(fn1, MaxRegs=1) at argBase=1 (so popSingleFrame only wipes R1, NOT R2),
+			// then reads R2 into R0! Lowering must bail out cleanly AND leave prog.Consts/ssaPasses unmutated.
+			code := []Inst{
+				EncodeABC(OpLoadConst, 3, 0, 0, 0), // R3 = 1.5
+				EncodeABC(OpLoadConst, 4, 1, 0, 0), // R4 = 2.5
+				EncodeABC(OpAdd, 3, 3, 4, 0),       // R3 = 4.0 (SCCP stages extraConst)
+				EncodeABx(OpLoadIntImm, 1, 10, 0),  // R1 = 10 (arg0)
+				EncodeABx(OpLoadIntImm, 2, 99, 0),  // R2 = 99 (>= origArgBase+callee.MaxRegs == 2)
+				EncodeABC(OpCallFn, 1, 1, 0, 1),    // R0 = callee(R1)
+				EncodeABC(OpAdd, 0, 0, 2, 0),       // R0 = R0 + R2 (must see 10 + 99 = 109!)
+				EncodeABC(OpHalt, 0, 0, 0, 0),      // PC 7
+				// fn 1 (non-inlineable due to OpExit): returns R0
+				EncodeABC(OpCmpIntImmJumpFalse, 0, 0, 10, cmpImmEq), // PC 8
+				EncodeABC(OpExit, 0, 0, 0, 0),                       // PC 9
+				EncodeABC(OpReturn, 0, 1, 0, 0),                     // PC 10
+			}
+			return &Program{
+				Name:      "m1_l1.p",
+				Profile:   ProfileArbiterV2,
+				Consts:    []Value{FloatValue(1.5), FloatValue(2.5)},
+				Code:      code,
+				Positions: make([]token.LnColPos, len(code)),
+				Functions: []FunctionProto{
+					{Name: "entry", StartPC: 0, MaxRegs: 5, LocalNames: []string{"res"}},
+					{Name: "callee", StartPC: 8, NumParams: 1, MaxRegs: 1},
+				},
+			}
+		}
+
+		// L1 atomic rollback check on entry SSA lowering bailout.
+		pRollback := makeProg()
+		// Make callee already optimal so only entry attempts SSA change and bails out.
+		pRollback.Functions = pRollback.Functions[:2]
+		origConstsLen := len(pRollback.Consts)
+		_ = optimizeProgramSSA(pRollback, nil)
+		// Entry must have rolled back: R3+R4 extraConst (4.0) must NOT leak into prog.Consts!
+		assert.Equal(t, origConstsLen, len(pRollback.Consts), "aborted SSA lowering must not leak staged Consts")
+
+		pOpt := makeProg()
+		optimizeProgram(pOpt)
+		assertProgramInvariants(t, pOpt)
+		pNo := makeProg()
+
+		vOpt, vNo := Acquire(), Acquire()
+		defer Release(vOpt)
+		defer Release(vNo)
+		require.NoError(t, vOpt.Execute(pOpt, ExecOptions{}))
+		require.NoError(t, vNo.Execute(pNo, ExecOptions{}))
+		gotOpt, _ := vOpt.LocalValue("res")
+		gotNo, _ := vNo.LocalValue("res")
+		assert.Equal(t, int64(109), gotNo.Int())
+		assert.Equal(t, gotNo, gotOpt)
+	})
+
+	t.Run("6_M2_non_toplevel_uninit_not_const_unbound", func(t *testing.T) {
+		seedSpec := &FunctionSpec{
+			Name: "seed2",
+			Invoke: func(_ *VM, _ *CallSite, _ []Value, dst []Value) (int, error) {
+				if len(dst) > 0 {
+					dst[0].SetInt(11)
+				}
+				if len(dst) > 1 {
+					dst[1].SetInt(77)
+				}
+				return 2, nil
+			},
+		}
+		makeProg := func() *Program {
+			// Entry populates R1=11, R2=77 via side-effecting builtin, then calls fn1 (NumParams=0, MaxRegs=2)
+			// at argBase=1 (so fn1's R1 maps to caller's R2=77!). fn1 checks JUMP_IF_UNBOUND R1;
+			// SSA must NOT fold R1 in non-top-level fn1 to constant Unbound.
+			code := []Inst{
+				EncodeABC(OpCallBuiltin, 0, 0, 0, 0), // PC 0: R1=11, R2=77
+				EncodeABC(OpCallFn, 1, 1, 0, 1),      // PC 1: R0 = fn1() at argBase=1
+				EncodeABC(OpHalt, 0, 0, 0, 0),        // PC 2
+				// fn 1 (non-inlineable via reachable OpExit):
+				EncodeABC(OpCmpIntImmJumpFalse, 0, 9999, 5, cmpImmEq), // PC 3: if R0 == 9999 -> PC 4 else PC 5
+				EncodeABC(OpExit, 0, 0, 0, 0),                         // PC 4 (reachable -> blocks leaf inlining)
+				EncodeABC(OpJumpIfUnbound, 1, 0, 7, 0),                // PC 5: if R1 is unbound -> PC 7
+				EncodeABC(OpReturn, 1, 1, 0, 0),                       // PC 6: return R1 (77)
+				EncodeABx(OpLoadIntImm, 0, 0xffffffff, 0),             // PC 7: fallback -1
+				EncodeABC(OpReturn, 0, 1, 0, 0),                       // PC 8
+			}
+			return &Program{
+				Name:      "m2_uninit.p",
+				Profile:   ProfileArbiterV2,
+				Builtins:  []*FunctionSpec{seedSpec},
+				CallSites: []CallSite{{Name: "seed2", RetBase: 1, RetCount: 2, ArgCount: 0}},
+				Code:      code,
+				Positions: make([]token.LnColPos, len(code)),
+				Functions: []FunctionProto{
+					{Name: "entry", StartPC: 0, MaxRegs: 3, LocalNames: []string{"res"}},
+					{Name: "callee", StartPC: 3, NumParams: 0, MaxRegs: 2},
+				},
+			}
+		}
+
+		pOpt := makeProg()
+		// Verify callee's SSA entry init for R1 is ssaTypeAny (non-const) and JumpIfUnbound survives.
+		fCallee := buildSSAFunc(pOpt, 1)
+		require.NotNil(t, fCallee)
+		fCallee.optimize()
+		assert.False(t, fCallee.Values[fCallee.EntryDefs[1]].HasConst, "non-top-level init reg must not be const Unbound")
+		assert.Equal(t, ssaTypeAny, fCallee.Values[fCallee.EntryDefs[1]].Type)
+
+		optimizeProgram(pOpt)
+		assertProgramInvariants(t, pOpt)
+		assert.Equal(t, 1, countOpInFn(pOpt, 1, OpJumpIfUnbound), "OpJumpIfUnbound must survive in non-top-level callee")
+		pNo := makeProg()
+
+		vOpt, vNo := Acquire(), Acquire()
+		defer Release(vOpt)
+		defer Release(vNo)
+		require.NoError(t, vOpt.Execute(pOpt, ExecOptions{}))
+		require.NoError(t, vNo.Execute(pNo, ExecOptions{}))
+		gotOpt, _ := vOpt.LocalValue("res")
+		gotNo, _ := vNo.LocalValue("res")
+		assert.Equal(t, int64(77), gotNo.Int())
+		assert.Equal(t, gotNo, gotOpt)
+	})
+
+	t.Run("6_M3_shared_callsite_across_functions_cloned", func(t *testing.T) {
+		incSpec := &FunctionSpec{
+			Name:    "inc",
+			MinArgs: 1,
+			MaxArgs: 1,
+			Invoke: func(_ *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+				if len(dst) > 0 {
+					dst[0].SetInt(args[0].Int() + 1)
+				}
+				return 1, nil
+			},
+		}
+
+		makeProg := func() *Program {
+			// Both fn0 and fn1 share CallSite[0] (RetBase=2, RetCount=1).
+			// fn0 compacts dead R1 so fn0's unpinned return shifts RetBase from 2 -> 1;
+			// fn1 keeps R1 live and reads R2, so fn0 must clone CallSite[0] rather than
+			// mutating it in place!
+			code := []Inst{
+				// fn0 (entry): PC 0..5
+				EncodeABx(OpLoadIntImm, 1, 10, 0),    // R1 = 10 (arg)
+				EncodeABC(OpCallBuiltin, 1, 0, 0, 1), // R2 = inc(R1) via site 0
+				EncodeABC(OpMove, 0, 2, 0, 0),        // R0 = R2 (11)
+				EncodeABC(OpCallFn, 1, 1, 2, 1),      // R2 = fn1()
+				EncodeABC(OpAdd, 0, 0, 2, 0),         // R0 += R2 (11 + 101 = 112)
+				EncodeABC(OpHalt, 0, 0, 0, 0),        // PC 5
+				// fn1 (non-inlineable): PC 6..10
+				EncodeABx(OpLoadIntImm, 0, 50, 0),    // R0 = 50 (live across call)
+				EncodeABx(OpLoadIntImm, 1, 50, 0),    // R1 = 50 (arg)
+				EncodeABC(OpCallBuiltin, 1, 0, 0, 1), // R2 = inc(R1) = 51 via site 0
+				EncodeABC(OpAdd, 0, 0, 2, 0),         // R0 = 50 + 51 = 101
+				EncodeABC(OpReturn, 0, 1, 0, 0),      // PC 10
+			}
+			return &Program{
+				Name:      "m3_shared_site.p",
+				Profile:   ProfileArbiterV2,
+				Builtins:  []*FunctionSpec{incSpec},
+				CallSites: []CallSite{{Name: "inc", RetBase: 2, RetCount: 1, ArgCount: 1}},
+				Code:      code,
+				Positions: make([]token.LnColPos, len(code)),
+				Functions: []FunctionProto{
+					{Name: "entry", StartPC: 0, MaxRegs: 3, LocalNames: []string{"res"}},
+					{Name: "callee", StartPC: 6, NumParams: 0, MaxRegs: 3},
+				},
+			}
+		}
+
+		pOpt := makeProg()
+		optimizeProgram(pOpt)
+		assertProgramInvariants(t, pOpt)
+		pNo := makeProg()
+
+		vOpt, vNo := Acquire(), Acquire()
+		defer Release(vOpt)
+		defer Release(vNo)
+		require.NoError(t, vOpt.Execute(pOpt, ExecOptions{}))
+		require.NoError(t, vNo.Execute(pNo, ExecOptions{}))
+		gotOpt, _ := vOpt.LocalValue("res")
+		gotNo, _ := vNo.LocalValue("res")
+		assert.Equal(t, int64(112), gotNo.Int())
+		assert.Equal(t, gotNo, gotOpt)
+	})
+
+	t.Run("6_M4_legacy_liveness_for_iter_zero_iter_preserves_preloop_write", func(t *testing.T) {
+		makeProg := func() *Program {
+			// R2 is unpinned; initialized to 42 before a 0-iteration OpForIterNxt targeting R2,
+			// then copied to R0 ("res") on the exit edge. Edge-sensitive liveness must NOT
+			// consider R2=42 dead!
+			code := []Inst{
+				EncodeABC(OpLoadConst, 1, 0, 0, 0),  // R1 = []
+				EncodeABx(OpLoadIntImm, 2, 42, 0),   // R2 = 42 (must NOT be DCE'd!)
+				EncodeABC(OpForIterNew, 0, 1, 0, 0), // push empty iter
+				EncodeABC(OpForIterNxt, 0, 2, 5, 0), // writes R2 only on fallthrough; jumps to PC 5
+				EncodeABC(OpJump, 0, 0, 3, 0),       // PC 4
+				EncodeABC(OpMove, 0, 2, 0, 0),       // PC 5: R0 = R2
+				EncodeABC(OpHalt, 0, 0, 0, 0),       // PC 6
+			}
+			return &Program{
+				Name:       "m4_iter_live.p",
+				Profile:    ProfileArbiterV2,
+				Consts:     []Value{ConstListRefValue(0)},
+				ConstLists: [][]Value{nil},
+				Code:       code,
+				Positions:  make([]token.LnColPos, len(code)),
+				Functions: []FunctionProto{
+					{Name: "entry", StartPC: 0, MaxRegs: 3, LocalNames: []string{"res"}},
+				},
+			}
+		}
+
+		// Test legacy peepholeAndCopyProp directly AND full optimizeProgram.
+		pLegacy := makeProg()
+		peepholeAndCopyProp(pLegacy)
+		pOpt := makeProg()
+		optimizeProgram(pOpt)
+		assertProgramInvariants(t, pOpt)
+
+		for _, tc := range []struct {
+			name string
+			prog *Program
+		}{
+			{"legacy_peephole", pLegacy},
+			{"full_opt", pOpt},
+		} {
+			v := Acquire()
+			require.NoError(t, v.Execute(tc.prog, ExecOptions{}), tc.name)
+			got, _ := v.LocalValue("res")
+			assert.Equal(t, int64(42), got.Int(), tc.name)
+			Release(v)
+		}
+	})
+
+	t.Run("6_L2_float_cse_preserves_operand_order_while_int_commutes", func(t *testing.T) {
+		src := `
+fn ffloat(a float, b float) -> float {
+    x = a + b
+    y = b + a
+    z = a + b
+    return x + y + z
+}
+fn fint(a int, b int) -> int {
+    x = a + b
+    y = b + a
+    z = a + b
+    return x + y + z
+}
+rf = ffloat(1.5, 2.5)
+ri = fint(3, 4)
+`
+		progOpt, _, err := CompileSSA("l2_float_cse.p", src, CompileOptions{
+			Profile:     ProfileArbiterV2,
+			LanguageABI: parser.LanguageABIWave1,
+		})
+		require.NoError(t, err)
+		assertProgramInvariants(t, progOpt)
+
+		// ffloat: a+b (x), b+a (y, NOT merged with x!), x+y, (x+y)+z (z merged with x!) => 4 ADD_FLOAT
+		assert.Equal(t, 4, countOpInFn(progOpt, 1, OpAddFloat), "float CSE must not reorder a+b vs b+a")
+		// fint: a+b (x), y and z both merged with x, x+y, (x+y)+z => 3 ADD_INT
+		assert.Equal(t, 3, countOpInFn(progOpt, 2, OpAddInt), "int CSE should commute a+b and b+a")
+
+		v := Acquire()
+		defer Release(v)
+		require.NoError(t, v.Execute(progOpt, ExecOptions{}))
+		rf, _ := v.LocalValue("rf")
+		ri, _ := v.LocalValue("ri")
+		assert.Equal(t, 12.0, rf.Float())
+		assert.Equal(t, int64(21), ri.Int())
+	})
+}
+
+func countOpInFn(prog *Program, fnIdx int, op OpCode) int {
+	s, e := funcCodeBounds(prog, fnIdx)
+	n := 0
+	for pc := s; pc < e; pc++ {
+		if prog.Code[pc].Op() == op {
+			n++
+		}
+	}
+	return n
 }

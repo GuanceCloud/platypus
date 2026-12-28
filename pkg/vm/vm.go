@@ -432,6 +432,8 @@ func (v *VM) GetLocal(name string) (Value, bool) {
 
 // SetLocal assigns val to name in the active frame, honoring Stack.Set
 // outer-scope mutation when name is already declared in an enclosing scope.
+// It is only valid to call during host builtin invocations (OpCallBuiltin /
+// OpCallRawBuiltin) or after Execute() returns.
 func (v *VM) SetLocal(name string, val Value) {
 	if v.prog == nil || len(v.frames) == 0 {
 		return

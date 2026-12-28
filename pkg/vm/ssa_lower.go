@@ -79,8 +79,9 @@ type ssaLiveness struct {
 	liveIn    []valBitset
 	liveOut   []valBitset
 	interf    []valBitset
+	usedVals  valBitset              // values referenced by any non-dead instruction or Phi
 	liveAtOp  map[*SSAInst]valBitset // live values across contiguous-range / call ops
-	liveOutOp map[*SSAInst]valBitset // live-out values strictly after OpCallFn (excl. own defs)
+	liveOutOp map[*SSAInst]valBitset // live-out values strictly after OpCallFn / OpCallBuiltin (excl. own defs)
 }
 
 type siteRetBaseUpdate struct {
@@ -96,6 +97,7 @@ type loweredFunc struct {
 	siteUpdates []siteRetBaseUpdate
 	extraSites  []CallSite
 	extraSlices []SliceSpec
+	extraConsts []Value
 	ok          bool
 }
 
@@ -279,11 +281,22 @@ func (f *SSAFunc) computeSSALiveness() ssaLiveness {
 
 	liveAtOp := make(map[*SSAInst]valBitset)
 	liveOutOp := make(map[*SSAInst]valBitset)
+	usedVals := newValBitset(numWords)
 
 	for _, bid := range f.RPOOrder {
 		blk := f.Blocks[bid]
 		if blk.Dead {
 			continue
+		}
+		for _, phi := range blk.Phis {
+			if phi.Dead {
+				continue
+			}
+			for _, a := range phi.Args {
+				if a >= 0 {
+					usedVals.set(a)
+				}
+			}
 		}
 		cur := liveOut[bid].clone()
 
@@ -295,7 +308,7 @@ func (f *SSAFunc) computeSSALiveness() ssaLiveness {
 			var defs []int32
 			inst.allDefs(func(d int32) { defs = append(defs, d) })
 
-			if inst.Kind == ssaInstNormal && inst.Op == OpCallFn {
+			if inst.Kind == ssaInstNormal && (inst.Op == OpCallFn || inst.Op == OpCallBuiltin) {
 				lo := cur.clone()
 				for _, d := range defs {
 					lo.clear(d)
@@ -317,7 +330,10 @@ func (f *SSAFunc) computeSSALiveness() ssaLiveness {
 			for _, d := range defs {
 				cur.clear(d)
 			}
-			inst.allUses(func(u int32) { cur.set(u) })
+			inst.allUses(func(u int32) {
+				cur.set(u)
+				usedVals.set(u)
+			})
 
 			if inst.Kind == ssaInstNormal && instNeedsLiveSnapshot(inst.Op) {
 				liveAtOp[inst] = cur.clone()
@@ -362,9 +378,34 @@ func (f *SSAFunc) computeSSALiveness() ssaLiveness {
 		liveIn:    liveIn,
 		liveOut:   liveOut,
 		interf:    interf,
+		usedVals:  usedVals,
 		liveAtOp:  liveAtOp,
 		liveOutOp: liveOutOp,
 	}
+}
+
+// isBuiltinPinnedContigRet reports whether a builtin call's return values are
+// all pinned to contiguous OrigRegs matching the original CallSite.RetBase.
+// Keeping RetBase pinned preserves exact dst[i] vs v.SetLocal(...) ordering
+// inside host builtins when an older version of the same local interferes.
+func (f *SSAFunc) isBuiltinPinnedContigRet(inst *SSAInst) (uint16, bool) {
+	if inst.Kind != ssaInstNormal || (inst.Op != OpCallBuiltin && inst.Op != OpCallRawBuiltin) {
+		return NoReg, false
+	}
+	defs := collectPrimaryAndExtraDefs(inst)
+	if len(defs) == 0 || int(inst.ImmC) >= len(f.Prog.CallSites) {
+		return NoReg, false
+	}
+	origRetBase := f.Prog.CallSites[inst.ImmC].RetBase
+	if origRetBase == NoReg {
+		return NoReg, false
+	}
+	for i, d := range defs {
+		if d < 0 || !f.Values[d].Pinned || f.Values[d].OrigReg != origRetBase+uint16(i) {
+			return NoReg, false
+		}
+	}
+	return origRetBase, true
 }
 
 type regAllocResult struct {
@@ -404,8 +445,15 @@ func (f *SSAFunc) allocateRegisters(liv *ssaLiveness) regAllocResult {
 			continue
 		}
 		for _, inst := range blk.Insts {
-			if !inst.Dead && inst.Kind == ssaInstIterDef {
+			if inst.Dead {
+				continue
+			}
+			if inst.Kind == ssaInstIterDef {
 				inst.allDefs(func(d int32) { isHardwareDef[d] = true })
+			} else if _, pinnedRet := f.isBuiltinPinnedContigRet(inst); pinnedRet {
+				for _, d := range collectPrimaryAndExtraDefs(inst) {
+					isHardwareDef[d] = true
+				}
 			}
 		}
 	}
@@ -425,9 +473,9 @@ func (f *SSAFunc) allocateRegisters(liv *ssaLiveness) regAllocResult {
 		})
 		if !conflict {
 			phys[id] = v.OrigReg
-		} else if v.Kind == ssaValInit {
-			// Fresh non-parameter registers already begin execution as KindUnbound,
-			// so a spilled ssaValInit needs no entry copy from OrigReg.
+		} else if v.Kind == ssaValInit && f.IsTopLevel {
+			// Fresh top-level non-parameter registers already start as KindUnbound,
+			// so a spilled top-level ssaValInit needs no entry copy from OrigReg.
 		} else if isHardwareDef[id] {
 			needsCopyFrom[id] = true
 		} else {
@@ -499,6 +547,16 @@ func (f *SSAFunc) allocateRegisters(liv *ssaLiveness) regAllocResult {
 			}
 			inst.allDefs(func(d int32) { usedOrDef[d] = true })
 			inst.allUses(func(u int32) { usedOrDef[u] = true })
+		}
+	}
+
+	// For non-top-level callees, any live unpinned ssaValInit reads whatever value
+	// already sat in OrigReg of the sliding register window; mark it for entry copy.
+	if !f.IsTopLevel {
+		for id, v := range f.Values {
+			if !v.Dead && !v.Pinned && v.Kind == ssaValInit && v.OrigReg != NoReg && usedOrDef[id] {
+				needsCopyFrom[id] = true
+			}
 		}
 	}
 
@@ -638,8 +696,14 @@ func (f *SSAFunc) allocContigWindow(count int, minBase uint16, busy map[uint16]b
 	return NoReg, false
 }
 
-func (f *SSAFunc) lower() loweredFunc {
+func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
+	if f.budgetExceeded || len(f.Values) > maxSSAValues || len(f.Blocks) > maxSSABlocks {
+		return loweredFunc{ok: false}
+	}
 	splitIDs := f.splitCriticalEdges()
+	if len(f.Blocks) > maxSSABlocks {
+		return loweredFunc{ok: false}
+	}
 
 	liv := f.computeSSALiveness()
 	alloc := f.allocateRegisters(&liv)
@@ -709,6 +773,10 @@ func (f *SSAFunc) lower() loweredFunc {
 		if blk.Dead {
 			continue
 		}
+		if blk.ID == f.EntryID && blk.Synthetic {
+			// Synthetic predecessor-free entry block is emitted first before origBlocks.
+			continue
+		}
 		if !blk.Synthetic {
 			origBlocks = append(origBlocks, blk)
 			continue
@@ -750,6 +818,9 @@ func (f *SSAFunc) lower() loweredFunc {
 			appendBlock(after.ID)
 		}
 	}
+	if f.Blocks[f.EntryID].Synthetic {
+		appendBlock(f.EntryID)
+	}
 	for _, blk := range origBlocks {
 		appendBlock(blk.ID)
 	}
@@ -759,14 +830,11 @@ func (f *SSAFunc) lower() loweredFunc {
 
 	// Stage CallSite RetBase updates and new SliceSpecs locally so lowering never
 	// mutates f.Prog unless optimizeProgramSSA commits the lowered function.
-	siteRefCount := make(map[uint16]int)
-	for _, bid := range emitOrder {
-		for _, inst := range f.Blocks[bid].Insts {
-			if !inst.Dead && inst.Kind == ssaInstNormal &&
-				(inst.Op == OpCallBuiltin || inst.Op == OpCallRawBuiltin) {
-				siteRefCount[inst.ImmC]++
-			}
-		}
+	// Start from program-wide CallSite reference counts so sites shared across
+	// functions are cloned rather than mutated in place.
+	siteRefCount := make(map[uint16]int, len(progSiteRefCount))
+	for k, cnt := range progSiteRefCount {
+		siteRefCount[k] = cnt
 	}
 	baseSiteCount := len(f.Prog.CallSites)
 	var siteUpdates []siteRetBaseUpdate
@@ -886,14 +954,14 @@ func (f *SSAFunc) lower() loweredFunc {
 		return true
 	}
 
-	emitContigArgs := func(args []int32, inst *SSAInst, minBase uint16, forceMinBase bool) (uint16, bool) {
+	emitContigArgs := func(args []int32, inst *SSAInst, minBase uint16, forceMinBase bool, forceCopy bool) (uint16, bool) {
 		k := len(args)
 		if k == 0 {
 			return minBase, true
 		}
 		// Fast path: check if operands already sit in contiguous registers (and >= minBase if required).
 		base0 := phys[args[0]]
-		if base0 != NoReg && (!forceMinBase || base0 >= minBase) {
+		if !forceCopy && base0 != NoReg && (!forceMinBase || base0 >= minBase) {
 			contig := true
 			for i := 1; i < k; i++ {
 				if phys[args[i]] != base0+uint16(i) {
@@ -929,12 +997,34 @@ func (f *SSAFunc) lower() loweredFunc {
 			nextBlock = emitOrder[ordIdx+1]
 		}
 
-		// Entry parameter spill saves (if a parameter interferes with a later write to its slot).
+		// Entry spill saves (runs once in the predecessor-free entry block).
 		if bid == f.EntryID {
+			entryCopies := make([]regCopy, 0, len(f.EntryDefs))
 			for _, ed := range f.EntryDefs {
-				if ed >= 0 && f.Values[ed].Kind == ssaValParam && alloc.needsCopyFromOrig[ed] {
-					emit(EncodeABC(OpMove, phys[ed], f.Values[ed].OrigReg, 0, 0), token.InvalidLnColPos)
+				if ed >= 0 && alloc.needsCopyFromOrig[ed] && phys[ed] != NoReg {
+					src := f.Values[ed].OrigReg
+					dst := phys[ed]
+					if dst != src {
+						entryCopies = append(entryCopies, regCopy{dst: dst, src: src})
+						if src+1 > maxReg {
+							maxReg = src + 1
+						}
+					}
 				}
+			}
+			if len(entryCopies) > 0 {
+				busy := make(map[uint16]bool, len(entryCopies)*2)
+				for _, cp := range entryCopies {
+					busy[cp.dst] = true
+					busy[cp.src] = true
+				}
+				scratch, ok := f.pickScratchReg(busy, &maxReg)
+				if !ok {
+					return loweredFunc{ok: false}
+				}
+				emitParallelCopies(entryCopies, scratch, func(in Inst, p token.LnColPos) {
+					emit(in, p)
+				}, token.InvalidLnColPos)
 			}
 		}
 
@@ -1030,6 +1120,9 @@ func (f *SSAFunc) lower() loweredFunc {
 		}
 		pcMap[i] = nextKnown
 	}
+	if f.Blocks[f.EntryID].Synthetic && origLen > 0 {
+		pcMap[0] = 0
+	}
 
 	return loweredFunc{
 		code:        outCode,
@@ -1039,6 +1132,7 @@ func (f *SSAFunc) lower() loweredFunc {
 		siteUpdates: siteUpdates,
 		extraSites:  extraSites,
 		extraSlices: extraSlices,
+		extraConsts: f.extraConsts,
 		ok:          true,
 	}
 }
@@ -1052,7 +1146,7 @@ func (f *SSAFunc) emitLoweredInst(
 	liv *ssaLiveness,
 	maxReg *uint16,
 	emit func(Inst, token.LnColPos) int,
-	emitContigArgs func([]int32, *SSAInst, uint16, bool) (uint16, bool),
+	emitContigArgs func([]int32, *SSAInst, uint16, bool, bool) (uint16, bool),
 	cloneOrUpdateSiteRetBase func(uint16, uint16) (uint16, bool),
 	resolveSliceSpec func(uint16, SliceSpec) (uint16, bool),
 	addJump func(int, int32),
@@ -1197,7 +1291,7 @@ func (f *SSAFunc) emitLoweredInst(
 		}
 
 	case OpNewList, OpConcatN, OpNewMap, OpNewMapShape:
-		srcBase, ok := emitContigArgs(inst.Args, inst, 0, false)
+		srcBase, ok := emitContigArgs(inst.Args, inst, 0, false, false)
 		if !ok {
 			return false
 		}
@@ -1251,7 +1345,7 @@ func (f *SSAFunc) emitLoweredInst(
 		} else if len(inst.Args) == 1 {
 			emit(EncodeABC(OpReturn, regOf(inst.Args[0]), 1, 0, 0), pos)
 		} else {
-			base, ok := emitContigArgs(inst.Args, inst, 0, false)
+			base, ok := emitContigArgs(inst.Args, inst, 0, false, false)
 			if !ok {
 				return false
 			}
@@ -1385,17 +1479,36 @@ func (f *SSAFunc) emitLoweredBuiltinCall(
 	liv *ssaLiveness,
 	maxReg *uint16,
 	emit func(Inst, token.LnColPos) int,
-	emitContigArgs func([]int32, *SSAInst, uint16, bool) (uint16, bool),
+	emitContigArgs func([]int32, *SSAInst, uint16, bool, bool) (uint16, bool),
 	cloneOrUpdateSiteRetBase func(uint16, uint16) (uint16, bool),
 ) bool {
 	defs := collectPrimaryAndExtraDefs(inst)
 	var argBase uint16
 	var forbidStart, forbidEnd uint16
 	if inst.Op == OpCallBuiltin && len(inst.Args) > 0 {
+		// Builtin callbacks receive a writable `args []Value` slice into v.regs.
+		// If any argument register remains live after the call (e.g. LICM-hoisted
+		// constant/invariant), copy args into a fresh disposable window so builtin
+		// mutations to args[i] cannot corrupt live values across loop iterations.
+		forceCopy := false
+		if lo, ok := liv.liveOutOp[inst]; ok {
+			liveAfterPhys := make(map[uint16]bool)
+			lo.forEach(func(v int32) {
+				if phys[v] != NoReg {
+					liveAfterPhys[phys[v]] = true
+				}
+			})
+			for _, a := range inst.Args {
+				if a >= 0 && phys[a] != NoReg && liveAfterPhys[phys[a]] {
+					forceCopy = true
+					break
+				}
+			}
+		}
 		var ok bool
 		// Keep builtin arg window outside pinned local slots so v.SetLocal(...)
 		// inside a host builtin can never alias or mutate its own args slice.
-		argBase, ok = emitContigArgs(inst.Args, inst, alloc.maxPinnedPlus1, true)
+		argBase, ok = emitContigArgs(inst.Args, inst, alloc.maxPinnedPlus1, true, forceCopy)
 		if !ok {
 			return false
 		}
@@ -1410,15 +1523,22 @@ func (f *SSAFunc) emitLoweredBuiltinCall(
 	siteID := inst.ImmC
 	var retBase uint16 = NoReg
 	needPostMoves := false
+	origPinnedRetBase, pinnedRet := f.isBuiltinPinnedContigRet(inst)
 	if len(defs) > 0 {
-		var ok bool
-		retBase, needPostMoves, ok = f.prepareContigDefs(defs, inst, phys, liv, maxReg, forbidStart, forbidEnd)
-		if !ok {
-			return false
-		}
-		siteID, ok = cloneOrUpdateSiteRetBase(siteID, retBase)
-		if !ok {
-			return false
+		if pinnedRet {
+			// Keep CallSite.RetBase pinned at OrigReg (already < maxPinnedPlus1 <= argBase)
+			// so dst[i] vs v.SetLocal(...) ordering inside host builtins stays exact.
+			retBase = origPinnedRetBase
+		} else {
+			var ok bool
+			retBase, needPostMoves, ok = f.prepareContigDefs(defs, inst, phys, liv, maxReg, forbidStart, forbidEnd)
+			if !ok {
+				return false
+			}
+			siteID, ok = cloneOrUpdateSiteRetBase(siteID, retBase)
+			if !ok {
+				return false
+			}
 		}
 	}
 
@@ -1428,7 +1548,15 @@ func (f *SSAFunc) emitLoweredBuiltinCall(
 		emit(EncodeABC(OpCallRawBuiltin, 0, inst.ImmB, siteID, 0), inst.Pos)
 	}
 
-	emitContigDefPostMoves(defs, retBase, needPostMoves, phys, alloc, f, emit, inst.Pos)
+	if pinnedRet {
+		for _, d := range defs {
+			if d >= 0 && alloc.needsCopyFromOrig[d] {
+				emit(EncodeABC(OpMove, phys[d], f.Values[d].OrigReg, 0, 0), token.InvalidLnColPos)
+			}
+		}
+	} else {
+		emitContigDefPostMoves(defs, retBase, needPostMoves, phys, alloc, f, emit, inst.Pos)
+	}
 
 	// If any SetLocal-clobbered active local was allocated to a temp register, refresh it from OrigReg.
 	for _, cid := range inst.ClobDefs {
@@ -1446,7 +1574,7 @@ func (f *SSAFunc) emitLoweredCallFn(
 	liv *ssaLiveness,
 	maxReg *uint16,
 	emit func(Inst, token.LnColPos) int,
-	emitContigArgs func([]int32, *SSAInst, uint16, bool) (uint16, bool),
+	emitContigArgs func([]int32, *SSAInst, uint16, bool, bool) (uint16, bool),
 ) bool {
 	defs := collectPrimaryAndExtraDefs(inst)
 	isMultiBuf := inst.ImmC == NoReg && inst.Aux == MultiBufRetCount
@@ -1479,7 +1607,7 @@ func (f *SSAFunc) emitLoweredCallFn(
 	var argBase uint16
 	if len(inst.Args) > 0 {
 		var ok bool
-		argBase, ok = emitContigArgs(inst.Args, inst, minArgBase, true)
+		argBase, ok = emitContigArgs(inst.Args, inst, minArgBase, true, false)
 		if !ok {
 			return false
 		}
@@ -1499,17 +1627,37 @@ func (f *SSAFunc) emitLoweredCallFn(
 	}
 
 	// Preserve exact sliding-window wipe semantics if any post-call clobbered slot
-	// was actually read after OpCallFn and allocated below the new argBase.
+	// is actually read after OpCallFn (or is a pinned local wiped by the call).
+	// Bail out cleanly if hand-assembled bytecode reads a register >= origArgBase + callee.MaxRegs
+	// whose wipe depends on dynamic regHigh.
+	var calleeMax uint32
+	if int(inst.ImmB) < len(f.Prog.Functions) {
+		calleeMax = uint32(f.Prog.Functions[inst.ImmB].MaxRegs)
+	}
+	guaranteedWipeEnd := uint32(inst.ImmA) + calleeMax
+	newWipeEnd := uint32(argBase) + calleeMax
 	for _, cid := range inst.ClobDefs {
 		if cid < 0 || f.Values[cid].Dead {
 			continue
 		}
+		used := liv.usedVals.has(cid)
+		if !used && !f.Values[cid].Pinned {
+			continue
+		}
+		origReg := f.Values[cid].OrigReg
+		if uint32(origReg) >= guaranteedWipeEnd {
+			if used {
+				return false
+			}
+			continue
+		}
 		cr := phys[cid]
-		if cr != NoReg && cr < argBase {
+		if cr != NoReg && (uint32(cr) < uint32(argBase) || uint32(cr) >= newWipeEnd) {
 			emit(EncodeABC(OpLoadUnbound, cr, 0, 0, 0), token.InvalidLnColPos)
 		}
-		if f.Values[cid].Pinned && f.Values[cid].OrigReg < argBase && f.Values[cid].OrigReg != cr {
-			emit(EncodeABC(OpLoadUnbound, f.Values[cid].OrigReg, 0, 0, 0), token.InvalidLnColPos)
+		if f.Values[cid].Pinned && origReg != cr &&
+			(uint32(origReg) < uint32(argBase) || uint32(origReg) >= newWipeEnd) {
+			emit(EncodeABC(OpLoadUnbound, origReg, 0, 0, 0), token.InvalidLnColPos)
 		}
 	}
 	return true
@@ -1522,10 +1670,20 @@ func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
 		return false
 	}
 
+	// Count CallSite references program-wide so sites shared across functions are
+	// cloned rather than mutated in place during lowering.
+	progSiteRefCount := make(map[uint16]int, len(prog.CallSites))
+	for _, inst := range prog.Code {
+		op := inst.Op()
+		if op == OpCallBuiltin || op == OpCallRawBuiltin {
+			progSiteRefCount[inst.C()]++
+		}
+	}
+
 	numFns := len(prog.Functions)
 	ssaFuncs := make([]*SSAFunc, numFns)
 	lowered := make([]loweredFunc, numFns)
-	prog.ssaPasses = make([]string, numFns)
+	stagedPasses := make([]string, numFns)
 
 	anyChanged := false
 	for fnIdx := range prog.Functions {
@@ -1535,11 +1693,11 @@ func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
 		}
 		optChanged := f.optimize()
 		ssaFuncs[fnIdx] = f
-		prog.ssaPasses[fnIdx] = strings.Join(f.Passes, "; ")
 
-		lf := f.lower()
+		lf := f.lower(progSiteRefCount)
 		if lf.ok && (optChanged || lf.maxRegs < prog.Functions[fnIdx].MaxRegs) {
 			lowered[fnIdx] = lf
+			stagedPasses[fnIdx] = strings.Join(f.Passes, "; ")
 			anyChanged = true
 		}
 	}
@@ -1562,18 +1720,21 @@ func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
 		return false
 	}
 
-	// Reassemble full Program.Code, Positions, Functions, CallSites, and SliceSpecs
-	// transactionally so no partial mutation occurs if any limit check fails.
+	// Reassemble full Program.Code, Positions, Functions, CallSites, SliceSpecs,
+	// and Consts transactionally so no partial mutation occurs if any limit check fails.
 	origSiteCount := len(prog.CallSites)
 	origSliceCount := len(prog.SliceSpecs)
+	origConstCount := len(prog.Consts)
 	totalLen := 0
 	totalExtraSites := 0
 	totalExtraSlices := 0
+	totalExtraConsts := 0
 	for fnIdx := range prog.Functions {
 		if lowered[fnIdx].ok {
 			totalLen += len(lowered[fnIdx].code)
 			totalExtraSites += len(lowered[fnIdx].extraSites)
 			totalExtraSlices += len(lowered[fnIdx].extraSlices)
+			totalExtraConsts += len(lowered[fnIdx].extraConsts)
 		} else {
 			s, e := funcCodeBounds(prog, fnIdx)
 			totalLen += int(e - s)
@@ -1581,7 +1742,8 @@ func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
 	}
 	if totalLen == 0 || totalLen > math.MaxUint16+1 ||
 		origSiteCount+totalExtraSites > math.MaxUint16+1 ||
-		origSliceCount+totalExtraSlices > math.MaxUint16+1 {
+		origSliceCount+totalExtraSlices > math.MaxUint16+1 ||
+		origConstCount+totalExtraConsts > math.MaxUint16+1 {
 		return false
 	}
 
@@ -1594,8 +1756,10 @@ func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
 
 	siteShift := 0
 	sliceShift := 0
+	constShift := 0
 	allExtraSites := make([]CallSite, 0, totalExtraSites)
 	allExtraSlices := make([]SliceSpec, 0, totalExtraSlices)
+	allExtraConsts := make([]Value, 0, totalExtraConsts)
 	var allSiteUpdates []siteRetBaseUpdate
 
 	for fnIdx := range prog.Functions {
@@ -1618,6 +1782,8 @@ func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
 					inst = inst.SetC(uint16(int(inst.C()) + siteShift))
 				} else if op == OpSlice && int(inst.C()) >= origSliceCount {
 					inst = inst.SetC(uint16(int(inst.C()) + sliceShift))
+				} else if op == OpLoadConst && int(inst.B()) >= origConstCount {
+					inst = setInstB(inst, uint16(int(inst.B())+constShift))
 				}
 				newCode = append(newCode, inst)
 				newPos = append(newPos, lf.pos[i])
@@ -1631,8 +1797,10 @@ func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
 			}
 			allExtraSites = append(allExtraSites, lf.extraSites...)
 			allExtraSlices = append(allExtraSlices, lf.extraSlices...)
+			allExtraConsts = append(allExtraConsts, lf.extraConsts...)
 			siteShift += len(lf.extraSites)
 			sliceShift += len(lf.extraSlices)
+			constShift += len(lf.extraConsts)
 
 			fn.MaxRegs = lf.maxRegs
 			fnPCMap = make([]uint32, len(lf.pcMap))
@@ -1668,7 +1836,10 @@ func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
 		remapSingleFnMetadata(fn, oldStart, fnPCMap)
 	}
 
-	// Commit staged CallSites, SliceSpecs, Functions, Code, and Positions atomically.
+	// Commit staged Consts, CallSites, SliceSpecs, Passes, Functions, Code, and Positions atomically.
+	if len(allExtraConsts) > 0 {
+		prog.Consts = append(prog.Consts, allExtraConsts...)
+	}
 	if len(allExtraSites) > 0 {
 		prog.CallSites = append(prog.CallSites, allExtraSites...)
 	}
@@ -1680,6 +1851,7 @@ func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
 	if len(allExtraSlices) > 0 {
 		prog.SliceSpecs = append(prog.SliceSpecs, allExtraSlices...)
 	}
+	prog.ssaPasses = stagedPasses
 	prog.Functions = newFuncs
 	prog.Code = newCode
 	prog.Positions = newPos

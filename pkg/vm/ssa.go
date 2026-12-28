@@ -14,8 +14,10 @@ import (
 )
 
 const (
-	noSSAVal int32  = -1
-	noOrigPC uint32 = math.MaxUint32
+	noSSAVal     int32  = -1
+	noOrigPC     uint32 = math.MaxUint32
+	maxSSAValues int    = 4096 // caps dense interference matrix at <= 2 MiB
+	maxSSABlocks int    = 1024
 )
 
 // ssaType is the conservative static type lattice element for an SSA value.
@@ -222,10 +224,29 @@ type SSAFunc struct {
 
 	// Applied optimization passes (for DisassembleSSA / CompileSSA inspection).
 	Passes []string
+
+	// Staged constants created during SCCP folding (committed atomically in optimizeProgramSSA).
+	extraConsts []Value
+	// Set when value/block budget is exceeded so callers skip SSA cleanly.
+	budgetExceeded bool
+}
+
+func (f *SSAFunc) constAt(idx uint16) (Value, bool) {
+	if int(idx) < len(f.Prog.Consts) {
+		return f.Prog.Consts[idx], true
+	}
+	off := int(idx) - len(f.Prog.Consts)
+	if off >= 0 && off < len(f.extraConsts) {
+		return f.extraConsts[off], true
+	}
+	return Value{}, false
 }
 
 func (f *SSAFunc) newValue(kind ssaValKind, blockID int32, origReg uint16, typ ssaType, pinned bool) int32 {
 	id := int32(len(f.Values))
+	if int(id) >= maxSSAValues {
+		f.budgetExceeded = true
+	}
 	f.Values = append(f.Values, &SSAValue{
 		ID:      id,
 		Kind:    kind,
@@ -275,9 +296,20 @@ func buildSSAFunc(prog *Program, fnIdx int) *SSAFunc {
 	if numRegs < int(proto.NumParams) {
 		numRegs = int(proto.NumParams)
 	}
-	// Ensure numRegs covers any register referenced in bytecode or locals.
+	// Ensure numRegs covers any register referenced in bytecode or locals,
+	// and estimate SSA value budget up front to prevent compile-time OOM DoS
+	// on pathological N-local × N-call functions.
+	estValues := numRegs + int(fnEnd-fnStart)
+	activeLocalsCap := len(proto.Locals)
 	for pc := fnStart; pc < fnEnd; pc++ {
-		instReadsWrites(prog, proto, pc, prog.Code[pc], isTop,
+		raw := prog.Code[pc]
+		switch raw.Op() {
+		case OpCallBuiltin, OpCallRawBuiltin:
+			estValues += activeLocalsCap + 2
+		case OpCallFn:
+			estValues += numRegs + 2
+		}
+		instReadsWrites(prog, proto, pc, raw, isTop,
 			func(r uint16) {
 				if int(r)+1 > numRegs {
 					numRegs = int(r) + 1
@@ -298,10 +330,50 @@ func buildSSAFunc(prog *Program, fnIdx int) *SSAFunc {
 	if isTop && len(proto.LocalNames) > numRegs {
 		numRegs = len(proto.LocalNames)
 	}
+	if estValues > maxSSAValues {
+		return nil
+	}
 
 	pinned := make([]bool, numRegs)
 	for r := 0; r < numRegs; r++ {
 		pinned[r] = isAnyLocalSlot(proto, uint16(r), isTop)
+	}
+	// Always pin OpForIterNxt/KV destination registers (including hand-assembled bytecode)
+	// because OpForIterNxt/KV writes directly to its fixed B (and B+1) operand register.
+	// Also pin full CallSite return windows whenever any slot in the window is pinned so
+	// multi-return host builtins always preserve exact dst[i] vs v.SetLocal ordering.
+	for pc := fnStart; pc < fnEnd; pc++ {
+		raw := prog.Code[pc]
+		op := raw.Op()
+		if op == OpForIterNxt || op == OpForIterNxtKV {
+			b := int(raw.B())
+			if b < numRegs {
+				pinned[b] = true
+			}
+			if op == OpForIterNxtKV && b+1 < numRegs {
+				pinned[b+1] = true
+			}
+		} else if (op == OpCallBuiltin || op == OpCallRawBuiltin) && int(raw.C()) < len(prog.CallSites) {
+			site := &prog.CallSites[raw.C()]
+			if site.RetBase != NoReg && site.RetCount != MultiBufRetCount && site.RetCount > 1 {
+				anyPin := false
+				for i := 0; i < int(site.RetCount); i++ {
+					r := int(site.RetBase) + i
+					if r < numRegs && pinned[r] {
+						anyPin = true
+						break
+					}
+				}
+				if anyPin {
+					for i := 0; i < int(site.RetCount); i++ {
+						r := int(site.RetBase) + i
+						if r < numRegs {
+							pinned[r] = true
+						}
+					}
+				}
+			}
+		}
 	}
 
 	f := &SSAFunc{
@@ -316,11 +388,20 @@ func buildSSAFunc(prog *Program, fnIdx int) *SSAFunc {
 	}
 
 	f.buildCFG()
+	if len(f.Blocks) > maxSSABlocks {
+		return nil
+	}
 	f.insertIterFallthroughDefs()
 	f.pruneUnreachableBlocks()
 	f.computeDominators()
 	f.insertPhis()
+	if f.budgetExceeded {
+		return nil
+	}
 	f.renameSSA()
+	if f.budgetExceeded || len(f.Values) > maxSSAValues || len(f.Blocks) > maxSSABlocks {
+		return nil
+	}
 	return f
 }
 
@@ -424,6 +505,25 @@ func (f *SSAFunc) buildCFG() {
 		} else if bi+1 < len(f.Blocks) {
 			addEdge(int32(bi + 1))
 		}
+	}
+
+	// Ensure the SSA entry block has zero incoming predecessors. When PC=0 is a
+	// loop header or jump target (e.g. `fn f(n) { while n > 0 { ... } }`), prepend
+	// a synthetic predecessor-free entry block feeding into b0 so b0 receives proper
+	// Phi nodes and entry parameter spill saves never re-run on loop back-edges.
+	if len(f.Blocks) > 0 && len(f.Blocks[0].Preds) > 0 {
+		entryID := int32(len(f.Blocks))
+		entryBlk := &SSABlock{
+			ID:          entryID,
+			OrigStartPC: fnStart,
+			OrigEndPC:   fnStart,
+			Synthetic:   true,
+			PreheaderOf: -1,
+			Succs:       []int32{0},
+		}
+		f.Blocks = append(f.Blocks, entryBlk)
+		f.Blocks[0].Preds = append([]int32{entryID}, f.Blocks[0].Preds...)
+		f.EntryID = entryID
 	}
 }
 
@@ -798,6 +898,7 @@ func (f *SSAFunc) insertPhis() {
 	hasPhi := make([]int, numBlocks)
 	inWork := make([]int, numBlocks)
 	worklist := make([]int32, 0, numBlocks)
+	phiCount := 0
 
 	for r := 0; r < numRegs; r++ {
 		reg := uint16(r)
@@ -816,6 +917,11 @@ func (f *SSAFunc) insertPhis() {
 				}
 				if !liveIn[y].has(reg) {
 					continue
+				}
+				phiCount++
+				if phiCount > maxSSAValues {
+					f.budgetExceeded = true
+					return
 				}
 				hasPhi[y] = stamp
 				blk := f.Blocks[y]
@@ -862,11 +968,15 @@ func (f *SSAFunc) renameSSA() {
 		var id int32
 		if r < int(f.Proto.NumParams) {
 			id = f.newValue(ssaValParam, f.EntryID, reg, ssaTypeAny, true)
-		} else {
+		} else if f.IsTopLevel {
 			id = f.newValue(ssaValInit, f.EntryID, reg, ssaTypeUnbound, f.isPinnedSlot(reg))
 			v := f.Values[id]
 			v.HasConst = true
 			v.ConstVal = UnboundValue()
+		} else {
+			// Non-top-level callees share a sliding register window that does not
+			// guarantee non-param slots start as KindUnbound unless cleared explicitly.
+			id = f.newValue(ssaValInit, f.EntryID, reg, ssaTypeAny, f.isPinnedSlot(reg))
 		}
 		f.EntryDefs[r] = id
 		stacks[r] = append(stacks[r], id)
@@ -881,6 +991,9 @@ func (f *SSAFunc) renameSSA() {
 
 	var renameBlock func(b int32)
 	renameBlock = func(b int32) {
+		if f.budgetExceeded {
+			return
+		}
 		blk := f.Blocks[b]
 		savedDepth := make([]int, numRegs)
 		for r := 0; r < numRegs; r++ {
@@ -889,12 +1002,18 @@ func (f *SSAFunc) renameSSA() {
 
 		for _, phi := range blk.Phis {
 			id := f.newValue(ssaValPhi, b, phi.OrigReg, ssaTypeBot, f.isPinnedSlot(phi.OrigReg))
+			if f.budgetExceeded {
+				return
+			}
 			phi.Def = id
 			stacks[phi.OrigReg] = append(stacks[phi.OrigReg], id)
 		}
 
 		for _, inst := range blk.Insts {
 			f.renameInst(b, inst, topVal, stacks)
+			if f.budgetExceeded {
+				return
+			}
 		}
 
 		for _, succ := range blk.Succs {
@@ -1216,7 +1335,9 @@ func (f *SSAFunc) FormatSSA() string {
 		}
 		tag := ""
 		if blk.Synthetic {
-			if blk.PreheaderOf >= 0 {
+			if blk.ID == f.EntryID {
+				tag = " ; entry"
+			} else if blk.PreheaderOf >= 0 {
 				tag = fmt.Sprintf(" ; preheader(b%d)", blk.PreheaderOf)
 			} else {
 				tag = " ; synthetic"
@@ -1278,8 +1399,8 @@ func (f *SSAFunc) formatSSAInst(blk *SSABlock, inst *SSAInst) string {
 			body = fmt.Sprintf("LOAD_INT_IMM %d", inst.ImmBx)
 		case OpLoadConst:
 			cStr := fmt.Sprintf("K[%d]", inst.ImmB)
-			if int(inst.ImmB) < len(f.Prog.Consts) {
-				cStr = fmt.Sprintf("K[%d](%s)", inst.ImmB, formatConstValue(f.Prog, f.Prog.Consts[inst.ImmB]))
+			if cv, ok := f.constAt(inst.ImmB); ok {
+				cStr = fmt.Sprintf("K[%d](%s)", inst.ImmB, formatConstValue(f.Prog, cv))
 			}
 			body = fmt.Sprintf("LOAD_CONST %s", cStr)
 		case OpLoadBool:
@@ -1371,6 +1492,7 @@ func (p *Program) DisassembleSSA() string {
 	for fnIdx := range p.Functions {
 		f := buildSSAFunc(p, fnIdx)
 		if f == nil {
+			_, _ = fmt.Fprintf(&sb, "ssa fn #%d %q  (skipped: exceeds SSA budget)\n", fnIdx, p.Functions[fnIdx].Name)
 			continue
 		}
 		f.inferTypesReadOnly()

@@ -1296,7 +1296,43 @@ func computeFuncLiveness(prog *Program, fnIdx int) []regBitset {
 		liveIn[rel] = newRegBitset(numWords)
 		liveOut[rel] = newRegBitset(numWords)
 		pc := fnStart + uint32(rel)
-		instReadsWrites(prog, proto, pc, prog.Code[pc], isTop,
+		inst := prog.Code[pc]
+		op := inst.Op()
+		// OpForIterNxt / OpForIterNxtKV only write B (and B+1) along the fallthrough
+		// edge, never along the exit jump edge; kill them edge-sensitively below.
+		if op == OpForIterNxt || op == OpForIterNxtKV {
+			continue
+		}
+		if op == OpCallFn {
+			// For backward liveness (must-kill set), OpCallFn only guarantees wiping
+			// [argBase, argBase+callee.MaxRegs); registers past that depend on dynamic regHigh.
+			argBase := inst.A()
+			var calleeMax uint32
+			if fnID := int(inst.B()); fnID < len(prog.Functions) {
+				calleeProto := &prog.Functions[fnID]
+				calleeMax = uint32(calleeProto.MaxRegs)
+				for i := 0; i < int(calleeProto.NumParams); i++ {
+					uses[rel].set(argBase + uint16(i))
+				}
+			}
+			rawC := inst.C()
+			aux := inst.Aux()
+			if !(rawC == NoReg && aux == MultiBufRetCount) {
+				rc := int(aux & 0x0f)
+				for i := 0; i < rc; i++ {
+					defs[rel].set(rawC + uint16(i))
+				}
+			}
+			wipeEnd := uint32(argBase) + calleeMax
+			if wipeEnd > uint32(proto.MaxRegs) {
+				wipeEnd = uint32(proto.MaxRegs)
+			}
+			for r := uint32(argBase); r < wipeEnd; r++ {
+				defs[rel].set(uint16(r))
+			}
+			continue
+		}
+		instReadsWrites(prog, proto, pc, inst, isTop,
 			func(r uint16) { uses[rel].set(r) },
 			func(w uint16) { defs[rel].set(w) },
 		)
@@ -1314,11 +1350,21 @@ func computeFuncLiveness(prog *Program, fnIdx int) []regBitset {
 			useW := uses[rel].words
 			defW := defs[rel].words
 
-			// Recompute liveOut = union(liveIn[succ]).
+			// Recompute liveOut = union(liveIn[succ]) (with edge-sensitive kill on OpForIterNxt* fallthrough).
 			for w := 0; w < numWords; w++ {
 				var newOut uint64
 				if !instIsUnconditionalTerminator(op) && rel+1 < fnLen {
-					newOut |= liveIn[rel+1].words[w]
+					fallW := liveIn[rel+1].words[w]
+					if op == OpForIterNxt || op == OpForIterNxtKV {
+						b := inst.B()
+						if int(b)>>6 == w {
+							fallW &^= uint64(1) << (b & 63)
+						}
+						if op == OpForIterNxtKV && int(b+1)>>6 == w {
+							fallW &^= uint64(1) << ((b + 1) & 63)
+						}
+					}
+					newOut |= fallW
 				}
 				if instHasJumpTarget(op) {
 					t := int(inst.C()) - int(fnStart)
