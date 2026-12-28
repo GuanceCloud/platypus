@@ -8,6 +8,7 @@
 package playground
 
 import (
+	"bytes"
 	"context"
 	"embed"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -99,10 +101,8 @@ func NewServer(opts Options) (*Server, error) {
 		return nil, fmt.Errorf("load embedded web assets: %w", err)
 	}
 
-	presets := opts.Presets
-	if presets == nil {
-		presets = DefaultPresets()
-	}
+	presets := clonePresets(opts.Presets)
+	opts.Presets = nil
 
 	s := &Server{
 		opts:    opts,
@@ -112,6 +112,20 @@ func NewServer(opts Options) (*Server, error) {
 	}
 	s.handler = s.buildHandler()
 	return s, nil
+}
+
+func clonePresets(src []Preset) []Preset {
+	if src == nil {
+		return DefaultPresets()
+	}
+	out := make([]Preset, len(src))
+	for i, p := range src {
+		if p.Input != nil {
+			p.Input = inspect.DeepCopyMap(p.Input)
+		}
+		out[i] = p
+	}
+	return out
 }
 
 // Addr returns the validated listen address configured on the server.
@@ -182,6 +196,53 @@ func (s *Server) buildHandler() http.Handler {
 	return s.withSafetyMiddleware(mux)
 }
 
+type bufferedResponseWriter struct {
+	header     http.Header
+	buf        bytes.Buffer
+	statusCode int
+	wroteHdr   bool
+}
+
+func newBufferedResponseWriter() *bufferedResponseWriter {
+	return &bufferedResponseWriter{header: make(http.Header)}
+}
+
+func (bw *bufferedResponseWriter) Header() http.Header {
+	return bw.header
+}
+
+func (bw *bufferedResponseWriter) WriteHeader(code int) {
+	if bw.wroteHdr {
+		return
+	}
+	bw.statusCode = code
+	bw.wroteHdr = true
+}
+
+func (bw *bufferedResponseWriter) Write(p []byte) (int, error) {
+	if !bw.wroteHdr {
+		bw.WriteHeader(http.StatusOK)
+	}
+	return bw.buf.Write(p)
+}
+
+func (bw *bufferedResponseWriter) flushTo(w http.ResponseWriter) {
+	dst := w.Header()
+	for k, vals := range bw.header {
+		cp := make([]string, len(vals))
+		copy(cp, vals)
+		dst[k] = cp
+	}
+	status := bw.statusCode
+	if !bw.wroteHdr {
+		status = http.StatusOK
+	}
+	w.WriteHeader(status)
+	if bw.buf.Len() > 0 {
+		_, _ = w.Write(bw.buf.Bytes())
+	}
+}
+
 func (s *Server) withSafetyMiddleware(next http.Handler) http.Handler {
 	const csp = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 
@@ -191,13 +252,20 @@ func (s *Server) withSafetyMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Security-Policy", csp)
 
+		bw := newBufferedResponseWriter()
+		panicked := true
 		defer func() {
 			if rec := recover(); rec != nil {
 				writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("internal playground error: %v", rec))
+				return
+			}
+			if !panicked {
+				bw.flushTo(w)
 			}
 		}()
 
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(bw, r)
+		panicked = false
 	})
 }
 
@@ -247,6 +315,25 @@ func (s *Server) handlePresets(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func decodeJSONObjectRequest(body []byte, dst any) error {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("expected JSON object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing JSON data")
+		}
+		return fmt.Errorf("unexpected trailing JSON data: %w", err)
+	}
+	return nil
+}
+
 func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -258,7 +345,7 @@ func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req inspect.CheckRequest
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := decodeJSONObjectRequest(body, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON request: %v", err))
 		return
 	}
@@ -277,13 +364,13 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req inspect.RunTraceRequest
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := decodeJSONObjectRequest(body, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON request: %v", err))
 		return
 	}
 	req.IncludeDisasm = true
 	req.IncludeSSA = true
-	res := s.engine.RunTrace(req)
+	res := s.engine.RunTraceContext(r.Context(), req)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -291,10 +378,17 @@ func readBoundedBody(r *http.Request, maxBytes int64) ([]byte, int, error) {
 	if r.Body == nil {
 		return nil, http.StatusBadRequest, errors.New("empty request body")
 	}
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
 	if r.ContentLength > maxBytes {
 		return nil, http.StatusRequestEntityTooLarge, fmt.Errorf("request body exceeds maximum allowed size of %d bytes", maxBytes)
 	}
-	lr := io.LimitReader(r.Body, maxBytes+1)
+	limit := maxBytes
+	if limit < math.MaxInt64 {
+		limit++
+	}
+	lr := io.LimitReader(r.Body, limit)
 	data, err := io.ReadAll(lr)
 	if err != nil {
 		return nil, http.StatusBadRequest, fmt.Errorf("read request body: %w", err)

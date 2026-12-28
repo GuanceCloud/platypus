@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
@@ -75,14 +76,30 @@ type EngineOptions struct {
 	DefaultMaxSteps int
 }
 
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
 // StdoutRecorder captures bounded sandboxed printf output without touching os.Stdout.
 type StdoutRecorder struct {
 	mu         sync.Mutex
 	lines      []string
 	totalBytes int
+	truncated  bool
 }
 
-// WriteLine appends one line if within safety bounds.
+// WriteLine appends one line if within safety bounds, truncating safely on UTF-8
+// rune boundaries and marking Truncated() when any output is dropped or clipped.
 func (s *StdoutRecorder) WriteLine(line string) {
 	if s == nil {
 		return
@@ -90,14 +107,29 @@ func (s *StdoutRecorder) WriteLine(line string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.lines) >= maxCapturedStdoutLines || s.totalBytes >= maxCapturedStdoutBytes {
+		s.truncated = true
 		return
 	}
 	rem := maxCapturedStdoutBytes - s.totalBytes
 	if len(line) > rem {
-		line = line[:rem]
+		s.truncated = true
+		line = truncateUTF8(line, rem)
+		if line == "" {
+			return
+		}
 	}
 	s.lines = append(s.lines, line)
 	s.totalBytes += len(line)
+}
+
+// Truncated reports whether any captured stdout line was dropped or truncated.
+func (s *StdoutRecorder) Truncated() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.truncated
 }
 
 // Lines returns a copy of captured lines.
@@ -117,8 +149,9 @@ func (s *StdoutRecorder) Lines() []string {
 
 // TriggerRecorder captures Arbiter trigger() calls safely during sandboxed runs.
 type TriggerRecorder struct {
-	mu      sync.Mutex
-	entries []map[string]any
+	mu        sync.Mutex
+	entries   []map[string]any
+	truncated bool
 }
 
 // Add appends one sanitized trigger entry up to maxCapturedTriggers.
@@ -129,9 +162,20 @@ func (t *TriggerRecorder) Add(entry map[string]any) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if len(t.entries) >= maxCapturedTriggers {
+		t.truncated = true
 		return
 	}
 	t.entries = append(t.entries, SanitizeJSONMap(entry))
+}
+
+// Truncated reports whether any trigger entry was dropped due to the capture cap.
+func (t *TriggerRecorder) Truncated() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.truncated
 }
 
 // Entries returns a copy of captured triggers.
@@ -198,6 +242,59 @@ func pipelineV1Effects(name string) vm.EffectFlags {
 	}
 }
 
+func staticKeyNameFromNode(node *ast.Node) (string, bool) {
+	if node == nil {
+		return "", false
+	}
+	switch node.NodeType {
+	case ast.TypeIdentifier:
+		return node.Identifier().Name, true
+	case ast.TypeAttrExpr:
+		return node.AttrExpr().String(), true
+	case ast.TypeStringLiteral:
+		return node.StringLiteral().Val, true
+	default:
+		return "", false
+	}
+}
+
+func recordPipelineV1OutputKeys(ctx *vm.CompileContext, name string, expr *ast.CallExpr) {
+	if ctx == nil || expr == nil {
+		return
+	}
+	recordArg := func(idx int) {
+		if idx < 0 || idx >= len(expr.Param) {
+			return
+		}
+		if k, ok := staticKeyNameFromNode(expr.Param[idx]); ok {
+			ctx.RecordOutputKey(k)
+		}
+	}
+	switch name {
+	case "add_key", "set_tag", "strfmt", "rename", "cast", "replace",
+		"trim", "uppercase", "lowercase", "url_decode", "datetime",
+		"cover", "nullif", "group_between", "group_in", "parse_duration",
+		"parse_int", "geoip", "user_agent", "cidr", "kv_split", "json_all":
+		recordArg(0)
+	case "json":
+		if len(expr.Param) >= 3 {
+			recordArg(2)
+		} else if len(expr.Param) >= 2 {
+			recordArg(1)
+		}
+	case "xml":
+		recordArg(2)
+	case "grok":
+		if expr.Grok != nil {
+			for _, capture := range expr.Grok.MatchNames() {
+				if capture != "" {
+					ctx.RecordOutputKey(capture)
+				}
+			}
+		}
+	}
+}
+
 func buildDefaultPipelineV1Registry() *vm.FunctionRegistry {
 	callMap, checkMap := DefaultPipelineV1LegacyMaps()
 	names := make([]string, 0, len(callMap))
@@ -208,7 +305,17 @@ func buildDefaultPipelineV1Registry() *vm.FunctionRegistry {
 
 	b := vm.NewRegistryBuilder()
 	for _, name := range names {
-		spec := vm.NewLegacyV1FunctionSpec(name, checkMap[name], callMap[name], pipelineV1Effects(name))
+		fnName := name
+		spec := vm.NewLegacyV1FunctionSpec(fnName, checkMap[fnName], callMap[fnName], pipelineV1Effects(fnName))
+		origCheck := spec.Check
+		spec.Check = func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
+			constData, err := origCheck(ctx, expr)
+			if err != nil {
+				return nil, err
+			}
+			recordPipelineV1OutputKeys(ctx, fnName, expr)
+			return constData, nil
+		}
 		b.MustRegister(&spec)
 	}
 	return b.Build()
@@ -285,7 +392,21 @@ func buildDefaultArbiterV2Registry() *vm.FunctionRegistry {
 			b.MustRegister(vm.PureLenBuiltinSpec())
 			continue
 		}
-		spec := vm.NewLegacyV2FnSpec(name, fns[name], arbiterV2Effects(name))
+		fnName := name
+		spec := vm.NewLegacyV2FnSpec(fnName, fns[fnName], arbiterV2Effects(fnName))
+		if fnName == "emit" && spec.Check != nil {
+			origCheck := spec.Check
+			spec.Check = func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
+				constData, err := origCheck(ctx, expr)
+				if err != nil {
+					return nil, err
+				}
+				if expr != nil && len(expr.Param) >= 1 && expr.Param[0] != nil && expr.Param[0].NodeType == ast.TypeStringLiteral {
+					ctx.RecordOutputKey(expr.Param[0].StringLiteral().Val)
+				}
+				return constData, nil
+			}
+		}
 		b.MustRegister(&spec)
 	}
 	return b.Build()
@@ -372,7 +493,7 @@ func defaultArbiterV2FnList() []*runtimev2.Fn {
 			if raw, ok := ctx.PValue(PrivateV2InputKey); ok {
 				if m, okM := raw.(map[string]any); okM {
 					if v, exists := m[key]; exists {
-						nv, dt := ast.DectDataType(SanitizeValue(v))
+						nv, dt := ast.DectDataType(DeepCopyValue(v))
 						ctx.Regs.ReturnAppend(runtimev2.V{V: nv, T: dt})
 						return nil
 					}
@@ -401,7 +522,7 @@ func defaultArbiterV2FnList() []*runtimev2.Fn {
 			}
 			if raw, ok := ctx.PValue(PrivateV2OutputKey); ok {
 				if outMap, okM := raw.(map[string]any); okM {
-					outMap[key] = SanitizeValue(val)
+					outMap[key] = DeepCopyValue(val)
 				}
 			}
 			return nil

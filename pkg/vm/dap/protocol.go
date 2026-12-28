@@ -217,6 +217,12 @@ type OutputEventBody struct {
 	Output   string `json:"output"`
 }
 
+// BreakpointEventBody is the body of a "breakpoint" event.
+type BreakpointEventBody struct {
+	Reason     string     `json:"reason"`
+	Breakpoint Breakpoint `json:"breakpoint"`
+}
+
 func readBoundedLine(br *bufio.Reader, maxLen int) (string, error) {
 	var buf []byte
 	for {
@@ -268,6 +274,12 @@ func ReadMessage(br *bufio.Reader) ([]byte, error) {
 			if convErr != nil || n < 0 || n > maxDAPMessageBytes {
 				return nil, fmt.Errorf("invalid Content-Length header: %q", val)
 			}
+			if contentLen >= 0 {
+				if contentLen != n {
+					return nil, fmt.Errorf("conflicting duplicate Content-Length headers: %d vs %d", contentLen, n)
+				}
+				return nil, fmt.Errorf("duplicate Content-Length header: %d", n)
+			}
 			contentLen = n
 		}
 	}
@@ -275,8 +287,13 @@ func ReadMessage(br *bufio.Reader) ([]byte, error) {
 		return nil, errors.New("missing Content-Length header")
 	}
 	body := make([]byte, contentLen)
-	if _, err := io.ReadFull(br, body); err != nil {
-		return nil, err
+	if contentLen > 0 {
+		if _, err := io.ReadFull(br, body); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
 	}
 	return body, nil
 }

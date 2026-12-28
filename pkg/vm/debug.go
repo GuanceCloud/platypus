@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"reflect"
 	"sort"
@@ -151,14 +152,25 @@ type DebugValue struct {
 	Raw   any    `json:"raw,omitempty"`
 }
 
+// BreakpointConditionError describes a compile or runtime error encountered
+// while evaluating a conditional breakpoint expression.
+type BreakpointConditionError struct {
+	BreakpointID int    `json:"breakpoint_id"`
+	Script       string `json:"script"`
+	Line         int    `json:"line"`
+	Condition    string `json:"condition"`
+	Error        string `json:"error"`
+}
+
 // DebugOptions configures a DebugController session.
 type DebugOptions struct {
-	Context       context.Context
-	StopOnEntry   bool
-	StopOnError   bool
-	EvalFuel      int64             // <= 0 defaults to 1000
-	MaxValueBytes int               // <= 0 defaults to 4096
-	EvalRegistry  *FunctionRegistry // optional registry of pure builtins available in watch/condition expressions
+	Context          context.Context
+	StopOnEntry      bool
+	StopOnError      bool
+	EvalFuel         int64                          // <= 0 defaults to 1000
+	MaxValueBytes    int                            // <= 0 defaults to 4096
+	EvalRegistry     *FunctionRegistry              // optional registry of pure builtins available in watch/condition expressions
+	OnConditionError func(BreakpointConditionError) // optional callback invoked when evaluating a breakpoint condition fails
 }
 
 // InputKeyLister is an optional interface that runtime.Input implementations may
@@ -210,6 +222,13 @@ func DecodeJSONMap(data []byte) (map[string]any, error) {
 	if obj == nil {
 		return nil, errors.New("expected JSON object")
 	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return nil, errors.New("unexpected trailing JSON data")
+		}
+		return nil, fmt.Errorf("unexpected trailing JSON data: %w", err)
+	}
 	return normalizeJSONMap(obj), nil
 }
 
@@ -244,12 +263,17 @@ func normalizeJSONValue(v any) any {
 	}
 }
 
+type condProgKey struct {
+	prog      *Program
+	localsKey string
+}
+
 type bpEntry struct {
 	bp            Breakpoint
 	condAST       ast.Stmts
 	condParsed    bool
 	condErr       error
-	condProgCache map[*Program]*Program // cached compiled condition per host Program
+	condProgCache map[condProgKey]*Program // cached compiled condition per host Program and active local set
 }
 
 type inspectReq struct {
@@ -260,19 +284,21 @@ type inspectReq struct {
 // DebugController manages breakpoints, stepping, pause/resume channels, and
 // thread-safe read-only state inspection for VM.ExecuteDebug.
 type DebugController struct {
-	mu            sync.Mutex
-	ctx           context.Context
-	stopOnEntry   bool
-	stopOnError   bool
-	evalFuel      int64
-	maxValueBytes int
-	evalRegistry  *FunctionRegistry
+	mu               sync.Mutex
+	ctx              context.Context
+	stopOnEntry      bool
+	stopOnError      bool
+	evalFuel         int64
+	maxValueBytes    int
+	evalRegistry     *FunctionRegistry
+	onConditionError func(BreakpointConditionError)
 
 	nextBPID int
 	bps      map[int]*bpEntry
 	bpOrder  []int
 
 	eventsCh   chan StopEvent
+	condErrsCh chan BreakpointConditionError
 	inspectCh  chan inspectReq
 	resumeCh   chan StepAction
 	stopCh     chan struct{}
@@ -316,20 +342,22 @@ func NewDebugController(opts DebugOptions) *DebugController {
 		maxBytes = defaultDebugMaxValueBytes
 	}
 	return &DebugController{
-		ctx:           opts.Context,
-		stopOnEntry:   opts.StopOnEntry,
-		stopOnError:   opts.StopOnError,
-		evalFuel:      evalFuel,
-		maxValueBytes: maxBytes,
-		evalRegistry:  opts.EvalRegistry,
-		bps:           make(map[int]*bpEntry),
-		eventsCh:      make(chan StopEvent),
-		inspectCh:     make(chan inspectReq),
-		resumeCh:      make(chan StepAction),
-		stopCh:        make(chan struct{}),
-		closeCh:       make(chan struct{}),
-		execDoneCh:    make(chan struct{}),
-		stepMode:      StepContinue,
+		ctx:              opts.Context,
+		stopOnEntry:      opts.StopOnEntry,
+		stopOnError:      opts.StopOnError,
+		evalFuel:         evalFuel,
+		maxValueBytes:    maxBytes,
+		evalRegistry:     opts.EvalRegistry,
+		onConditionError: opts.OnConditionError,
+		bps:              make(map[int]*bpEntry),
+		eventsCh:         make(chan StopEvent),
+		condErrsCh:       make(chan BreakpointConditionError, 64),
+		inspectCh:        make(chan inspectReq),
+		resumeCh:         make(chan StepAction),
+		stopCh:           make(chan struct{}),
+		closeCh:          make(chan struct{}),
+		execDoneCh:       make(chan struct{}),
+		stepMode:         StepContinue,
 	}
 }
 
@@ -439,6 +467,12 @@ func (d *DebugController) Breakpoints() []Breakpoint {
 // Events returns the channel receiving StopEvent notifications whenever the VM pauses.
 func (d *DebugController) Events() <-chan StopEvent {
 	return d.eventsCh
+}
+
+// ConditionErrors returns a buffered channel receiving diagnostic events whenever
+// evaluating a conditional breakpoint expression fails.
+func (d *DebugController) ConditionErrors() <-chan BreakpointConditionError {
+	return d.condErrsCh
 }
 
 func (d *DebugController) doneChan() <-chan struct{} {
@@ -683,6 +717,22 @@ func isJumpOpcode(op OpCode) bool {
 	return instHasJumpTarget(op)
 }
 
+func needsDebugInstrumentation(prog *Program, seen map[*Program]bool) bool {
+	if prog == nil || seen[prog] {
+		return false
+	}
+	seen[prog] = true
+	if !prog.HasDebugHooks() && !isTrivialProgram(prog) {
+		return true
+	}
+	for _, ref := range prog.Refs {
+		if needsDebugInstrumentation(ref, seen) {
+			return true
+		}
+	}
+	return false
+}
+
 // InstrumentForDebug clones prog (and recursively any linked Refs) and injects
 // OpDebugHook instructions at source line transitions, function entries/returns,
 // and builtin call sites while remapping all jump targets and debug metadata.
@@ -691,6 +741,9 @@ func isJumpOpcode(op OpCode) bool {
 func InstrumentForDebug(prog *Program) (*Program, error) {
 	if prog == nil {
 		return nil, nil
+	}
+	if !needsDebugInstrumentation(prog, make(map[*Program]bool)) {
+		return prog, nil
 	}
 	return instrumentForDebugRec(prog, make(map[*Program]*Program))
 }
@@ -704,29 +757,23 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 	}
 
 	if prog.HasDebugHooks() || isTrivialProgram(prog) {
-		// Check whether any linked ref still needs instrumentation.
-		anyChildChanged := false
-		var newRefs []*Program
+		if !needsDebugInstrumentation(prog, make(map[*Program]bool)) {
+			visited[prog] = prog
+			return prog, nil
+		}
+		cp := *prog
+		// Register cp in visited BEFORE recursing into Refs so cyclic Refs never recurse infinitely.
+		visited[prog] = &cp
 		if len(prog.Refs) > 0 {
-			newRefs = make([]*Program, len(prog.Refs))
+			cp.Refs = make([]*Program, len(prog.Refs))
 			for i, ref := range prog.Refs {
 				instRef, err := instrumentForDebugRec(ref, visited)
 				if err != nil {
 					return nil, err
 				}
-				newRefs[i] = instRef
-				if instRef != ref {
-					anyChildChanged = true
-				}
+				cp.Refs[i] = instRef
 			}
 		}
-		if !anyChildChanged {
-			visited[prog] = prog
-			return prog, nil
-		}
-		cp := *prog
-		cp.Refs = newRefs
-		visited[prog] = &cp
 		return &cp, nil
 	}
 
@@ -743,7 +790,11 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 
 	fnStartByPC := make(map[uint32]uint16, len(prog.Functions))
 	for i := range prog.Functions {
-		fnStartByPC[prog.Functions[i].StartPC] = uint16(i)
+		startPC := prog.Functions[i].StartPC
+		if uint64(startPC) > uint64(origLen) {
+			return nil, fmt.Errorf("invalid function %d StartPC %d (code length %d)", i, startPC, origLen)
+		}
+		fnStartByPC[startPC] = uint16(i)
 	}
 
 	newCode := make([]Inst, 0, origLen*2)
@@ -838,7 +889,7 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 		if oldPC == origFnStart {
 			return newFnStart
 		}
-		if int(oldPC) < len(pcMap) {
+		if uint64(oldPC) < uint64(len(pcMap)) {
 			return pcMap[oldPC]
 		}
 		return uint32(len(newCode))
@@ -850,6 +901,9 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 		origStart := fn.StartPC
 		newStart, ok := fnEntryPC[uint16(i)]
 		if !ok {
+			if uint64(origStart) >= uint64(len(pcMap)) {
+				return nil, fmt.Errorf("invalid function %d StartPC %d (code length %d)", i, origStart, origLen)
+			}
 			newStart = pcMap[origStart]
 		}
 		fn.StartPC = newStart
@@ -857,7 +911,7 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 			locals := make([]LocalVarDesc, len(fn.Locals))
 			for j, lv := range fn.Locals {
 				lv.StartPC = remapPC(lv.StartPC, origStart, newStart)
-				if int(lv.EndPC) < len(pcMap) {
+				if uint64(lv.EndPC) < uint64(len(pcMap)) {
 					lv.EndPC = pcMap[lv.EndPC]
 				} else {
 					lv.EndPC = uint32(len(newCode))
@@ -870,7 +924,7 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 			scopes := make([]ScopeRange, len(fn.Scopes))
 			for j, sc := range fn.Scopes {
 				sc.StartPC = remapPC(sc.StartPC, origStart, newStart)
-				if int(sc.EndPC) < len(pcMap) {
+				if uint64(sc.EndPC) < uint64(len(pcMap)) {
 					sc.EndPC = pcMap[sc.EndPC]
 				} else {
 					sc.EndPC = uint32(len(newCode))
@@ -931,15 +985,6 @@ func (v *VM) ExecuteDebug(prog *Program, opts ExecOptions, dbg *DebugController)
 	if dbg == nil {
 		return v.Execute(prog, opts)
 	}
-	if prog == nil || isTrivialProgram(prog) {
-		dbg.markExecDone(nil)
-		return nil
-	}
-	if !prog.HasDebugHooks() {
-		dbg.markExecDone(ErrProgramNotDebug)
-		return ErrProgramNotDebug
-	}
-
 	if err := dbg.beginRun(); err != nil {
 		return err
 	}
@@ -950,6 +995,24 @@ func (v *VM) ExecuteDebug(prog *Program, opts ExecOptions, dbg *DebugController)
 		v.debugErrHook = nil
 		dbg.markExecDone(execErr)
 	}()
+
+	if prog == nil || len(prog.Code) == 0 {
+		if v.dirty || v.hasColdState || v.prog != nil {
+			v.Reset()
+		}
+		return nil
+	}
+	if isTrivialProgram(prog) {
+		if v.dirty || v.hasColdState || v.prog != nil {
+			v.Reset()
+		}
+		execErr = v.executeOpts(prog, &opts)
+		return execErr
+	}
+	if !prog.HasDebugHooks() {
+		execErr = ErrProgramNotDebug
+		return execErr
+	}
 
 	if v.dirty {
 		v.Reset()
@@ -1163,15 +1226,39 @@ func (d *DebugController) matchBreakpoint(v *VM, script string, line int, curPC 
 		if strings.TrimSpace(entry.bp.Condition) == "" {
 			return entry.bp.ID, true
 		}
-		if d.evalBreakpointCondition(v, entry) {
+		if d.evalBreakpointCondition(v, entry, script, line) {
 			return entry.bp.ID, true
 		}
 	}
 	return 0, false
 }
 
-func (d *DebugController) evalBreakpointCondition(v *VM, entry *bpEntry) bool {
-	if entry.condErr != nil || !entry.condParsed {
+func (d *DebugController) emitConditionError(entry *bpEntry, script string, line int, err error) {
+	if err == nil {
+		return
+	}
+	ce := BreakpointConditionError{
+		BreakpointID: entry.bp.ID,
+		Script:       script,
+		Line:         line,
+		Condition:    entry.bp.Condition,
+		Error:        err.Error(),
+	}
+	select {
+	case d.condErrsCh <- ce:
+	default:
+	}
+	if d.onConditionError != nil {
+		d.onConditionError(ce)
+	}
+}
+
+func (d *DebugController) evalBreakpointCondition(v *VM, entry *bpEntry, script string, line int) bool {
+	if entry.condErr != nil {
+		d.emitConditionError(entry, script, line, entry.condErr)
+		return false
+	}
+	if !entry.condParsed {
 		return false
 	}
 	vmIdx := len(v.frames) - 1
@@ -1181,6 +1268,7 @@ func (d *DebugController) evalBreakpointCondition(v *VM, entry *bpEntry) bool {
 	curPC := v.frames[vmIdx].PC
 	_, truthy, err := evalParsedDebugExpr(v, v.prog, vmIdx, curPC, entry.condAST, entry, d.evalRegistry, d.evalFuel, d.maxValueBytes)
 	if err != nil {
+		d.emitConditionError(entry, script, line, err)
 		return false
 	}
 	return truthy
@@ -1253,29 +1341,13 @@ func (d *DebugController) pause(v *VM, ev StopEvent) (StepAction, error) {
 		defer sigTicker.Stop()
 	}
 
-	// Deliver stop event to caller without risking deadlock on Stop/Close/ctx/Signal.
-deliverLoop:
+	// Deliver stop event and serve inspect/resume concurrently in a single select
+	// so callers that inspect or resume before draining Events() never deadlock.
+	evCh := d.eventsCh
 	for {
 		select {
-		case d.eventsCh <- ev:
-			break deliverLoop
-		case <-d.stopCh:
-			return StepStop, ErrDebugStopped
-		case <-d.closeCh:
-			return StepStop, ErrDebugStopped
-		case <-ctxDone:
-			return StepStop, d.ctx.Err()
-		case <-sigC:
-			if v.signalTriggered() {
-				v.exited = true
-				return StepContinue, nil
-			}
-		}
-	}
-
-	// Serve read-only inspections until caller resumes or terminates.
-	for {
-		select {
+		case evCh <- ev:
+			evCh = nil
 		case req := <-d.inspectCh:
 			req.fn(v)
 			close(req.done)
@@ -1637,7 +1709,329 @@ func dtypeName(dt ast.DType, raw any) string {
 
 // --- Bounded, read-only expression evaluation (breakpoint conditions & watch) ---
 
-const debugEvalResultVar = "__dbg_eval_res"
+const (
+	debugEvalResultVar   = "__dbg_eval_res"
+	debugEvalLoadLocalFn = "__dbg_eval_local"
+	debugEvalLocalsKey   = "__dbg_eval_locals_ctx"
+)
+
+type debugEvalLocalsCtx struct {
+	srcStore *ObjectStore
+	vals     map[string]Value
+}
+
+func debugLocalLoaderSpec() *FunctionSpec {
+	return &FunctionSpec{
+		Name:            debugEvalLoadLocalFn,
+		MinArgs:         1,
+		MaxArgs:         1,
+		Effects:         EffectPure,
+		NoLocalMutation: true,
+		Invoke: func(v *VM, site *CallSite, args []Value, dst []Value) (int, error) {
+			if args[0].Kind != KindString {
+				return 0, fmt.Errorf("%s expects string key", debugEvalLoadLocalFn)
+			}
+			rawCtx, ok := v.Private(debugEvalLocalsKey)
+			if !ok {
+				return 0, errors.New("missing debug locals context")
+			}
+			lctx, ok := rawCtx.(*debugEvalLocalsCtx)
+			if !ok || lctx == nil {
+				return 0, errors.New("invalid debug locals context")
+			}
+			lv, exists := lctx.vals[args[0].Str]
+			if !exists {
+				return 0, fmt.Errorf("undefined variable: %s", args[0].Str)
+			}
+			cloned, err := cloneValueBetweenStores(lctx.srcStore, &v.Objects, lv, 0, nil)
+			if err != nil {
+				return 0, err
+			}
+			if len(dst) > 0 {
+				dst[0] = cloned
+			}
+			return 1, nil
+		},
+	}
+}
+
+func collectReferencedIdents(stmts ast.Stmts) map[string]struct{} {
+	out := make(map[string]struct{}, 8)
+	var walk func(n *ast.Node)
+	walk = func(n *ast.Node) {
+		if n == nil {
+			return
+		}
+		switch n.NodeType {
+		case ast.TypeIdentifier:
+			out[n.Identifier().Name] = struct{}{}
+		case ast.TypeAssignmentExpr:
+			ae := n.AssignmentExpr()
+			for _, l := range ae.LHS {
+				walk(l)
+			}
+			for _, r := range ae.RHS {
+				walk(r)
+			}
+		case ast.TypeUnaryExpr:
+			walk(n.UnaryExpr().RHS)
+		case ast.TypeArithmeticExpr:
+			ae := n.ArithmeticExpr()
+			walk(ae.LHS)
+			walk(ae.RHS)
+		case ast.TypeConditionalExpr:
+			ce := n.ConditionalExpr()
+			walk(ce.LHS)
+			walk(ce.RHS)
+		case ast.TypeInExpr:
+			ie := n.InExpr()
+			walk(ie.LHS)
+			walk(ie.RHS)
+		case ast.TypeNullCoalesceExpr:
+			nc := n.NullCoalesceExpr()
+			walk(nc.LHS)
+			walk(nc.RHS)
+		case ast.TypeParenExpr:
+			walk(n.ParenExpr().Param)
+		case ast.TypeListLiteral:
+			for _, elem := range n.ListLiteral().List {
+				walk(elem)
+			}
+		case ast.TypeMapLiteral:
+			for _, kv := range n.MapLiteral().KeyValeList {
+				walk(kv[0])
+				walk(kv[1])
+			}
+		case ast.TypeIndexExpr:
+			ie := n.IndexExpr()
+			if ie.Obj != nil {
+				out[ie.Obj.Name] = struct{}{}
+			}
+			for _, idx := range ie.Index {
+				walk(idx)
+			}
+		case ast.TypeAttrExpr:
+			ae := n.AttrExpr()
+			walk(ae.Obj)
+			walk(ae.Attr)
+		case ast.TypeSubscriptExpr:
+			se := n.SubscriptExpr()
+			walk(se.Obj)
+			walk(se.Index)
+		case ast.TypeSliceExpr:
+			sl := n.SliceExpr()
+			walk(sl.Obj)
+			walk(sl.Start)
+			walk(sl.End)
+			walk(sl.Step)
+		case ast.TypeCallExpr:
+			for _, arg := range n.CallExpr().Param {
+				walk(arg)
+			}
+		case ast.TypeQualifiedCallExpr:
+			for _, arg := range n.QualifiedCallExpr().Param {
+				walk(arg)
+			}
+		}
+	}
+	for _, st := range stmts {
+		if st != nil && st.NodeType == ast.TypeAssignmentExpr {
+			for _, r := range st.AssignmentExpr().RHS {
+				walk(r)
+			}
+			continue
+		}
+		walk(st)
+	}
+	return out
+}
+
+func buildArbiterEvalStmts(stmts ast.Stmts, activeNames []string) ast.Stmts {
+	wrapped := make(ast.Stmts, 0, len(activeNames)+len(stmts))
+	for _, name := range activeNames {
+		lhs := ast.WrapIdentifier(&ast.Identifier{Name: name})
+		rhs := ast.WrapCallExpr(&ast.CallExpr{
+			Name:  debugEvalLoadLocalFn,
+			Param: []*ast.Node{ast.WrapStringLiteral(&ast.StringLiteral{Val: name})},
+		})
+		wrapped = append(wrapped, ast.WrapAssignmentStmt(&ast.AssignmentExpr{
+			LHS: []*ast.Node{lhs},
+			RHS: []*ast.Node{rhs},
+			Op:  ast.EQ,
+		}))
+	}
+	wrapped = append(wrapped, stmts...)
+	return wrapped
+}
+
+func cloneValueBetweenStores(src, dst *ObjectStore, val Value, depth int, seen map[objKey]Value) (Value, error) {
+	switch val.Kind {
+	case KindNil, KindUnbound, KindVoid, KindBool, KindInt, KindFloat, KindString:
+		return val, nil
+	case KindExternal:
+		if src == nil || dst == nil {
+			return NilValue(), nil
+		}
+		ext, _ := src.GetExternal(val.Ref)
+		return ExternalRefValue(dst.AllocExternal(ext)), nil
+	case KindList:
+		if src == nil || dst == nil {
+			return NilValue(), nil
+		}
+		key := objKey{kind: KindList, ref: val.Ref, flags: val.Flags}
+		if seen != nil {
+			if existing, ok := seen[key]; ok {
+				return existing, nil
+			}
+		}
+		if depth >= maxContainerDepth {
+			return NilValue(), fmt.Errorf("watch value exceeds maximum nesting depth (%d)", maxContainerDepth)
+		}
+		n, ok := src.ListLen(val)
+		if !ok {
+			return NilValue(), nil
+		}
+		ref, list := dst.allocListArena(n)
+		rv := ListRefValue(ref)
+		if seen == nil {
+			seen = make(map[objKey]Value, 4)
+		}
+		seen[key] = rv
+		for i := 0; i < n; i++ {
+			elem, _ := src.ListGet(val, i)
+			ce, err := cloneValueBetweenStores(src, dst, elem, depth+1, seen)
+			if err != nil {
+				return NilValue(), err
+			}
+			list[i] = ce
+		}
+		return rv, nil
+	case KindMap:
+		if src == nil || dst == nil {
+			return NilValue(), nil
+		}
+		key := objKey{kind: KindMap, ref: val.Ref, flags: val.Flags}
+		if seen != nil {
+			if existing, ok := seen[key]; ok {
+				return existing, nil
+			}
+		}
+		if depth >= maxContainerDepth {
+			return NilValue(), fmt.Errorf("watch value exceeds maximum nesting depth (%d)", maxContainerDepth)
+		}
+		n, ok := src.MapLen(val.Ref)
+		if !ok {
+			return NilValue(), nil
+		}
+		ref, m := dst.AllocMap(n)
+		rv := MapRefValue(ref)
+		if seen == nil {
+			seen = make(map[objKey]Value, 4)
+		}
+		seen[key] = rv
+		keys := make([]string, 0, n)
+		keys, _ = src.appendMapKeys(val.Ref, keys)
+		for _, k := range keys {
+			ev, _ := src.MapGet(val.Ref, k)
+			ce, err := cloneValueBetweenStores(src, dst, ev, depth+1, seen)
+			if err != nil {
+				return NilValue(), err
+			}
+			m[k] = ce
+		}
+		return rv, nil
+	default:
+		return val, nil
+	}
+}
+
+func toGoValueChecked(store *ObjectStore, val Value, depth int, seen map[objKey]any) (any, ast.DType, error) {
+	switch val.Kind {
+	case KindNil, KindUnbound, KindVoid:
+		return nil, ast.Nil, nil
+	case KindBool:
+		return val.Bool(), ast.Bool, nil
+	case KindInt:
+		return val.Int(), ast.Int, nil
+	case KindFloat:
+		return val.Float(), ast.Float, nil
+	case KindString:
+		return val.Str, ast.String, nil
+	case KindExternal:
+		if store == nil {
+			return nil, ast.Nil, nil
+		}
+		ext, _ := store.GetExternal(val.Ref)
+		gv, dt := ast.DectDataType(ext)
+		return gv, dt, nil
+	case KindList:
+		if store == nil {
+			return []any{}, ast.List, nil
+		}
+		key := objKey{kind: KindList, ref: val.Ref, flags: val.Flags}
+		if seen != nil {
+			if existing, ok := seen[key]; ok {
+				return existing, ast.List, nil
+			}
+		}
+		if depth >= maxContainerDepth {
+			return nil, ast.Nil, fmt.Errorf("watch value exceeds maximum nesting depth (%d)", maxContainerDepth)
+		}
+		n, ok := store.ListLen(val)
+		if !ok {
+			return []any{}, ast.List, nil
+		}
+		out := make([]any, n)
+		if seen == nil {
+			seen = make(map[objKey]any, 4)
+		}
+		seen[key] = out
+		for i := 0; i < n; i++ {
+			elem, _ := store.ListGet(val, i)
+			ge, _, err := toGoValueChecked(store, elem, depth+1, seen)
+			if err != nil {
+				return nil, ast.Nil, err
+			}
+			out[i] = ge
+		}
+		return out, ast.List, nil
+	case KindMap:
+		if store == nil {
+			return map[string]any{}, ast.Map, nil
+		}
+		key := objKey{kind: KindMap, ref: val.Ref, flags: val.Flags}
+		if seen != nil {
+			if existing, ok := seen[key]; ok {
+				return existing, ast.Map, nil
+			}
+		}
+		if depth >= maxContainerDepth {
+			return nil, ast.Nil, fmt.Errorf("watch value exceeds maximum nesting depth (%d)", maxContainerDepth)
+		}
+		n, ok := store.MapLen(val.Ref)
+		if !ok {
+			return map[string]any{}, ast.Map, nil
+		}
+		out := make(map[string]any, n)
+		if seen == nil {
+			seen = make(map[objKey]any, 4)
+		}
+		seen[key] = out
+		keys := make([]string, 0, n)
+		keys, _ = store.appendMapKeys(val.Ref, keys)
+		for _, k := range keys {
+			ev, _ := store.MapGet(val.Ref, k)
+			ge, _, err := toGoValueChecked(store, ev, depth+1, seen)
+			if err != nil {
+				return nil, ast.Nil, err
+			}
+			out[k] = ge
+		}
+		return out, ast.Map, nil
+	default:
+		return nil, ast.Nil, nil
+	}
+}
 
 func parseDebugExpr(expr string) (ast.Stmts, error) {
 	trimmed := strings.TrimSpace(expr)
@@ -1663,7 +2057,7 @@ func parseDebugExpr(expr string) (ast.Stmts, error) {
 	return res.Stmts, nil
 }
 
-func buildPureEvalRegistry(hostProg *Program, extra *FunctionRegistry) *FunctionRegistry {
+func buildPureEvalRegistry(hostProg *Program, extra *FunctionRegistry, includeLocalLoader bool) *FunctionRegistry {
 	b := NewRegistryBuilder()
 	seen := make(map[string]struct{})
 	addSpec := func(sp *FunctionSpec) {
@@ -1706,6 +2100,9 @@ func buildPureEvalRegistry(hostProg *Program, extra *FunctionRegistry) *Function
 	if _, hasLen := seen["len"]; !hasLen {
 		_ = b.Register(PureLenBuiltinSpec())
 	}
+	if includeLocalLoader {
+		_ = b.Register(debugLocalLoaderSpec())
+	}
 	return b.Build()
 }
 
@@ -1739,14 +2136,21 @@ func PureLenBuiltinSpec() *FunctionSpec {
 	}
 }
 
-func compileDebugExprProgram(stmts ast.Stmts, hostProg *Program, extra *FunctionRegistry) (*Program, error) {
-	reg := buildPureEvalRegistry(hostProg, extra)
+func compileDebugExprProgram(stmts ast.Stmts, hostProg *Program, extra *FunctionRegistry, activeNames []string) (*Program, error) {
+	profile := ProfilePipelineV1
 	compatFloatEq := false
 	if hostProg != nil {
+		profile = hostProg.Profile
 		compatFloatEq = hostProg.CompatFloatIntEq
 	}
-	subProg, err := CompileAST("<debug-expr>", stmts, CompileOptions{
-		Profile:          ProfilePipelineV1,
+	isArbiter := profile == ProfileArbiterV2
+	reg := buildPureEvalRegistry(hostProg, extra, isArbiter)
+	compileStmts := stmts
+	if isArbiter && len(activeNames) > 0 {
+		compileStmts = buildArbiterEvalStmts(stmts, activeNames)
+	}
+	subProg, err := CompileAST("<debug-expr>", compileStmts, CompileOptions{
+		Profile:          profile,
 		Registry:         reg,
 		CompatFloatIntEq: compatFloatEq,
 		LanguageABI:      parser.LanguageABIWave1,
@@ -1767,38 +2171,55 @@ func compileDebugExprProgram(stmts ast.Stmts, hostProg *Program, extra *Function
 }
 
 type readOnlyEvalInput struct {
-	locals   map[string]any
-	localDT  map[string]ast.DType
-	parentVM *VM
-	rootProg *Program
-	maxBytes int
+	rawLocals map[string]Value
+	parentVM  *VM
+	rootProg  *Program
+	cloneErr  error
 }
 
 func (r *readOnlyEvalInput) Get(key string) (any, ast.DType, error) {
-	if val, ok := r.locals[key]; ok {
-		return cloneGoValueBounded(val, 0, nil), r.localDT[key], nil
+	if lv, ok := r.rawLocals[key]; ok {
+		var store *ObjectStore
+		if r.parentVM != nil {
+			store = &r.parentVM.Objects
+		}
+		gv, dt, err := toGoValueChecked(store, lv, 0, nil)
+		if err != nil {
+			r.cloneErr = err
+			return nil, ast.Nil, err
+		}
+		return gv, dt, nil
 	}
 	if r.parentVM != nil {
 		if r.parentVM.slotInput != nil && r.rootProg != nil {
 			if slot, ok := r.rootProg.KeyIndex(key); ok {
 				if sv, found := r.parentVM.slotInput.GetSlot(slot); found {
-					gv, dt := r.parentVM.Objects.ToAny(sv)
-					return cloneGoValueBounded(gv, 0, nil), dt, nil
+					gv, dt, err := toGoValueChecked(&r.parentVM.Objects, sv, 0, nil)
+					if err != nil {
+						r.cloneErr = err
+						return nil, ast.Nil, err
+					}
+					return gv, dt, nil
 				}
 			}
 		}
 		if r.parentVM.input != nil {
 			if gv, dt, err := r.parentVM.input.Get(key); err == nil {
-				return cloneGoValueBounded(gv, 0, nil), dt, nil
+				cp, cloneErr := cloneGoValueChecked(gv, 0, nil)
+				if cloneErr != nil {
+					r.cloneErr = cloneErr
+					return nil, ast.Nil, cloneErr
+				}
+				return cp, dt, nil
 			}
 		}
 	}
 	return nil, ast.Nil, errEmptyInputNotFound
 }
 
-func cloneGoValueBounded(val any, depth int, seen map[fromAnyKey]any) any {
-	if val == nil || depth >= defaultSafeValueMaxDepth {
-		return nil
+func cloneGoValueChecked(val any, depth int, seen map[fromAnyKey]any) (any, error) {
+	if val == nil {
+		return nil, nil
 	}
 	switch x := val.(type) {
 	case map[string]any:
@@ -1807,9 +2228,12 @@ func cloneGoValueBounded(val any, depth int, seen map[fromAnyKey]any) any {
 			key = fromAnyKey{ptr: ptr, isMap: true}
 			if seen != nil {
 				if prev, ok := seen[key]; ok {
-					return prev
+					return prev, nil
 				}
 			}
+		}
+		if depth >= maxContainerDepth {
+			return nil, fmt.Errorf("watch value exceeds maximum nesting depth (%d)", maxContainerDepth)
 		}
 		cp := make(map[string]any, len(x))
 		if key.ptr != 0 {
@@ -1819,9 +2243,13 @@ func cloneGoValueBounded(val any, depth int, seen map[fromAnyKey]any) any {
 			seen[key] = cp
 		}
 		for k, elem := range x {
-			cp[k] = cloneGoValueBounded(elem, depth+1, seen)
+			ce, err := cloneGoValueChecked(elem, depth+1, seen)
+			if err != nil {
+				return nil, err
+			}
+			cp[k] = ce
 		}
-		return cp
+		return cp, nil
 	case []any:
 		var key fromAnyKey
 		if len(x) > 0 {
@@ -1829,10 +2257,13 @@ func cloneGoValueBounded(val any, depth int, seen map[fromAnyKey]any) any {
 				key = fromAnyKey{ptr: ptr, length: len(x)}
 				if seen != nil {
 					if prev, ok := seen[key]; ok {
-						return prev
+						return prev, nil
 					}
 				}
 			}
+		}
+		if depth >= maxContainerDepth {
+			return nil, fmt.Errorf("watch value exceeds maximum nesting depth (%d)", maxContainerDepth)
 		}
 		cp := make([]any, len(x))
 		if key.ptr != 0 {
@@ -1842,11 +2273,15 @@ func cloneGoValueBounded(val any, depth int, seen map[fromAnyKey]any) any {
 			seen[key] = cp
 		}
 		for i, elem := range x {
-			cp[i] = cloneGoValueBounded(elem, depth+1, seen)
+			ce, err := cloneGoValueChecked(elem, depth+1, seen)
+			if err != nil {
+				return nil, err
+			}
+			cp[i] = ce
 		}
-		return cp
+		return cp, nil
 	default:
-		return val
+		return val, nil
 	}
 }
 
@@ -1861,44 +2296,48 @@ func evalParsedDebugExpr(
 	fuel int64,
 	maxBytes int,
 ) (DebugValue, bool, error) {
+	rawLocals := collectFrameLocals(v, prog, vmIdx, curPC)
+
+	isArbiter := prog != nil && prog.Profile == ProfileArbiterV2
+	var activeNames []string
+	var localsKey string
+	if isArbiter && len(rawLocals) > 0 {
+		refIdents := collectReferencedIdents(stmts)
+		activeNames = make([]string, 0, len(refIdents))
+		for name := range refIdents {
+			if name == debugEvalResultVar {
+				continue
+			}
+			if _, ok := rawLocals[name]; ok {
+				activeNames = append(activeNames, name)
+			}
+		}
+		sort.Strings(activeNames)
+		localsKey = strings.Join(activeNames, "\x00")
+	}
+
+	cacheKey := condProgKey{prog: prog, localsKey: localsKey}
 	var subProg *Program
 	if cacheEntry != nil && cacheEntry.condProgCache != nil {
-		subProg = cacheEntry.condProgCache[prog]
+		subProg = cacheEntry.condProgCache[cacheKey]
 	}
 	if subProg == nil {
 		var err error
-		subProg, err = compileDebugExprProgram(stmts, prog, extraReg)
+		subProg, err = compileDebugExprProgram(stmts, prog, extraReg, activeNames)
 		if err != nil {
 			return DebugValue{}, false, err
 		}
 		if cacheEntry != nil {
 			if cacheEntry.condProgCache == nil {
-				cacheEntry.condProgCache = make(map[*Program]*Program, 2)
+				cacheEntry.condProgCache = make(map[condProgKey]*Program, 2)
 			}
-			cacheEntry.condProgCache[prog] = subProg
+			cacheEntry.condProgCache[cacheKey] = subProg
 		}
-	}
-
-	rawLocals := collectFrameLocals(v, prog, vmIdx, curPC)
-	snapLocals := make(map[string]any, len(rawLocals))
-	snapDT := make(map[string]ast.DType, len(rawLocals))
-	for k, lv := range rawLocals {
-		gv, dt := v.Objects.ToAny(lv)
-		snapLocals[k] = gv
-		snapDT[k] = dt
 	}
 
 	rootProg := v.prog
 	if len(v.refProgs) > 0 && v.refProgs[0] != nil {
 		rootProg = v.refProgs[0]
-	}
-
-	in := &readOnlyEvalInput{
-		locals:   snapLocals,
-		localDT:  snapDT,
-		parentVM: v,
-		rootProg: rootProg,
-		maxBytes: maxBytes,
 	}
 
 	if fuel <= 0 {
@@ -1907,14 +2346,34 @@ func evalParsedDebugExpr(
 	subVM := Acquire()
 	defer Release(subVM)
 
-	err := subVM.Execute(subProg, ExecOptions{
-		Input:          in,
+	execOpts := ExecOptions{
 		Fuel:           fuel,
 		MaxCallDepth:   defaultDebugEvalMaxDepth,
 		MaxStringBytes: defaultDebugEvalMaxString,
-	})
+	}
+	var in *readOnlyEvalInput
+	if isArbiter {
+		execOpts.Private = map[string]any{
+			debugEvalLocalsKey: &debugEvalLocalsCtx{
+				srcStore: &v.Objects,
+				vals:     rawLocals,
+			},
+		}
+	} else {
+		in = &readOnlyEvalInput{
+			rawLocals: rawLocals,
+			parentVM:  v,
+			rootProg:  rootProg,
+		}
+		execOpts.Input = in
+	}
+
+	err := subVM.Execute(subProg, execOpts)
 	if err != nil {
 		return DebugValue{}, false, err
+	}
+	if in != nil && in.cloneErr != nil {
+		return DebugValue{}, false, in.cloneErr
 	}
 
 	resVal, ok := subVM.GetLocal(debugEvalResultVar)
