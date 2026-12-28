@@ -58,6 +58,8 @@ const (
 	maxRDParserErrors = 16
 	maxRDParserDepth  = 512
 	maxExprChainLen   = 512
+
+	errPostfixChainTooLongFmt = "postfix chain length exceeds maximum (%d)"
 )
 
 type rdParser struct {
@@ -1032,6 +1034,15 @@ func (p *rdParser) parseUnary() *ast.Node {
 	}
 }
 
+func (p *rdParser) stepPostfixChain(chainLen *int) bool {
+	*chainLen++
+	if *chainLen > maxExprChainLen {
+		p.addErrAt(p.cur, errPostfixChainTooLongFmt, maxExprChainLen)
+		return false
+	}
+	return true
+}
+
 func (p *rdParser) parsePostfix() *ast.Node {
 	node := p.parsePrimary()
 	if node == nil {
@@ -1042,9 +1053,7 @@ func (p *rdParser) parsePostfix() *ast.Node {
 	for {
 		switch p.cur.Typ {
 		case LEFT_PAREN:
-			chainLen++
-			if chainLen > maxExprChainLen {
-				p.addErrAt(p.cur, "postfix chain length exceeds maximum (%d)", maxExprChainLen)
+			if !p.stepPostfixChain(&chainLen) {
 				return nil
 			}
 			if node.NodeType != ast.TypeIdentifier {
@@ -1056,9 +1065,7 @@ func (p *rdParser) parsePostfix() *ast.Node {
 			}
 
 		case LEFT_BRACKET:
-			chainLen++
-			if chainLen > maxExprChainLen {
-				p.addErrAt(p.cur, "postfix chain length exceeds maximum (%d)", maxExprChainLen)
+			if !p.stepPostfixChain(&chainLen) {
 				return nil
 			}
 			node = p.parseIndexOrSlice(node)
@@ -1067,9 +1074,7 @@ func (p *rdParser) parsePostfix() *ast.Node {
 			}
 
 		case DOT:
-			chainLen++
-			if chainLen > maxExprChainLen {
-				p.addErrAt(p.cur, "postfix chain length exceeds maximum (%d)", maxExprChainLen)
+			if !p.stepPostfixChain(&chainLen) {
 				return nil
 			}
 			// Match gram.y attr_expr: (identifier | index_expr | attr_expr) DOT (index_expr | identifier)
@@ -1097,9 +1102,7 @@ func (p *rdParser) parsePostfix() *ast.Node {
 					Start: p.posCache.LnCol(memberTk.Pos),
 				})
 				for p.cur.Typ == LEFT_BRACKET {
-					chainLen++
-					if chainLen > maxExprChainLen {
-						p.addErrAt(p.cur, "postfix chain length exceeds maximum (%d)", maxExprChainLen)
+					if !p.stepPostfixChain(&chainLen) {
 						return nil
 					}
 					next := p.parseIndexOnly(memberNode)
@@ -1144,9 +1147,7 @@ func (p *rdParser) parseAttrMember(chainLen *int) *ast.Node {
 			p.addErrAt(p.cur, "unexpected: %s after '%s', expected '['", p.cur.desc(), dotTk.Val)
 			return nil
 		}
-		*chainLen++
-		if *chainLen > maxExprChainLen {
-			p.addErrAt(p.cur, "postfix chain length exceeds maximum (%d)", maxExprChainLen)
+		if !p.stepPostfixChain(chainLen) {
 			return nil
 		}
 		cur = p.parseIndexOnly(nil)
@@ -1164,9 +1165,7 @@ func (p *rdParser) parseAttrMember(chainLen *int) *ast.Node {
 		}
 	}
 	for p.cur.Typ == LEFT_BRACKET {
-		*chainLen++
-		if *chainLen > maxExprChainLen {
-			p.addErrAt(p.cur, "postfix chain length exceeds maximum (%d)", maxExprChainLen)
+		if !p.stepPostfixChain(chainLen) {
 			return nil
 		}
 		next := p.parseIndexOnly(cur)

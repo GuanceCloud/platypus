@@ -212,6 +212,7 @@ type userFnInfo struct {
 	id         uint16
 	decl       *ast.FnDecl
 	minArgs    int
+	paramNames []string
 	paramIndex map[string]int
 }
 
@@ -269,9 +270,11 @@ func compileASTInternal(name string, stmts ast.Stmts, opts CompileOptions, ssaOu
 					}
 				}
 			}
+			paramNames := make([]string, len(decl.Params))
 			paramIndex := make(map[string]int, len(decl.Params))
 			minArgs := 0
 			for idx, param := range decl.Params {
+				paramNames[idx] = param.Name
 				pName := c.normalizeVarName(param.Name)
 				if _, dup := paramIndex[pName]; dup {
 					return nil, c.compileErr(param.NamePos, "duplicate parameter name: %s", param.Name)
@@ -285,6 +288,7 @@ func compileASTInternal(name string, stmts ast.Stmts, opts CompileOptions, ssaOu
 				id:         uint16(len(fnOrder) + 1), // FnID 0 is top-level entry
 				decl:       decl,
 				minArgs:    minArgs,
+				paramNames: paramNames,
 				paramIndex: paramIndex,
 			}
 			c.userFns[decl.Name] = info
@@ -503,7 +507,7 @@ func (c *compiler) compileFnDecl(info *userFnInfo) (FunctionProto, error) {
 			}
 		}
 		if startPC > math.MaxUint16 {
-			return FunctionProto{}, c.compileErr(decl.FnPos, "jump target out of range: %d", startPC)
+			return FunctionProto{}, c.compileErr(decl.FnPos, errJumpTargetOutOfRangeFmt, startPC)
 		}
 		c.emit(EncodeABC(OpJump, 0, 0, uint16(startPC), 0), decl.FnPos)
 		trampolineMaxRegs = c.maxRegs
@@ -616,13 +620,13 @@ func (c *compiler) validateArbiterDefaultExpr(node *ast.Node) error {
 	switch node.NodeType {
 	case ast.TypeIdentifier:
 		id := node.Identifier()
-		return c.compileErr(id.Start, "undefined variable: %s", id.Name)
+		return c.compileErr(id.Start, errUndefinedVarFmt, id.Name)
 	case ast.TypeAttrExpr:
 		return c.compileErr(node.AttrExpr().Start, "no return value")
 	case ast.TypeIndexExpr:
 		ie := node.IndexExpr()
 		if ie.Obj != nil {
-			return c.compileErr(ie.Obj.Start, "undefined variable: %s", ie.Obj.Name)
+			return c.compileErr(ie.Obj.Start, errUndefinedVarFmt, ie.Obj.Name)
 		}
 		for _, idx := range ie.Index {
 			if err := c.validateArbiterDefaultExpr(idx); err != nil {
@@ -834,6 +838,9 @@ type compiler struct {
 const (
 	maxCompileSteps = 200000
 	maxCompileDepth = 512
+
+	errJumpTargetOutOfRangeFmt = "jump target out of range: %d"
+	errUndefinedVarFmt         = "undefined variable: %s"
 )
 
 func (c *compiler) checkCompileBudget(pos token.LnColPos) error {
@@ -1367,7 +1374,7 @@ func (c *compiler) emitDebugHook(kind uint8, a, b, cArg uint16, pos token.LnColP
 
 func (c *compiler) patchJump(pc int, target int, pos token.LnColPos) error {
 	if target < 0 || target > math.MaxUint16 {
-		return c.compileErr(pos, "jump target out of range: %d", target)
+		return c.compileErr(pos, errJumpTargetOutOfRangeFmt, target)
 	}
 	c.prog.Code[pc] = c.prog.Code[pc].SetC(uint16(target))
 	return nil
@@ -1787,7 +1794,7 @@ func (c *compiler) tryCompileFusedIntFor(stmt *ast.ForStmt, loopScopeDepth int) 
 
 	bodyPC := len(c.prog.Code)
 	if bodyPC > math.MaxUint16 {
-		return false, c.compileErr(stmt.ForPos, "jump target out of range: %d", bodyPC)
+		return false, c.compileErr(stmt.ForPos, errJumpTargetOutOfRangeFmt, bodyPC)
 	}
 	if stmt.Body != nil {
 		c.pushScope(false)
@@ -1857,7 +1864,7 @@ func (c *compiler) compileFor(stmt *ast.ForStmt) error {
 
 	condPC := len(c.prog.Code)
 	if condPC > math.MaxUint16 {
-		return c.compileErr(stmt.ForPos, "jump target out of range: %d", condPC)
+		return c.compileErr(stmt.ForPos, errJumpTargetOutOfRangeFmt, condPC)
 	}
 	c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 0), stmt.ForPos)
 	c.emitDebugHook(DebugHookLine, 0, 0, 0, stmt.ForPos)
@@ -1991,7 +1998,7 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 
 		loopPC = len(c.prog.Code)
 		if loopPC > math.MaxUint16 {
-			return c.compileErr(stmt.ForPos, "jump target out of range: %d", loopPC)
+			return c.compileErr(stmt.ForPos, errJumpTargetOutOfRangeFmt, loopPC)
 		}
 		c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 0), stmt.ForPos)
 		nextPC = c.emit(EncodeABC(OpForIterNxtKV, iterSlot, keySlot, 0, 0), stmt.ForPos)
@@ -2003,7 +2010,7 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 		}
 		loopPC = len(c.prog.Code)
 		if loopPC > math.MaxUint16 {
-			return c.compileErr(stmt.ForPos, "jump target out of range: %d", loopPC)
+			return c.compileErr(stmt.ForPos, errJumpTargetOutOfRangeFmt, loopPC)
 		}
 		c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 0), stmt.ForPos)
 		nextPC = c.emit(EncodeABC(OpForIterNxt, iterSlot, varSlot, 0, 0), stmt.ForPos)
@@ -2041,7 +2048,7 @@ func (c *compiler) compileWhile(stmt *ast.WhileStmt) error {
 
 	condPC := len(c.prog.Code)
 	if condPC > math.MaxUint16 {
-		return c.compileErr(stmt.WhilePos, "jump target out of range: %d", condPC)
+		return c.compileErr(stmt.WhilePos, errJumpTargetOutOfRangeFmt, condPC)
 	}
 	c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 0), stmt.WhilePos)
 	c.emitDebugHook(DebugHookLine, 0, 0, 0, stmt.WhilePos)
@@ -2684,7 +2691,7 @@ func (c *compiler) compileIdentifier(id *ast.Identifier, dst uint16) error {
 		c.emit(EncodeABC(OpLoadVarOrInput, NoReg, keyID, dst, 0), id.Start)
 		return nil
 	}
-	return c.compileErr(id.Start, "undefined variable: %s", id.Name)
+	return c.compileErr(id.Start, errUndefinedVarFmt, id.Name)
 }
 
 func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
@@ -3217,12 +3224,28 @@ func bindUserFnCallArgs(
 	normalize func(string) string,
 	expr *ast.CallExpr,
 ) ([]*ast.Node, []int, token.LnColPos, error) {
+	return bindUserFnCallArgsWithIndex(fnName, paramNames, nil, totalParams, minParams, hasDefault, normalize, expr)
+}
+
+func bindUserFnCallArgsWithIndex(
+	fnName string,
+	paramNames []string,
+	paramIndex map[string]int,
+	totalParams, minParams int,
+	hasDefault func(slot int) bool,
+	normalize func(string) string,
+	expr *ast.CallExpr,
+) ([]*ast.Node, []int, token.LnColPos, error) {
 	boundExpr := make([]*ast.Node, totalParams)
 	evalOrder := make([]int, 0, len(expr.Param))
 	seenNamed := false
 
 	findSlot := func(rawName string) (int, bool) {
 		norm := normalize(rawName)
+		if paramIndex != nil {
+			s, ok := paramIndex[norm]
+			return s, ok && s >= 0 && s < totalParams
+		}
 		for s := 0; s < totalParams && s < len(paramNames); s++ {
 			if normalize(paramNames[s]) == norm {
 				return s, true
@@ -3293,13 +3316,10 @@ func bindUserFnCallArgs(
 // source evaluation order).
 func (c *compiler) resolveUserFnArgs(info *userFnInfo, expr *ast.CallExpr) ([]*ast.Node, []int, error) {
 	totalParams := len(info.decl.Params)
-	paramNames := make([]string, totalParams)
-	for i, p := range info.decl.Params {
-		paramNames[i] = p.Name
-	}
-	boundExpr, evalOrder, errPos, err := bindUserFnCallArgs(
+	boundExpr, evalOrder, errPos, err := bindUserFnCallArgsWithIndex(
 		expr.Name,
-		paramNames,
+		info.paramNames,
+		info.paramIndex,
 		totalParams,
 		info.minArgs,
 		func(slot int) bool { return info.decl.Params[slot].Default != nil },

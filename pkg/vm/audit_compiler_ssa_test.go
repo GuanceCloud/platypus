@@ -230,6 +230,54 @@ raw_wrap(f(b=1, 2))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "positional argument follows named argument")
 	})
+
+	t.Run("paramIndex_indexed_and_fallback_lookup_parity", func(t *testing.T) {
+		// Verify PipelineV1 '_' -> 'message' normalization works via indexed paramIndex lookup
+		// AND via nil-index linear fallback in bindUserFnCallArgsWithIndex.
+		src := `
+fn fmt_msg(_, tag = "t") {
+    return _ + ":" + tag
+}
+r1 = fmt_msg(tag="ok", message="hi")
+r2 = fmt_msg(_="yo", tag="v1")
+`
+		prog, err := CompileSource("v1_underscore_named.p", src, CompileOptions{
+			Profile:     ProfilePipelineV1,
+			LanguageABI: parser.LanguageABIWave1,
+		})
+		require.NoError(t, err)
+		v := Acquire()
+		defer Release(v)
+		require.NoError(t, v.Execute(prog, ExecOptions{}))
+		r1, _ := v.LocalValue("r1")
+		r2, _ := v.LocalValue("r2")
+		assert.Equal(t, "hi:ok", r1.Str)
+		assert.Equal(t, "yo:v1", r2.Str)
+
+		callExpr := &ast.CallExpr{
+			Name: "f",
+			Param: []*ast.Node{
+				ast.WrapAssignmentStmt(&ast.AssignmentExpr{
+					LHS: []*ast.Node{ast.WrapIdentifier(&ast.Identifier{Name: "b"})},
+					Op:  ast.EQ,
+					RHS: []*ast.Node{ast.WrapIntegerLiteral(&ast.IntegerLiteral{Val: 2})},
+				}),
+				ast.WrapAssignmentStmt(&ast.AssignmentExpr{
+					LHS: []*ast.Node{ast.WrapIdentifier(&ast.Identifier{Name: "a"})},
+					Op:  ast.EQ,
+					RHS: []*ast.Node{ast.WrapIntegerLiteral(&ast.IntegerLiteral{Val: 1})},
+				}),
+			},
+		}
+		idNorm := func(s string) string { return s }
+		noDef := func(int) bool { return false }
+		b1, o1, _, err1 := bindUserFnCallArgsWithIndex("f", []string{"a", "b"}, map[string]int{"a": 0, "b": 1}, 2, 2, noDef, idNorm, callExpr)
+		require.NoError(t, err1)
+		b2, o2, _, err2 := bindUserFnCallArgs("f", []string{"a", "b"}, 2, 2, noDef, idNorm, callExpr)
+		require.NoError(t, err2)
+		assert.Equal(t, o1, o2)
+		assert.Equal(t, b1, b2)
+	})
 }
 
 func TestAuditFunctionProtoDefaultEntryMetadata(t *testing.T) {

@@ -706,9 +706,11 @@ func (f *SSAFunc) allocContigWindow(count int, minBase uint16, busy map[uint16]b
 	return NoReg, false
 }
 
+const errSSAMissingRegFmt = "%s missing allocated register"
+
 func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 	if f.budgetExceeded || len(f.Values) > maxSSAValues || len(f.Blocks) > maxSSABlocks {
-		return loweredFunc{status: ssaSkipBudget, errMsg: "exceeds SSA budget"}
+		return loweredFunc{status: ssaSkipBudget, errMsg: ssaSkipBudget.String()}
 	}
 	splitIDs := f.splitCriticalEdges()
 	if len(f.Blocks) > maxSSABlocks {
@@ -1287,7 +1289,7 @@ func (f *SSAFunc) emitLoweredInst(
 		dst, okD := defReg()
 		src, okS := argReg(0)
 		if !okD || !okS {
-			return ssaInternalError, fmt.Sprintf("%s missing allocated register", inst.Op)
+			return ssaInternalError, fmt.Sprintf(errSSAMissingRegFmt, inst.Op)
 		}
 		emit(EncodeABC(inst.Op, dst, src, 0, 0), pos)
 		mirrorDef(inst.Def)
@@ -1296,7 +1298,7 @@ func (f *SSAFunc) emitLoweredInst(
 		dst, okD := defReg()
 		src, okS := argReg(0)
 		if !okD || !okS {
-			return ssaInternalError, fmt.Sprintf("%s missing allocated register", inst.Op)
+			return ssaInternalError, fmt.Sprintf(errSSAMissingRegFmt, inst.Op)
 		}
 		emit(EncodeABC(inst.Op, dst, src, inst.ImmC, inst.Aux), pos)
 		mirrorDef(inst.Def)
@@ -1356,7 +1358,7 @@ func (f *SSAFunc) emitLoweredInst(
 		lhs, okL := argReg(0)
 		rhs, okR := argReg(1)
 		if !okD || !okL || !okR {
-			return ssaInternalError, fmt.Sprintf("%s missing allocated register", inst.Op)
+			return ssaInternalError, fmt.Sprintf(errSSAMissingRegFmt, inst.Op)
 		}
 		emit(EncodeABC(inst.Op, dst, lhs, rhs, inst.Aux), pos)
 		mirrorDef(inst.Def)

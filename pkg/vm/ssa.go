@@ -364,7 +364,7 @@ func buildSSAFunc(prog *Program, fnIdx int) *SSAFunc {
 func buildSSAFuncWithStatus(prog *Program, fnIdx int) (*SSAFunc, ssaStatus, string) {
 	fnStart, fnEnd := funcBodyBounds(prog, fnIdx)
 	if fnStart >= fnEnd {
-		return nil, ssaSkipEmpty, "empty function"
+		return nil, ssaSkipEmpty, ssaSkipEmpty.String()
 	}
 	proto := &prog.Functions[fnIdx]
 	isTop := fnIdx == 0
@@ -422,7 +422,7 @@ func buildSSAFuncWithStatus(prog *Program, fnIdx int) (*SSAFunc, ssaStatus, stri
 	// and actual [argBase, numRegs) clobber span for OpCallFn.
 	estValues := numRegs + fnLen
 	if estValues > maxSSAValues {
-		return nil, ssaSkipBudget, "exceeds SSA budget"
+		return nil, ssaSkipBudget, ssaSkipBudget.String()
 	}
 	curActiveLocals := 0
 	for rel := 0; rel < fnLen; rel++ {
@@ -465,7 +465,7 @@ func buildSSAFuncWithStatus(prog *Program, fnIdx int) (*SSAFunc, ssaStatus, stri
 			estValues += wipe + retEst
 		}
 		if estValues > maxSSAValues {
-			return nil, ssaSkipBudget, "exceeds SSA budget"
+			return nil, ssaSkipBudget, ssaSkipBudget.String()
 		}
 	}
 
@@ -534,11 +534,11 @@ func buildSSAFuncWithStatus(prog *Program, fnIdx int) (*SSAFunc, ssaStatus, stri
 	f.computeDominators()
 	f.insertPhis()
 	if f.budgetExceeded {
-		return nil, ssaSkipBudget, "exceeds SSA budget"
+		return nil, ssaSkipBudget, ssaSkipBudget.String()
 	}
 	f.renameSSA()
 	if f.budgetExceeded || len(f.Values) > maxSSAValues || len(f.Blocks) > maxSSABlocks {
-		return nil, ssaSkipBudget, "exceeds SSA budget"
+		return nil, ssaSkipBudget, ssaSkipBudget.String()
 	}
 	return f, ssaOK, ""
 }
