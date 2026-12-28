@@ -98,6 +98,8 @@ type loweredFunc struct {
 	extraSites  []CallSite
 	extraSlices []SliceSpec
 	extraConsts []Value
+	status      ssaStatus
+	errMsg      string
 	ok          bool
 }
 
@@ -545,8 +547,16 @@ func (f *SSAFunc) allocateRegisters(liv *ssaLiveness) regAllocResult {
 			if inst.Dead {
 				continue
 			}
-			inst.allDefs(func(d int32) { usedOrDef[d] = true })
-			inst.allUses(func(u int32) { usedOrDef[u] = true })
+			inst.allDefs(func(d int32) {
+				if d >= 0 && int(d) < numVals {
+					usedOrDef[d] = true
+				}
+			})
+			inst.allUses(func(u int32) {
+				if u >= 0 && int(u) < numVals {
+					usedOrDef[u] = true
+				}
+			})
 		}
 	}
 
@@ -698,11 +708,11 @@ func (f *SSAFunc) allocContigWindow(count int, minBase uint16, busy map[uint16]b
 
 func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 	if f.budgetExceeded || len(f.Values) > maxSSAValues || len(f.Blocks) > maxSSABlocks {
-		return loweredFunc{ok: false}
+		return loweredFunc{status: ssaSkipBudget, errMsg: "exceeds SSA budget"}
 	}
 	splitIDs := f.splitCriticalEdges()
 	if len(f.Blocks) > maxSSABlocks {
-		return loweredFunc{ok: false}
+		return loweredFunc{status: ssaSkipBudget, errMsg: "exceeds SSA block budget"}
 	}
 
 	liv := f.computeSSALiveness()
@@ -959,10 +969,15 @@ func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 		return true
 	}
 
-	emitContigArgs := func(args []int32, inst *SSAInst, minBase uint16, forceMinBase bool, forceCopy bool) (uint16, bool) {
+	emitContigArgs := func(args []int32, inst *SSAInst, minBase uint16, forceMinBase bool, forceCopy bool) (uint16, ssaStatus, string) {
 		k := len(args)
 		if k == 0 {
-			return minBase, true
+			return minBase, ssaOK, ""
+		}
+		for _, a := range args {
+			if a < 0 || int(a) >= len(phys) || phys[a] == NoReg {
+				return NoReg, ssaInternalError, fmt.Sprintf("unallocated operand v%d in %s", a, inst.Op)
+			}
 		}
 		// Fast path: check if operands already sit in contiguous registers (and >= minBase if required).
 		base0 := phys[args[0]]
@@ -978,19 +993,19 @@ func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 				if base0+uint16(k) > maxReg {
 					maxReg = base0 + uint16(k)
 				}
-				return base0, true
+				return base0, ssaOK, ""
 			}
 		}
 
 		busy := buildBusyRegs(inst, args, phys, &liv)
 		winBase, ok := f.allocContigWindow(k, minBase, busy, &maxReg)
 		if !ok {
-			return NoReg, false
+			return NoReg, ssaSkipBudget, "register file exhausted allocating contiguous argument window"
 		}
 		for i, a := range args {
 			emit(EncodeABC(OpMove, winBase+uint16(i), phys[a], 0, 0), inst.Pos)
 		}
-		return winBase, true
+		return winBase, ssaOK, ""
 	}
 
 	for ordIdx, bid := range emitOrder {
@@ -1030,7 +1045,7 @@ func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 				}
 				scratch, ok := f.pickScratchReg(busy, &maxReg)
 				if !ok {
-					return loweredFunc{ok: false}
+					return loweredFunc{status: ssaSkipBudget, errMsg: "register file exhausted picking entry scratch register"}
 				}
 				emitParallelCopies(entryCopies, scratch, func(in Inst, p token.LnColPos) {
 					emit(in, p)
@@ -1041,6 +1056,9 @@ func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 		// Mirror any Phi pinned defs whose allocated physical register differs from OrigReg.
 		for _, phi := range blk.Phis {
 			if !phi.Dead && phi.Def >= 0 && alloc.needsMirrorToOrig[phi.Def] {
+				if phys[phi.Def] == NoReg {
+					return loweredFunc{status: ssaInternalError, errMsg: fmt.Sprintf("unallocated phi def v%d", phi.Def)}
+				}
 				emit(EncodeABC(OpMove, phi.OrigReg, phys[phi.Def], 0, 0), token.InvalidLnColPos)
 			}
 		}
@@ -1053,7 +1071,7 @@ func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 
 			if isTerminatorInst(inst) {
 				if !emitEdgeCopiesFor(bid) {
-					return loweredFunc{ok: false}
+					return loweredFunc{status: ssaSkipBudget, errMsg: "register file exhausted emitting edge copies"}
 				}
 				emittedTerminator = true
 			}
@@ -1062,17 +1080,23 @@ func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 			if inst.Kind == ssaInstIterDef {
 				// OpForIterNxt / OpForIterNxtKV already wrote into OrigReg (ImmB / ImmB+1).
 				if inst.Def >= 0 && alloc.needsCopyFromOrig[inst.Def] {
+					if phys[inst.Def] == NoReg {
+						return loweredFunc{status: ssaInternalError, errMsg: fmt.Sprintf("unallocated iter def v%d", inst.Def)}
+					}
 					emit(EncodeABC(OpMove, phys[inst.Def], f.Values[inst.Def].OrigReg, 0, 0), token.InvalidLnColPos)
 				}
 				for _, ed := range inst.ExtraDefs {
 					if ed >= 0 && alloc.needsCopyFromOrig[ed] {
+						if phys[ed] == NoReg {
+							return loweredFunc{status: ssaInternalError, errMsg: fmt.Sprintf("unallocated iter extra def v%d", ed)}
+						}
 						emit(EncodeABC(OpMove, phys[ed], f.Values[ed].OrigReg, 0, 0), token.InvalidLnColPos)
 					}
 				}
 				continue
 			}
 
-			okEmit := f.emitLoweredInst(
+			emitStatus, emitErr := f.emitLoweredInst(
 				blk, inst, nextBlock,
 				phys, &alloc, &liv, &maxReg,
 				emit, emitContigArgs, cloneOrUpdateSiteRetBase, resolveSliceSpec,
@@ -1080,8 +1104,8 @@ func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 					pendingJumps = append(pendingJumps, pendingBlockJump{outIdx: outIdx, targetBlock: target})
 				},
 			)
-			if !okEmit {
-				return loweredFunc{ok: false}
+			if emitStatus != ssaOK {
+				return loweredFunc{status: emitStatus, errMsg: emitErr}
 			}
 
 			if inst.OrigPC != noOrigPC && inst.OrigPC >= f.OrigStartPC && inst.OrigPC < f.OrigEndPC && len(outCode) > startIdx {
@@ -1094,7 +1118,7 @@ func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 
 		if !emittedTerminator {
 			if !emitEdgeCopiesFor(bid) {
-				return loweredFunc{ok: false}
+				return loweredFunc{status: ssaSkipBudget, errMsg: "register file exhausted emitting edge copies"}
 			}
 			if len(blk.Succs) == 1 && blk.Succs[0] != nextBlock {
 				jIdx := emit(EncodeABC(OpJump, 0, 0, 0, 0), token.InvalidLnColPos)
@@ -1107,15 +1131,21 @@ func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 		}
 	}
 
-	if len(outCode) == 0 || len(outCode) > math.MaxUint16 || maxReg >= NoReg {
-		return loweredFunc{ok: false}
+	if len(outCode) == 0 {
+		return loweredFunc{status: ssaInternalError, errMsg: "lowered function produced zero instructions"}
+	}
+	if len(outCode) > maxCodeLen || maxReg >= NoReg {
+		return loweredFunc{status: ssaSkipBudget, errMsg: "lowered function exceeds 16-bit code/register limit"}
 	}
 
 	// Patch all block jump targets (relative to function start; shifted on Program reassembly).
 	for _, pj := range pendingJumps {
+		if pj.targetBlock < 0 || int(pj.targetBlock) >= len(blockStartPC) {
+			return loweredFunc{status: ssaInternalError, errMsg: fmt.Sprintf("invalid jump target block b%d", pj.targetBlock)}
+		}
 		targetPC := blockStartPC[pj.targetBlock]
 		if targetPC > math.MaxUint16 {
-			return loweredFunc{ok: false}
+			return loweredFunc{status: ssaSkipBudget, errMsg: "lowered jump target exceeds uint16"}
 		}
 		outCode[pj.outIdx] = outCode[pj.outIdx].SetC(uint16(targetPC))
 	}
@@ -1143,6 +1173,7 @@ func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 		extraSites:  extraSites,
 		extraSlices: extraSlices,
 		extraConsts: f.extraConsts,
+		status:      ssaOK,
 		ok:          true,
 	}
 }
@@ -1156,16 +1187,29 @@ func (f *SSAFunc) emitLoweredInst(
 	liv *ssaLiveness,
 	maxReg *uint16,
 	emit func(Inst, token.LnColPos) int,
-	emitContigArgs func([]int32, *SSAInst, uint16, bool, bool) (uint16, bool),
+	emitContigArgs func([]int32, *SSAInst, uint16, bool, bool) (uint16, ssaStatus, string),
 	cloneOrUpdateSiteRetBase func(uint16, uint16) (uint16, bool),
 	resolveSliceSpec func(uint16, SliceSpec) (uint16, bool),
 	addJump func(int, int32),
-) bool {
-	regOf := func(id int32) uint16 {
+) (ssaStatus, string) {
+	regOf := func(id int32) (uint16, bool) {
 		if id < 0 || int(id) >= len(phys) {
-			return NoReg
+			return NoReg, false
 		}
-		return phys[id]
+		r := phys[id]
+		if r == NoReg {
+			return NoReg, false
+		}
+		return r, true
+	}
+	argReg := func(idx int) (uint16, bool) {
+		if idx < 0 || idx >= len(inst.Args) {
+			return NoReg, false
+		}
+		return regOf(inst.Args[idx])
+	}
+	defReg := func() (uint16, bool) {
+		return regOf(inst.Def)
 	}
 	mirrorDef := func(id int32) {
 		if id >= 0 && alloc.needsMirrorToOrig[id] {
@@ -1176,68 +1220,118 @@ func (f *SSAFunc) emitLoweredInst(
 
 	switch inst.Op {
 	case OpNop:
-		return true
+		return ssaOK, ""
 
 	case OpHalt, OpExit, OpMultiMark:
 		emit(EncodeABC(inst.Op, 0, 0, 0, 0), pos)
 
 	case OpCheckFuel:
-		emit(EncodeABC(OpCheckFuel, 0, 0, 0, inst.Aux), pos)
+		emit(EncodeABC(OpCheckFuel, inst.ImmA, 0, 0, inst.Aux), pos)
 
 	case OpDebugHook:
 		emit(EncodeABC(OpDebugHook, inst.ImmA, inst.ImmB, inst.ImmC, inst.Aux), pos)
 
 	case OpJump:
-		if len(blk.Succs) >= 1 && blk.Succs[0] != nextBlock {
+		if len(blk.Succs) < 1 {
+			return ssaInternalError, "OpJump missing successor block"
+		}
+		if blk.Succs[0] != nextBlock {
 			idx := emit(EncodeABC(OpJump, 0, 0, 0, 0), pos)
 			addJump(idx, blk.Succs[0])
 		}
 
 	case OpLoadConst:
-		emit(EncodeABC(OpLoadConst, regOf(inst.Def), inst.ImmB, 0, inst.Aux), pos)
+		dst, ok := defReg()
+		if !ok {
+			return ssaInternalError, "OpLoadConst missing allocated def register"
+		}
+		emit(EncodeABC(OpLoadConst, dst, inst.ImmB, 0, inst.Aux), pos)
 		mirrorDef(inst.Def)
 
 	case OpLoadIntImm:
-		emit(EncodeABx(OpLoadIntImm, regOf(inst.Def), uint32(inst.ImmBx), 0), pos)
+		dst, ok := defReg()
+		if !ok {
+			return ssaInternalError, "OpLoadIntImm missing allocated def register"
+		}
+		emit(EncodeABx(OpLoadIntImm, dst, uint32(inst.ImmBx), 0), pos)
 		mirrorDef(inst.Def)
 
 	case OpLoadNil, OpLoadUnbound:
-		emit(EncodeABC(inst.Op, regOf(inst.Def), 0, 0, 0), pos)
+		dst, ok := defReg()
+		if !ok {
+			return ssaInternalError, fmt.Sprintf("%s missing allocated def register", inst.Op)
+		}
+		emit(EncodeABC(inst.Op, dst, 0, 0, 0), pos)
 		mirrorDef(inst.Def)
 
 	case OpLoadBool:
-		emit(EncodeABC(OpLoadBool, regOf(inst.Def), inst.ImmB, 0, 0), pos)
+		dst, ok := defReg()
+		if !ok {
+			return ssaInternalError, "OpLoadBool missing allocated def register"
+		}
+		emit(EncodeABC(OpLoadBool, dst, inst.ImmB, 0, 0), pos)
 		mirrorDef(inst.Def)
 
 	case OpMove:
-		dst, src := regOf(inst.Def), regOf(inst.Args[0])
+		dst, okD := defReg()
+		src, okS := argReg(0)
+		if !okD || !okS {
+			return ssaInternalError, "OpMove missing allocated register"
+		}
 		if dst != src {
 			emit(EncodeABC(OpMove, dst, src, 0, 0), pos)
 		}
 		mirrorDef(inst.Def)
 
 	case OpNeg, OpPos, OpNot:
-		emit(EncodeABC(inst.Op, regOf(inst.Def), regOf(inst.Args[0]), 0, 0), pos)
+		dst, okD := defReg()
+		src, okS := argReg(0)
+		if !okD || !okS {
+			return ssaInternalError, fmt.Sprintf("%s missing allocated register", inst.Op)
+		}
+		emit(EncodeABC(inst.Op, dst, src, 0, 0), pos)
 		mirrorDef(inst.Def)
 
 	case OpAddIntImm, OpMulIntImm, OpModIntImm, OpInConstList, OpInConstSet:
-		emit(EncodeABC(inst.Op, regOf(inst.Def), regOf(inst.Args[0]), inst.ImmC, inst.Aux), pos)
+		dst, okD := defReg()
+		src, okS := argReg(0)
+		if !okD || !okS {
+			return ssaInternalError, fmt.Sprintf("%s missing allocated register", inst.Op)
+		}
+		emit(EncodeABC(inst.Op, dst, src, inst.ImmC, inst.Aux), pos)
 		mirrorDef(inst.Def)
 
 	case OpLoadVarOrInput:
+		dst, okD := defReg()
+		if !okD {
+			return ssaInternalError, "OpLoadVarOrInput missing allocated def register"
+		}
 		srcA := NoReg
 		if len(inst.Args) == 1 {
-			srcA = regOf(inst.Args[0])
+			var okS bool
+			srcA, okS = argReg(0)
+			if !okS {
+				return ssaInternalError, "OpLoadVarOrInput missing allocated arg register"
+			}
+		} else if len(inst.Args) > 1 {
+			return ssaInternalError, "OpLoadVarOrInput unexpected argument count"
 		}
-		emit(EncodeABC(OpLoadVarOrInput, srcA, inst.ImmB, regOf(inst.Def), inst.Aux), pos)
+		emit(EncodeABC(OpLoadVarOrInput, srcA, inst.ImmB, dst, inst.Aux), pos)
 		mirrorDef(inst.Def)
 
 	case OpRequireBound, OpMultiPush:
-		emit(EncodeABC(inst.Op, regOf(inst.Args[0]), 0, 0, 0), pos)
+		src, ok := argReg(0)
+		if !ok {
+			return ssaInternalError, fmt.Sprintf("%s missing allocated arg register", inst.Op)
+		}
+		emit(EncodeABC(inst.Op, src, 0, 0, 0), pos)
 
 	case OpCheckType:
-		src := regOf(inst.Args[0])
-		dst := regOf(inst.Def)
+		src, okS := argReg(0)
+		dst, okD := defReg()
+		if !okS || !okD {
+			return ssaInternalError, "OpCheckType missing allocated register"
+		}
 		emit(EncodeABC(OpCheckType, src, inst.ImmB, 0, 0), pos)
 		if dst != src {
 			emit(EncodeABC(OpMove, dst, src, 0, 0), token.InvalidLnColPos)
@@ -1245,8 +1339,11 @@ func (f *SSAFunc) emitLoweredInst(
 		mirrorDef(inst.Def)
 
 	case OpRequireBool:
-		src := regOf(inst.Args[0])
-		dst := regOf(inst.Def)
+		src, okS := argReg(0)
+		dst, okD := defReg()
+		if !okS || !okD {
+			return ssaInternalError, "OpRequireBool missing allocated register"
+		}
 		emit(EncodeABC(OpRequireBool, src, 0, 0, inst.Aux), pos)
 		if dst != src {
 			emit(EncodeABC(OpMove, dst, src, 0, 0), token.InvalidLnColPos)
@@ -1255,45 +1352,77 @@ func (f *SSAFunc) emitLoweredInst(
 
 	case OpAdd, OpSub, OpMul, OpAddInt, OpSubInt, OpMulInt, OpAddFloat, OpSubFloat, OpMulFloat,
 		OpDiv, OpMod, OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte, OpIn, OpIndexGet:
-		emit(EncodeABC(inst.Op, regOf(inst.Def), regOf(inst.Args[0]), regOf(inst.Args[1]), inst.Aux), pos)
+		dst, okD := defReg()
+		lhs, okL := argReg(0)
+		rhs, okR := argReg(1)
+		if !okD || !okL || !okR {
+			return ssaInternalError, fmt.Sprintf("%s missing allocated register", inst.Op)
+		}
+		emit(EncodeABC(inst.Op, dst, lhs, rhs, inst.Aux), pos)
 		mirrorDef(inst.Def)
 
 	case OpIndexSet:
-		emit(EncodeABC(OpIndexSet, regOf(inst.Args[0]), regOf(inst.Args[1]), regOf(inst.Args[2]), 0), pos)
+		a, okA := argReg(0)
+		b, okB := argReg(1)
+		c, okC := argReg(2)
+		if !okA || !okB || !okC {
+			return ssaInternalError, "OpIndexSet missing allocated register"
+		}
+		emit(EncodeABC(OpIndexSet, a, b, c, 0), pos)
 
 	case OpJumpIfFalse, OpJumpIfTrue, OpJumpIfBoolFalse, OpJumpIfBoolTrue,
 		OpJumpIfUnbound, OpJumpIfNotNil:
-		idx := emit(EncodeABC(inst.Op, regOf(inst.Args[0]), 0, 0, 0), pos)
-		if len(blk.Succs) >= 2 {
-			addJump(idx, blk.Succs[1])
+		if len(blk.Succs) < 2 {
+			return ssaInternalError, fmt.Sprintf("%s missing branch target successor", inst.Op)
 		}
+		cond, ok := argReg(0)
+		if !ok {
+			return ssaInternalError, fmt.Sprintf("%s missing allocated cond register", inst.Op)
+		}
+		idx := emit(EncodeABC(inst.Op, cond, 0, 0, 0), pos)
+		addJump(idx, blk.Succs[1])
 
 	case OpCmpIntImmJumpFalse:
-		idx := emit(EncodeABC(OpCmpIntImmJumpFalse, regOf(inst.Args[0]), inst.ImmB, 0, inst.Aux), pos)
-		if len(blk.Succs) >= 2 {
-			addJump(idx, blk.Succs[1])
+		if len(blk.Succs) < 2 {
+			return ssaInternalError, "OpCmpIntImmJumpFalse missing branch target successor"
 		}
+		lhs, ok := argReg(0)
+		if !ok {
+			return ssaInternalError, "OpCmpIntImmJumpFalse missing allocated operand register"
+		}
+		idx := emit(EncodeABC(OpCmpIntImmJumpFalse, lhs, inst.ImmB, 0, inst.Aux), pos)
+		addJump(idx, blk.Succs[1])
 
 	case OpCmpLtJumpFalse, OpCmpLteJumpFalse, OpCmpGtJumpFalse,
 		OpCmpGteJumpFalse, OpCmpEqJumpFalse, OpCmpNeqJumpFalse,
 		OpCmpLtIntJumpFalse, OpCmpLteIntJumpFalse, OpCmpGtIntJumpFalse,
 		OpCmpGteIntJumpFalse, OpCmpEqIntJumpFalse, OpCmpNeqIntJumpFalse:
-		idx := emit(EncodeABC(inst.Op, regOf(inst.Args[0]), regOf(inst.Args[1]), 0, 0), pos)
-		if len(blk.Succs) >= 2 {
-			addJump(idx, blk.Succs[1])
+		if len(blk.Succs) < 2 {
+			return ssaInternalError, fmt.Sprintf("%s missing branch target successor", inst.Op)
 		}
+		lhs, okL := argReg(0)
+		rhs, okR := argReg(1)
+		if !okL || !okR {
+			return ssaInternalError, fmt.Sprintf("%s missing allocated operand register", inst.Op)
+		}
+		idx := emit(EncodeABC(inst.Op, lhs, rhs, 0, 0), pos)
+		addJump(idx, blk.Succs[1])
 
 	case OpForLoopInt:
-		srcIdx := regOf(inst.Args[0])
-		limReg := regOf(inst.Args[1])
-		dstIdx := regOf(inst.Def)
+		if len(blk.Succs) < 2 {
+			return ssaInternalError, "OpForLoopInt missing loop body successor"
+		}
+		srcIdx, okS := argReg(0)
+		limReg, okL := argReg(1)
+		dstIdx, okD := defReg()
+		if !okS || !okL || !okD {
+			return ssaInternalError, "OpForLoopInt missing allocated register"
+		}
 		if dstIdx != srcIdx {
 			emit(EncodeABC(OpMove, dstIdx, srcIdx, 0, 0), token.InvalidLnColPos)
 		}
 		idx := emit(EncodeABC(OpForLoopInt, dstIdx, limReg, 0, inst.Aux), pos)
-		if len(blk.Succs) >= 2 {
-			addJump(idx, blk.Succs[1])
-		}
+		addJump(idx, blk.Succs[1])
 		// If the updated loop index was allocated to a temp register due to interference,
 		// mirror it back to its pinned OrigReg on the fallthrough exit path.
 		if inst.Def >= 0 && alloc.needsMirrorToOrig[inst.Def] {
@@ -1301,44 +1430,70 @@ func (f *SSAFunc) emitLoweredInst(
 		}
 
 	case OpNewList, OpConcatN, OpNewMap, OpNewMapShape:
-		srcBase, ok := emitContigArgs(inst.Args, inst, 0, false, false)
-		if !ok {
-			return false
+		dst, okD := defReg()
+		if !okD {
+			return ssaInternalError, fmt.Sprintf("%s missing allocated def register", inst.Op)
 		}
-		emit(EncodeABC(inst.Op, regOf(inst.Def), inst.ImmB, srcBase, inst.Aux), pos)
+		srcBase, st, msg := emitContigArgs(inst.Args, inst, 0, false, false)
+		if st != ssaOK {
+			return st, msg
+		}
+		emit(EncodeABC(inst.Op, dst, inst.ImmB, srcBase, inst.Aux), pos)
 		mirrorDef(inst.Def)
 
 	case OpSlice:
+		dst, okD := defReg()
+		obj, okO := argReg(0)
+		if !okD || !okO {
+			return ssaInternalError, "OpSlice missing allocated register"
+		}
 		sp := SliceSpec{StartReg: NoReg, EndReg: NoReg, StepReg: NoReg}
 		argIdx := 1
 		mask := inst.ImmA
-		if mask&(1<<0) != 0 && argIdx < len(inst.Args) {
-			sp.StartReg = regOf(inst.Args[argIdx])
+		if mask&(1<<0) != 0 {
+			r, ok := argReg(argIdx)
+			if !ok {
+				return ssaInternalError, "OpSlice missing start register"
+			}
+			sp.StartReg = r
 			argIdx++
 		}
-		if mask&(1<<1) != 0 && argIdx < len(inst.Args) {
-			sp.EndReg = regOf(inst.Args[argIdx])
+		if mask&(1<<1) != 0 {
+			r, ok := argReg(argIdx)
+			if !ok {
+				return ssaInternalError, "OpSlice missing end register"
+			}
+			sp.EndReg = r
 			argIdx++
 		}
-		if mask&(1<<2) != 0 && argIdx < len(inst.Args) {
-			sp.StepReg = regOf(inst.Args[argIdx])
+		if mask&(1<<2) != 0 {
+			r, ok := argReg(argIdx)
+			if !ok {
+				return ssaInternalError, "OpSlice missing step register"
+			}
+			sp.StepReg = r
 		}
 		specID, ok := resolveSliceSpec(inst.ImmC, sp)
 		if !ok {
-			return false
+			return ssaSkipBudget, "slice spec pool limit exceeded"
 		}
-		emit(EncodeABC(OpSlice, regOf(inst.Def), regOf(inst.Args[0]), specID, 0), pos)
+		emit(EncodeABC(OpSlice, dst, obj, specID, 0), pos)
 		mirrorDef(inst.Def)
 
 	case OpForIterNew:
-		emit(EncodeABC(OpForIterNew, inst.ImmA, regOf(inst.Args[0]), 0, 0), pos)
+		iterVal, ok := argReg(0)
+		if !ok {
+			return ssaInternalError, "OpForIterNew missing allocated iterable register"
+		}
+		emit(EncodeABC(OpForIterNew, inst.ImmA, iterVal, 0, 0), pos)
 
 	case OpForIterNxt, OpForIterNxtKV:
+		if len(blk.Succs) < 2 {
+			return ssaInternalError, fmt.Sprintf("%s missing exit successor", inst.Op)
+		}
 		// OpForIterNxt/KV writes directly to its pinned OrigReg (ImmB / ImmB+1).
 		idx := emit(EncodeABC(inst.Op, inst.ImmA, inst.ImmB, 0, 0), pos)
-		if len(blk.Succs) >= 2 {
-			addJump(idx, blk.Succs[1])
-		}
+		addJump(idx, blk.Succs[1])
 
 	case OpCallBuiltin, OpCallRawBuiltin:
 		return f.emitLoweredBuiltinCall(inst, phys, alloc, liv, maxReg, emit, emitContigArgs, cloneOrUpdateSiteRetBase)
@@ -1353,11 +1508,15 @@ func (f *SSAFunc) emitLoweredInst(
 		if len(inst.Args) == 0 {
 			emit(EncodeABC(OpReturn, 0, 0, 0, 0), pos)
 		} else if len(inst.Args) == 1 {
-			emit(EncodeABC(OpReturn, regOf(inst.Args[0]), 1, 0, 0), pos)
-		} else {
-			base, ok := emitContigArgs(inst.Args, inst, 0, false, false)
+			r, ok := argReg(0)
 			if !ok {
-				return false
+				return ssaInternalError, "OpReturn missing allocated return register"
+			}
+			emit(EncodeABC(OpReturn, r, 1, 0, 0), pos)
+		} else {
+			base, st, msg := emitContigArgs(inst.Args, inst, 0, false, false)
+			if st != ssaOK {
+				return st, msg
 			}
 			emit(EncodeABC(OpReturn, base, uint16(len(inst.Args)), 0, 0), pos)
 		}
@@ -1366,16 +1525,19 @@ func (f *SSAFunc) emitLoweredInst(
 		defs := collectPrimaryAndExtraDefs(inst)
 		if len(defs) == 0 {
 			emit(EncodeABC(OpMultiUnpack, inst.ImmA, 0, 0, 0), pos)
-			return true
+			return ssaOK, ""
 		}
-		retBase, needPostMoves, ok := f.prepareContigDefs(defs, inst, phys, liv, maxReg, 0, 0)
-		if !ok {
-			return false
+		retBase, needPostMoves, st, msg := f.prepareContigDefs(defs, inst, phys, liv, maxReg, 0, 0)
+		if st != ssaOK {
+			return st, msg
 		}
 		emit(EncodeABC(OpMultiUnpack, retBase, uint16(len(defs)), 0, 0), pos)
 		emitContigDefPostMoves(defs, retBase, needPostMoves, phys, alloc, f, emit, pos)
+
+	default:
+		return ssaInternalError, fmt.Sprintf("unhandled opcode %s in SSA lowering", inst.Op)
 	}
-	return true
+	return ssaOK, ""
 }
 
 func collectPrimaryAndExtraDefs(inst *SSAInst) []int32 {
@@ -1420,22 +1582,24 @@ func (f *SSAFunc) prepareContigDefs(
 	maxReg *uint16,
 	forbidStart uint16,
 	forbidEnd uint16,
-) (uint16, bool, bool) {
+) (uint16, bool, ssaStatus, string) {
 	k := len(defs)
 	if k == 0 {
-		return NoReg, false, true
+		return NoReg, false, ssaOK, ""
+	}
+	for _, d := range defs {
+		if d < 0 || int(d) >= len(phys) || phys[d] == NoReg {
+			return NoReg, false, ssaInternalError, fmt.Sprintf("unallocated def v%d in %s", d, inst.Op)
+		}
 	}
 	if k == 1 {
 		r := phys[defs[0]]
-		if r == NoReg {
-			return NoReg, false, false
-		}
 		if !rangesOverlap(r, r+1, forbidStart, forbidEnd) {
-			return r, false, true
+			return r, false, ssaOK, ""
 		}
 	} else {
 		base0 := phys[defs[0]]
-		if base0 != NoReg && !rangesOverlap(base0, base0+uint16(k), forbidStart, forbidEnd) {
+		if !rangesOverlap(base0, base0+uint16(k), forbidStart, forbidEnd) {
 			contig := true
 			for i := 1; i < k; i++ {
 				if phys[defs[i]] != base0+uint16(i) {
@@ -1444,7 +1608,7 @@ func (f *SSAFunc) prepareContigDefs(
 				}
 			}
 			if contig {
-				return base0, false, true
+				return base0, false, ssaOK, ""
 			}
 		}
 	}
@@ -1454,9 +1618,9 @@ func (f *SSAFunc) prepareContigDefs(
 	}
 	win, ok := f.allocContigWindow(k, 0, busy, maxReg)
 	if !ok {
-		return NoReg, false, false
+		return NoReg, false, ssaSkipBudget, "register file exhausted allocating contiguous result window"
 	}
-	return win, true, true
+	return win, true, ssaOK, ""
 }
 
 func emitContigDefPostMoves(
@@ -1489,9 +1653,9 @@ func (f *SSAFunc) emitLoweredBuiltinCall(
 	liv *ssaLiveness,
 	maxReg *uint16,
 	emit func(Inst, token.LnColPos) int,
-	emitContigArgs func([]int32, *SSAInst, uint16, bool, bool) (uint16, bool),
+	emitContigArgs func([]int32, *SSAInst, uint16, bool, bool) (uint16, ssaStatus, string),
 	cloneOrUpdateSiteRetBase func(uint16, uint16) (uint16, bool),
-) bool {
+) (ssaStatus, string) {
 	defs := collectPrimaryAndExtraDefs(inst)
 	var argBase uint16
 	var forbidStart, forbidEnd uint16
@@ -1515,12 +1679,13 @@ func (f *SSAFunc) emitLoweredBuiltinCall(
 				}
 			}
 		}
-		var ok bool
+		var st ssaStatus
+		var msg string
 		// Keep builtin arg window outside pinned local slots so v.SetLocal(...)
 		// inside a host builtin can never alias or mutate its own args slice.
-		argBase, ok = emitContigArgs(inst.Args, inst, alloc.maxPinnedPlus1, true, forceCopy)
-		if !ok {
-			return false
+		argBase, st, msg = emitContigArgs(inst.Args, inst, alloc.maxPinnedPlus1, true, forceCopy)
+		if st != ssaOK {
+			return st, msg
 		}
 		// Keep dst strictly disjoint from [argBase, argBase+argc) for ALL value-returning
 		// builtin calls so an early write to dst[0] can never corrupt args[i].
@@ -1540,14 +1705,16 @@ func (f *SSAFunc) emitLoweredBuiltinCall(
 			// so dst[i] vs v.SetLocal(...) ordering inside host builtins stays exact.
 			retBase = origPinnedRetBase
 		} else {
-			var ok bool
-			retBase, needPostMoves, ok = f.prepareContigDefs(defs, inst, phys, liv, maxReg, forbidStart, forbidEnd)
-			if !ok {
-				return false
+			var st ssaStatus
+			var msg string
+			retBase, needPostMoves, st, msg = f.prepareContigDefs(defs, inst, phys, liv, maxReg, forbidStart, forbidEnd)
+			if st != ssaOK {
+				return st, msg
 			}
+			var ok bool
 			siteID, ok = cloneOrUpdateSiteRetBase(siteID, retBase)
 			if !ok {
-				return false
+				return ssaSkipBudget, "call site table limit exceeded"
 			}
 		}
 	}
@@ -1561,6 +1728,9 @@ func (f *SSAFunc) emitLoweredBuiltinCall(
 	if pinnedRet {
 		for _, d := range defs {
 			if d >= 0 && alloc.needsCopyFromOrig[d] {
+				if phys[d] == NoReg {
+					return ssaInternalError, fmt.Sprintf("unallocated pinned builtin def v%d", d)
+				}
 				emit(EncodeABC(OpMove, phys[d], f.Values[d].OrigReg, 0, 0), token.InvalidLnColPos)
 			}
 		}
@@ -1571,10 +1741,13 @@ func (f *SSAFunc) emitLoweredBuiltinCall(
 	// If any SetLocal-clobbered active local was allocated to a temp register, refresh it from OrigReg.
 	for _, cid := range inst.ClobDefs {
 		if cid >= 0 && alloc.needsCopyFromOrig[cid] {
+			if phys[cid] == NoReg {
+				return ssaInternalError, fmt.Sprintf("unallocated clobber def v%d", cid)
+			}
 			emit(EncodeABC(OpMove, phys[cid], f.Values[cid].OrigReg, 0, 0), token.InvalidLnColPos)
 		}
 	}
-	return true
+	return ssaOK, ""
 }
 
 func (f *SSAFunc) emitLoweredCallFn(
@@ -1584,17 +1757,18 @@ func (f *SSAFunc) emitLoweredCallFn(
 	liv *ssaLiveness,
 	maxReg *uint16,
 	emit func(Inst, token.LnColPos) int,
-	emitContigArgs func([]int32, *SSAInst, uint16, bool, bool) (uint16, bool),
-) bool {
+	emitContigArgs func([]int32, *SSAInst, uint16, bool, bool) (uint16, ssaStatus, string),
+) (ssaStatus, string) {
 	defs := collectPrimaryAndExtraDefs(inst)
 	isMultiBuf := inst.ImmC == NoReg && inst.Aux == MultiBufRetCount
 	retBase := inst.ImmC
 	needPostMoves := false
 	if !isMultiBuf && len(defs) > 0 {
-		var ok bool
-		retBase, needPostMoves, ok = f.prepareContigDefs(defs, inst, phys, liv, maxReg, 0, 0)
-		if !ok {
-			return false
+		var st ssaStatus
+		var msg string
+		retBase, needPostMoves, st, msg = f.prepareContigDefs(defs, inst, phys, liv, maxReg, 0, 0)
+		if st != ssaOK {
+			return st, msg
 		}
 	}
 
@@ -1616,15 +1790,16 @@ func (f *SSAFunc) emitLoweredCallFn(
 
 	var argBase uint16
 	if len(inst.Args) > 0 {
-		var ok bool
-		argBase, ok = emitContigArgs(inst.Args, inst, minArgBase, true, false)
-		if !ok {
-			return false
+		var st ssaStatus
+		var msg string
+		argBase, st, msg = emitContigArgs(inst.Args, inst, minArgBase, true, false)
+		if st != ssaOK {
+			return st, msg
 		}
 	} else {
 		argBase = minArgBase
 		if argBase >= NoReg {
-			return false
+			return ssaSkipBudget, "register file exhausted allocating OpCallFn argBase"
 		}
 		if argBase+1 > *maxReg {
 			*maxReg = argBase + 1
@@ -1656,7 +1831,7 @@ func (f *SSAFunc) emitLoweredCallFn(
 		origReg := f.Values[cid].OrigReg
 		if uint32(origReg) >= guaranteedWipeEnd {
 			if used {
-				return false
+				return ssaSkipUnsupported, "dynamic regHigh clobber read past guaranteed OpCallFn wipe range"
 			}
 			continue
 		}
@@ -1670,14 +1845,19 @@ func (f *SSAFunc) emitLoweredCallFn(
 			emit(EncodeABC(OpLoadUnbound, origReg, 0, 0, 0), token.InvalidLnColPos)
 		}
 	}
-	return true
+	return ssaOK, ""
 }
 
 // ---- Program-Level SSA Pipeline Integration ----
 
 func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
+	committed, _ := optimizeProgramSSAInternal(prog, ssaOut)
+	return committed
+}
+
+func optimizeProgramSSAInternal(prog *Program, ssaOut *string) (committed bool, anyBudgetSkipped bool) {
 	if prog == nil || len(prog.Code) == 0 || len(prog.Functions) == 0 {
-		return false
+		return false, false
 	}
 
 	// Count CallSite references program-wide so sites shared across functions are
@@ -1692,42 +1872,63 @@ func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
 
 	numFns := len(prog.Functions)
 	ssaFuncs := make([]*SSAFunc, numFns)
+	fnStatus := make([]ssaStatus, numFns)
+	fnReason := make([]string, numFns)
 	lowered := make([]loweredFunc, numFns)
 	stagedPasses := make([]string, numFns)
 
 	anyChanged := false
 	for fnIdx := range prog.Functions {
-		f := buildSSAFunc(prog, fnIdx)
+		f, st, reason := buildSSAFuncWithStatus(prog, fnIdx)
 		if f == nil {
+			fnStatus[fnIdx] = st
+			fnReason[fnIdx] = reason
+			if st == ssaSkipBudget {
+				anyBudgetSkipped = true
+			} else if st == ssaInternalError {
+				reportSSAInternalError(prog, fnIdx, reason)
+			}
 			continue
 		}
-		optChanged := f.optimize()
-		ssaFuncs[fnIdx] = f
+		optChanged, optSt := f.optimize()
+		if optSt != ssaOK {
+			fnStatus[fnIdx] = optSt
+			fnReason[fnIdx] = optSt.String()
+			if optSt == ssaSkipBudget {
+				anyBudgetSkipped = true
+			} else if optSt == ssaInternalError {
+				reportSSAInternalError(prog, fnIdx, fnReason[fnIdx])
+			}
+			continue
+		}
 
 		lf := f.lower(progSiteRefCount)
-		if lf.ok && (optChanged || lf.maxRegs < prog.Functions[fnIdx].MaxRegs) {
+		if !lf.ok {
+			fnStatus[fnIdx] = lf.status
+			fnReason[fnIdx] = lf.errMsg
+			if lf.status == ssaSkipBudget {
+				anyBudgetSkipped = true
+			} else if lf.status == ssaInternalError {
+				reportSSAInternalError(prog, fnIdx, lf.errMsg)
+			}
+			continue
+		}
+
+		ssaFuncs[fnIdx] = f
+		fnStatus[fnIdx] = ssaOK
+		minMaxRegs := lf.maxRegs
+		if prog.Functions[fnIdx].trampolineMaxRegs > minMaxRegs {
+			minMaxRegs = prog.Functions[fnIdx].trampolineMaxRegs
+		}
+		if optChanged || minMaxRegs < prog.Functions[fnIdx].MaxRegs {
 			lowered[fnIdx] = lf
 			stagedPasses[fnIdx] = strings.Join(f.Passes, "; ")
 			anyChanged = true
 		}
 	}
 
-	if ssaOut != nil {
-		var sb strings.Builder
-		_, _ = fmt.Fprintf(&sb, "SSA Program: %s\n", prog.Name)
-		_, _ = fmt.Fprintf(&sb, "  Profile: %s  Functions: %d\n", prog.Profile.String(), len(prog.Functions))
-		for fnIdx, f := range ssaFuncs {
-			if f != nil {
-				sb.WriteString(f.FormatSSA())
-			} else if fnIdx < len(prog.Functions) {
-				_, _ = fmt.Fprintf(&sb, "ssa fn #%d %q  (unmodified)\n", fnIdx, prog.Functions[fnIdx].Name)
-			}
-		}
-		*ssaOut = sb.String()
-	}
-
 	if !anyChanged {
-		return false
+		return false, anyBudgetSkipped
 	}
 
 	// Reassemble full Program.Code, Positions, Functions, CallSites, SliceSpecs,
@@ -1740,21 +1941,23 @@ func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
 	totalExtraSlices := 0
 	totalExtraConsts := 0
 	for fnIdx := range prog.Functions {
+		_, oldBodyEnd := funcBodyBounds(prog, fnIdx)
+		oldStart, oldEnd := funcCodeBounds(prog, fnIdx)
+		trampLen := int(oldEnd - oldBodyEnd)
 		if lowered[fnIdx].ok {
-			totalLen += len(lowered[fnIdx].code)
+			totalLen += len(lowered[fnIdx].code) + trampLen
 			totalExtraSites += len(lowered[fnIdx].extraSites)
 			totalExtraSlices += len(lowered[fnIdx].extraSlices)
 			totalExtraConsts += len(lowered[fnIdx].extraConsts)
 		} else {
-			s, e := funcCodeBounds(prog, fnIdx)
-			totalLen += int(e - s)
+			totalLen += int(oldEnd - oldStart)
 		}
 	}
-	if totalLen == 0 || totalLen > math.MaxUint16+1 ||
-		origSiteCount+totalExtraSites > math.MaxUint16+1 ||
-		origSliceCount+totalExtraSlices > math.MaxUint16+1 ||
-		origConstCount+totalExtraConsts > math.MaxUint16+1 {
-		return false
+	if totalLen == 0 || totalLen > maxCodeLen ||
+		origSiteCount+totalExtraSites > maxCodeLen ||
+		origSliceCount+totalExtraSlices > maxCodeLen ||
+		origConstCount+totalExtraConsts > maxCodeLen {
+		return false, true
 	}
 
 	newCode := make([]Inst, 0, totalLen)
@@ -1775,6 +1978,8 @@ func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
 	for fnIdx := range prog.Functions {
 		fn := &newFuncs[fnIdx]
 		oldStart, oldEnd := funcCodeBounds(prog, fnIdx)
+		_, oldBodyEnd := funcBodyBounds(prog, fnIdx)
+		trampLen := int(oldEnd - oldBodyEnd)
 		newStart := uint32(len(newCode))
 
 		var fnPCMap []uint32
@@ -1785,7 +1990,7 @@ func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
 				if instHasJumpTarget(op) {
 					absTarget := newStart + uint32(inst.C())
 					if absTarget > math.MaxUint16 {
-						return false
+						return false, true
 					}
 					inst = inst.SetC(uint16(absTarget))
 				} else if (op == OpCallBuiltin || op == OpCallRawBuiltin) && int(inst.C()) >= origSiteCount {
@@ -1813,14 +2018,17 @@ func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
 			constShift += len(lf.extraConsts)
 
 			fn.MaxRegs = lf.maxRegs
+			if fn.trampolineMaxRegs > fn.MaxRegs {
+				fn.MaxRegs = fn.trampolineMaxRegs
+			}
 			fnPCMap = make([]uint32, len(lf.pcMap))
 			for i, relNew := range lf.pcMap {
 				fnPCMap[i] = newStart + relNew
 			}
 		} else {
-			fnLen := int(oldEnd - oldStart)
-			fnPCMap = make([]uint32, fnLen+1)
-			for rel := 0; rel < fnLen; rel++ {
+			bodyLen := int(oldBodyEnd - oldStart)
+			fnPCMap = make([]uint32, bodyLen+1)
+			for rel := 0; rel < bodyLen; rel++ {
 				oldPC := oldStart + uint32(rel)
 				fnPCMap[rel] = newStart + uint32(rel)
 				inst := oldCode[oldPC]
@@ -1828,7 +2036,7 @@ func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
 					relTarget := uint32(inst.C()) - oldStart
 					absTarget := newStart + relTarget
 					if absTarget > math.MaxUint16 {
-						return false
+						return false, true
 					}
 					inst = inst.SetC(uint16(absTarget))
 				}
@@ -1839,7 +2047,45 @@ func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
 					newPos = append(newPos, token.InvalidLnColPos)
 				}
 			}
-			fnPCMap[fnLen] = newStart + uint32(fnLen)
+			fnPCMap[bodyLen] = newStart + uint32(bodyLen)
+		}
+
+		// Preserve trailing default-arg entry trampolines [oldBodyEnd, oldEnd) verbatim,
+		// remapping internal jumps and the final OpJump StartPC cleanly.
+		if trampLen > 0 {
+			newBodyEnd := uint32(len(newCode))
+			for oldPC := oldBodyEnd; oldPC < oldEnd; oldPC++ {
+				inst := oldCode[oldPC]
+				if instHasJumpTarget(inst.Op()) {
+					oldTarget := uint32(inst.C())
+					var absTarget uint32
+					if oldTarget == oldStart {
+						absTarget = newStart
+					} else if oldTarget >= oldBodyEnd && oldTarget < oldEnd {
+						absTarget = newBodyEnd + (oldTarget - oldBodyEnd)
+					} else {
+						reportSSAInternalError(prog, fnIdx, fmt.Sprintf("trampoline jump target %d outside [%d,%d) and StartPC %d", oldTarget, oldBodyEnd, oldEnd, oldStart))
+						return false, anyBudgetSkipped
+					}
+					if absTarget > math.MaxUint16 {
+						return false, true
+					}
+					inst = inst.SetC(uint16(absTarget))
+				}
+				newCode = append(newCode, inst)
+				if int(oldPC) < len(oldPos) {
+					newPos = append(newPos, oldPos[oldPC])
+				} else {
+					newPos = append(newPos, token.InvalidLnColPos)
+				}
+			}
+			if len(fn.DefaultEntryPCs) > 0 {
+				newEntries := make([]uint32, len(fn.DefaultEntryPCs))
+				for j, oldEntry := range fn.DefaultEntryPCs {
+					newEntries[j] = newBodyEnd + (oldEntry - oldBodyEnd)
+				}
+				fn.DefaultEntryPCs = newEntries
+			}
 		}
 
 		fn.StartPC = newStart
@@ -1865,7 +2111,28 @@ func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
 	prog.Functions = newFuncs
 	prog.Code = newCode
 	prog.Positions = newPos
-	return true
+
+	// Write ssaOut ONLY AFTER transactional commit succeeds so callers never see
+	// uncommitted SSA IR if lowering or program reassembly rolled back.
+	if ssaOut != nil {
+		var sb strings.Builder
+		_, _ = fmt.Fprintf(&sb, "SSA Program: %s\n", prog.Name)
+		_, _ = fmt.Fprintf(&sb, "  Profile: %s  Functions: %d\n", prog.Profile.String(), len(prog.Functions))
+		for fnIdx := range prog.Functions {
+			if ssaFuncs[fnIdx] != nil {
+				sb.WriteString(ssaFuncs[fnIdx].FormatSSA())
+			} else {
+				reason := fnReason[fnIdx]
+				if reason == "" {
+					reason = fnStatus[fnIdx].String()
+				}
+				_, _ = fmt.Fprintf(&sb, "ssa fn #%d %q  (skipped: %s)\n", fnIdx, prog.Functions[fnIdx].Name, reason)
+			}
+		}
+		*ssaOut = sb.String()
+	}
+
+	return true, anyBudgetSkipped
 }
 
 func remapSingleFnMetadata(fn *FunctionProto, oldStart uint32, fnPCMap []uint32) {

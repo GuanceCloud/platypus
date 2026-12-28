@@ -1097,6 +1097,11 @@ func (p *rdParser) parsePostfix() *ast.Node {
 					Start: p.posCache.LnCol(memberTk.Pos),
 				})
 				for p.cur.Typ == LEFT_BRACKET {
+					chainLen++
+					if chainLen > maxExprChainLen {
+						p.addErrAt(p.cur, "postfix chain length exceeds maximum (%d)", maxExprChainLen)
+						return nil
+					}
 					next := p.parseIndexOnly(memberNode)
 					if next == nil {
 						return nil
@@ -1111,7 +1116,7 @@ func (p *rdParser) parsePostfix() *ast.Node {
 				continue
 			}
 			p.advance()
-			attr := p.parseAttrMember()
+			attr := p.parseAttrMember(&chainLen)
 			if attr == nil {
 				return nil
 			}
@@ -1127,20 +1132,43 @@ func (p *rdParser) parsePostfix() *ast.Node {
 	}
 }
 
-// parseAttrMember parses the right-hand side of `.` in `a.b` or `a.b[0][1]`,
-// keeping the exact AST shape required by legacy fn_json / fn_delete:
+// parseAttrMember parses the right-hand side of `.` in `a.b`, `a.b[0][1]`, or
+// `a..[0]` (matching gram.y attr_expr: ... DOT index_expr), keeping the exact
+// AST shape required by legacy fn_json / fn_delete:
 // AttrExpr{Obj: a, Attr: IndexExpr{Obj: b, Index: [0, 1]}}.
-func (p *rdParser) parseAttrMember() *ast.Node {
-	if p.cur.Typ != ID && p.cur.Typ != QUOTED_STRING {
-		p.addErrAt(p.cur, "unexpected: %s after '.', expected identifier", p.cur.desc())
-		return nil
+func (p *rdParser) parseAttrMember(chainLen *int) *ast.Node {
+	var cur *ast.Node
+	if p.cur.Typ == DOT {
+		dotTk := p.advance()
+		if p.cur.Typ != LEFT_BRACKET {
+			p.addErrAt(p.cur, "unexpected: %s after '%s', expected '['", p.cur.desc(), dotTk.Val)
+			return nil
+		}
+		*chainLen++
+		if *chainLen > maxExprChainLen {
+			p.addErrAt(p.cur, "postfix chain length exceeds maximum (%d)", maxExprChainLen)
+			return nil
+		}
+		cur = p.parseIndexOnly(nil)
+		if cur == nil {
+			return nil
+		}
+	} else {
+		if p.cur.Typ != ID && p.cur.Typ != QUOTED_STRING {
+			p.addErrAt(p.cur, "unexpected: %s after '.', expected identifier", p.cur.desc())
+			return nil
+		}
+		cur = p.parseIdentifier()
+		if cur == nil {
+			return nil
+		}
 	}
-	idNode := p.parseIdentifier()
-	if idNode == nil {
-		return nil
-	}
-	cur := idNode
 	for p.cur.Typ == LEFT_BRACKET {
+		*chainLen++
+		if *chainLen > maxExprChainLen {
+			p.addErrAt(p.cur, "postfix chain length exceeds maximum (%d)", maxExprChainLen)
+			return nil
+		}
 		next := p.parseIndexOnly(cur)
 		if next == nil {
 			return nil
@@ -1277,7 +1305,7 @@ func (p *rdParser) buildNumberLiteral(tk Item) *ast.Node {
 	})
 }
 
-func (p *rdParser) parseQualifiedCallArgs(nsIdent *ast.Identifier, fnTk Item) *ast.Node {
+func (p *rdParser) parseCallArgList(context string) (Item, []*ast.Node, Item, bool) {
 	lp := p.advance() // LEFT_PAREN
 	p.skipEOLs()
 
@@ -1286,23 +1314,33 @@ func (p *rdParser) parseQualifiedCallArgs(nsIdent *ast.Identifier, fnTk Item) *a
 		for {
 			arg := p.parseSingleCallArg()
 			if arg == nil {
-				return nil
+				return Item{}, nil, Item{}, false
 			}
 			args = append(args, arg)
-			p.skipEOLs()
+			// Match gram.y call_expr / function_args: EOL is allowed before ')'
+			// and after ',', but NOT between an argument and ','.
 			if p.cur.Typ == COMMA {
 				p.advance()
 				p.skipEOLs()
 				if p.cur.Typ == RIGHT_PAREN {
-					break
+					break // trailing comma allowed
 				}
 				continue
 			}
+			p.skipEOLs()
 			break
 		}
 	}
 
-	rp, ok := p.expect(RIGHT_PAREN, "qualified function call")
+	rp, ok := p.expect(RIGHT_PAREN, context)
+	if !ok {
+		return Item{}, nil, Item{}, false
+	}
+	return lp, args, rp, true
+}
+
+func (p *rdParser) parseQualifiedCallArgs(nsIdent *ast.Identifier, fnTk Item) *ast.Node {
+	lp, args, rp, ok := p.parseCallArgList("qualified function call")
 	if !ok {
 		return nil
 	}
@@ -1318,31 +1356,7 @@ func (p *rdParser) parseQualifiedCallArgs(nsIdent *ast.Identifier, fnTk Item) *a
 }
 
 func (p *rdParser) parseCallArgs(fnIdent *ast.Node) *ast.Node {
-	lp := p.advance() // LEFT_PAREN
-	p.skipEOLs()
-
-	var args []*ast.Node
-	if p.cur.Typ != RIGHT_PAREN {
-		for {
-			arg := p.parseSingleCallArg()
-			if arg == nil {
-				return nil
-			}
-			args = append(args, arg)
-			p.skipEOLs()
-			if p.cur.Typ == COMMA {
-				p.advance()
-				p.skipEOLs()
-				if p.cur.Typ == RIGHT_PAREN {
-					break // trailing comma allowed
-				}
-				continue
-			}
-			break
-		}
-	}
-
-	rp, ok := p.expect(RIGHT_PAREN, "function call")
+	lp, args, rp, ok := p.parseCallArgList("function call")
 	if !ok {
 		return nil
 	}
@@ -1445,7 +1459,16 @@ func (p *rdParser) parseIndexOrSlice(obj *ast.Node) *ast.Node {
 		if startNode == nil {
 			return nil
 		}
-		p.skipEOLs()
+		// Match gram.y: index_expr allows EOL before ']', but slice_expr forbids
+		// EOL before ':' (so `a[1\n]` is a valid index while `a[1\n:2]` is rejected).
+		if p.cur.Typ == EOL {
+			p.skipEOLs()
+			rb, ok := p.expect(RIGHT_BRACKET, "index expression")
+			if !ok {
+				return nil
+			}
+			return p.buildIndexNode(obj, lb, startNode, rb)
+		}
 		// Plain index expression: obj[idx]
 		if p.cur.Typ == RIGHT_BRACKET {
 			rb := p.advance()
@@ -1454,6 +1477,8 @@ func (p *rdParser) parseIndexOrSlice(obj *ast.Node) *ast.Node {
 	}
 
 	// Slice expression: obj[start:end] or obj[start:end:step]
+	// Match gram.y slice_expr: SPACE_EOLS is permitted after '[' and after each ':',
+	// but NOT after end or step expressions.
 	if _, ok := p.expect(COLON, "slice expression"); !ok {
 		return nil
 	}
@@ -1465,7 +1490,6 @@ func (p *rdParser) parseIndexOrSlice(obj *ast.Node) *ast.Node {
 		if endNode == nil {
 			return nil
 		}
-		p.skipEOLs()
 	}
 
 	colon2 := false
@@ -1479,7 +1503,6 @@ func (p *rdParser) parseIndexOrSlice(obj *ast.Node) *ast.Node {
 			if stepNode == nil {
 				return nil
 			}
-			p.skipEOLs()
 		}
 	}
 
