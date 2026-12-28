@@ -49,17 +49,19 @@ type mapEntry struct {
 type mapKind uint8
 
 const (
-	mapKindHash mapKind = iota // backed by ObjectStore.Maps[idx] (Go map[string]Value)
-	mapKindFlat                // backed by mapSlot.entries ([]mapEntry, len <= smallMapMaxEntries)
-	mapKindHost                // backed by mapSlot.host (Go map[string]any, lazy read/write-through)
+	mapKindHash  mapKind = iota // backed by ObjectStore.Maps[idx] (Go map[string]Value)
+	mapKindFlat                 // backed by mapSlot.entries ([]mapEntry, len <= smallMapMaxEntries)
+	mapKindHost                 // backed by mapSlot.host (Go map[string]any, lazy read/write-through)
+	mapKindConst                // backed by immutable Program.ConstMaps entry (slot-indirection COW)
 )
 
 type mapSlot struct {
 	kind     mapKind
 	inArena  bool           // true if entries was carved from ObjectStore.mapEntryArena
-	hostSync bool           // true if hash/flat map is write-through synced to mapSlot.host
+	hostSync bool           // true if hash/flat/const map is write-through synced to mapSlot.host
 	entries  []mapEntry     // valid when kind == mapKindFlat
 	host     map[string]any // non-nil when backed by or write-through attached to host map[string]any
+	constMap *ConstMap      // valid when kind == mapKindConst
 }
 
 var (
@@ -392,6 +394,68 @@ func (s *ObjectStore) allocFlatMapExact(n int) (uint32, []mapEntry) {
 	return uint32(len(s.mapSlots)), entries
 }
 
+// allocConstMapSlot allocates a lightweight ObjectStore mapSlot backed by an
+// immutable Program.ConstMap. Reads hit the shared ConstMap with zero heap
+// allocations; any subsequent mutation promotes this slot in-place (COW) so
+// all aliases sharing the returned ref observe the write.
+func (s *ObjectStore) allocConstMapSlot(cm *ConstMap) uint32 {
+	s.Maps = append(s.Maps, nil)
+	s.mapSlots = append(s.mapSlots, mapSlot{
+		kind:     mapKindConst,
+		constMap: cm,
+	})
+	s.dirty = true
+	return uint32(len(s.mapSlots))
+}
+
+func (s *ObjectStore) promoteConstToFlat(ref uint32, extraCap int) []mapEntry {
+	idx := ref - 1
+	slot := &s.mapSlots[idx]
+	src := slot.constMap.Entries
+	capHint := len(src) + extraCap
+	if capHint < initSmallMapCap {
+		capHint = initSmallMapCap
+	}
+	if capHint > smallMapMaxEntries {
+		capHint = smallMapMaxEntries
+	}
+	entries, inArena := s.allocMapEntries(len(src), capHint)
+	copy(entries, src)
+	slot.kind = mapKindFlat
+	slot.inArena = inArena
+	slot.entries = entries
+	slot.constMap = nil
+	return entries
+}
+
+func (s *ObjectStore) promoteConstToHash(ref uint32, poolable bool, extraCap int) map[string]Value {
+	idx := ref - 1
+	slot := &s.mapSlots[idx]
+	src := slot.constMap.Entries
+	capHint := len(src) + extraCap
+	var m map[string]Value
+	if poolable && capHint <= maxPooledMapEntries && len(s.freeMaps) > 0 {
+		last := len(s.freeMaps) - 1
+		m = s.freeMaps[last]
+		s.freeMaps[last] = nil
+		s.freeMaps = s.freeMaps[:last]
+	} else {
+		m = make(map[string]Value, capHint)
+	}
+	for i := range src {
+		m[src[i].key] = src[i].val
+	}
+	slot.constMap = nil
+	slot.kind = mapKindHash
+	s.Maps[idx] = m
+	if poolable && capHint <= maxPooledMapEntries && idx < 64 {
+		s.mapPoolable |= uint64(1) << uint(idx)
+	} else {
+		s.markMapUnpoolable(ref)
+	}
+	return m
+}
+
 // allocHashMap allocates a VM-owned Go hash map eligible for bounded cleared
 // recycling on Reset when initCap <= maxPooledMapEntries.
 func (s *ObjectStore) allocHashMap(initCap int) (uint32, map[string]Value) {
@@ -465,6 +529,19 @@ func (s *ObjectStore) MapGet(ref uint32, key string) (Value, bool) {
 	case mapKindHash:
 		val, ok := s.Maps[ref-1][key]
 		return val, ok
+	case mapKindConst:
+		cm := slot.constMap
+		if cm.Hash != nil {
+			val, ok := cm.Hash[key]
+			return val, ok
+		}
+		entries := cm.Entries
+		for i := range entries {
+			if entries[i].key == key {
+				return entries[i].val, true
+			}
+		}
+		return Value{}, false
 	default:
 		return s.mapGetHost(slot.host, key)
 	}
@@ -496,6 +573,19 @@ func (s *ObjectStore) MapHas(ref uint32, key string) bool {
 	case mapKindHash:
 		_, ok := s.Maps[ref-1][key]
 		return ok
+	case mapKindConst:
+		cm := slot.constMap
+		if cm.Hash != nil {
+			_, ok := cm.Hash[key]
+			return ok
+		}
+		entries := cm.Entries
+		for i := range entries {
+			if entries[i].key == key {
+				return true
+			}
+		}
+		return false
 	default:
 		_, ok := slot.host[key]
 		return ok
@@ -595,6 +685,30 @@ func (s *ObjectStore) mapSetEntry(ref uint32, key string, val Value, hasHost boo
 		}
 		return nil
 
+	case mapKindConst:
+		cm := slot.constMap
+		if cm.Hash == nil && len(cm.Entries) < smallMapMaxEntries {
+			s.promoteConstToFlat(ref, 1)
+			return s.mapSetEntry(ref, key, val, hasHost, goVal)
+		}
+		if cm.Hash == nil {
+			for i := range cm.Entries {
+				if cm.Entries[i].key == key {
+					s.promoteConstToFlat(ref, 0)
+					return s.mapSetEntry(ref, key, val, hasHost, goVal)
+				}
+			}
+		}
+		m := s.promoteConstToHash(ref, true, 4)
+		m[key] = val
+		if len(m) > maxPooledMapEntries {
+			s.markMapUnpoolable(ref)
+		}
+		if hasHost {
+			s.mapSlots[idx].host[key] = goVal
+		}
+		return nil
+
 	default: // mapKindHost
 		slot.host[key] = goVal
 		return nil
@@ -637,6 +751,16 @@ func (s *ObjectStore) MapDelete(ref uint32, key string) bool {
 			delete(slot.host, key)
 		}
 		return true
+	case mapKindConst:
+		if !s.MapHas(ref, key) {
+			return false
+		}
+		if slot.constMap.Hash == nil {
+			s.promoteConstToFlat(ref, 0)
+		} else {
+			s.promoteConstToHash(ref, true, 0)
+		}
+		return s.MapDelete(ref, key)
 	default: // mapKindHost
 		if _, exists := slot.host[key]; !exists {
 			return false
@@ -658,6 +782,8 @@ func (s *ObjectStore) MapLen(ref uint32) (int, bool) {
 		return len(slot.entries), true
 	case mapKindHash:
 		return len(s.Maps[ref-1]), true
+	case mapKindConst:
+		return len(slot.constMap.Entries), true
 	default:
 		return len(slot.host), true
 	}
@@ -699,6 +825,25 @@ func (s *ObjectStore) MapRange(ref uint32, fn func(key string, val Value) bool) 
 			}
 		}
 		return true
+	case mapKindConst:
+		entries := slot.constMap.Entries
+		for i := range entries {
+			k := entries[i].key
+			var cur Value
+			if s.mapSlots[ref-1].kind == mapKindConst {
+				cur = entries[i].val
+			} else {
+				var ok bool
+				cur, ok = s.MapGet(ref, k)
+				if !ok {
+					continue
+				}
+			}
+			if !fn(k, cur) {
+				return true
+			}
+		}
+		return true
 	default: // mapKindHost
 		host := slot.host
 		for k, rawV := range host {
@@ -735,6 +880,12 @@ func (s *ObjectStore) appendMapKeys(ref uint32, dst []string) ([]string, bool) {
 			dst = append(dst, k)
 		}
 		return dst, len(m) <= 1
+	case mapKindConst:
+		entries := slot.constMap.Entries
+		for i := range entries {
+			dst = append(dst, entries[i].key)
+		}
+		return dst, true
 	default: // mapKindHost
 		host := slot.host
 		for k := range host {
@@ -996,6 +1147,22 @@ func (s *ObjectStore) syncMapSlotToHost(idx uint32, depth int, seen map[objKey]a
 	if seen != nil {
 		seen[key] = host
 	}
+	if slot.kind == mapKindConst {
+		entries := slot.constMap.Entries
+		for k := range host {
+			if !s.MapHas(idx+1, k) {
+				delete(host, k)
+			}
+		}
+		for i := range entries {
+			goVal, err := s.toAnyForHostWrite(entries[i].val, depth+1, seen)
+			if err != nil {
+				return nil, err
+			}
+			host[entries[i].key] = goVal
+		}
+		return host, nil
+	}
 	if slot.kind == mapKindHash {
 		vmMap := s.Maps[idx]
 		converted := make(map[string]any, len(vmMap))
@@ -1140,7 +1307,17 @@ func (s *ObjectStore) toAnyForHostWrite(val Value, depth int, seen map[objKey]an
 			}
 			delete(seen, key)
 		}
-		if slot.kind == mapKindFlat {
+		if slot.kind == mapKindConst {
+			entries := slot.constMap.Entries
+			for i := range entries {
+				goElem, err := s.toAnyForHostWrite(entries[i].val, depth+1, seen)
+				if err != nil {
+					rollbackMap()
+					return nil, err
+				}
+				out[entries[i].key] = goElem
+			}
+		} else if slot.kind == mapKindFlat {
 			entries := slot.entries
 			for i := range entries {
 				goElem, err := s.toAnyForHostWrite(entries[i].val, depth+1, seen)
@@ -1350,6 +1527,14 @@ func (s *ObjectStore) equalMapsRec(a, b Value, depth int, visited map[eqPair]str
 			}
 		}
 		return true
+	case mapKindConst:
+		entries := slotA.constMap.Entries
+		for i := range entries {
+			if !s.equalMapEntry(b.Ref, entries[i].key, entries[i].val, pair, depth, &visited) {
+				return false
+			}
+		}
+		return true
 	default: // mapKindHost
 		host := slotA.host
 		for k, rawA := range host {
@@ -1453,6 +1638,13 @@ func (s *ObjectStore) refreshHostSyncAfterBridge(skipLists map[uint32][]any, ski
 			continue
 		}
 		host := slot.host
+		if slot.kind == mapKindConst {
+			if slot.constMap.Hash == nil {
+				s.promoteConstToFlat(ref, 0)
+			} else {
+				s.promoteConstToHash(ref, false, 0)
+			}
+		}
 		if slot.kind == mapKindHash {
 			vmMap := s.Maps[idx]
 			for k := range vmMap {
@@ -1496,6 +1688,13 @@ func (s *ObjectStore) syncMapFromBridgeVM(ref uint32, goMap map[string]any, conv
 	if slot.kind == mapKindHost {
 		// goMap was passed directly as slot.host; in-place mutations are already live.
 		return nil
+	}
+	if slot.kind == mapKindConst {
+		if slot.constMap.Hash == nil {
+			s.promoteConstToFlat(ref, 0)
+		} else {
+			s.promoteConstToHash(ref, true, 0)
+		}
 	}
 	if slot.kind == mapKindFlat {
 		entries := slot.entries
@@ -1553,6 +1752,10 @@ func (s *ObjectStore) syncMapHostAfterBridge(ref uint32, goMap map[string]any) e
 func (s *ObjectStore) linkUnlinkedMapHostChildren(idx uint32) error {
 	slot := &s.mapSlots[idx]
 	host := slot.host
+	if slot.kind == mapKindConst {
+		// ConstMap holds only scalar values; no child containers to link.
+		return nil
+	}
 	if slot.kind == mapKindFlat {
 		entries := slot.entries
 		for i := range entries {

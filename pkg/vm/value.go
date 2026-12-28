@@ -262,8 +262,8 @@ const (
 	maxPooledListSlots  = 128
 	maxPooledMapSlots   = 128
 	maxPooledExtSlots   = 64
-	maxPooledFreeMaps   = 8
-	maxPooledMapEntries = 16
+	maxPooledFreeMaps   = 16
+	maxPooledMapEntries = 64
 	maxContainerDepth   = 512
 )
 
@@ -310,6 +310,9 @@ type ObjectStore struct {
 
 // ListSlice returns the backing slice for a KindList Value, supporting
 // immutable Program.ConstLists, VM lists, and lazy host lists.
+// Arena-backed VM lists are detached onto the heap so the returned slice
+// remains safe if retained past VM.Reset; use ListReadOnly when iterating
+// without retaining or mutating.
 func (s *ObjectStore) ListSlice(v Value) ([]Value, bool) {
 	if v.Flags&ValueFlagConstList != 0 {
 		if v.Ref == 0 || int(v.Ref) > len(s.ConstLists) {
@@ -318,6 +321,34 @@ func (s *ObjectStore) ListSlice(v Value) ([]Value, bool) {
 		return s.ConstLists[v.Ref-1], true
 	}
 	return s.GetList(v.Ref)
+}
+
+// ListReadOnly returns a read-only slice view for a KindList Value without
+// detaching arena-backed VM lists onto the heap. Callers must NOT mutate
+// elements of the returned slice or retain it past VM.Reset.
+func (s *ObjectStore) ListReadOnly(v Value) ([]Value, bool) {
+	if v.Flags&ValueFlagConstList != 0 {
+		if v.Ref == 0 || int(v.Ref) > len(s.ConstLists) {
+			return nil, false
+		}
+		return s.ConstLists[v.Ref-1], true
+	}
+	if v.Ref == 0 || int(v.Ref) > len(s.listSlots) {
+		return nil, false
+	}
+	idx := v.Ref - 1
+	if s.listSlots[idx].flags&listFlagHost != 0 {
+		return s.GetList(v.Ref)
+	}
+	return s.Lists[idx], true
+}
+
+// PutListCopy allocates a VM-owned list in the pooled listArena (falling back
+// to heap only when exceeding arena bounds) and copies src into it.
+func (s *ObjectStore) PutListCopy(src []Value) uint32 {
+	ref, dst := s.allocListArena(len(src))
+	copy(dst, src)
+	return ref
 }
 
 func (s *ObjectStore) AllocList(initCap int) (uint32, []Value) {
@@ -455,6 +486,8 @@ func (s *ObjectStore) GetMap(ref uint32) (map[string]Value, bool) {
 		return s.Maps[idx], true
 	case mapKindFlat:
 		return s.promoteFlatToHash(ref, false, 0), true
+	case mapKindConst:
+		return s.promoteConstToHash(ref, false, 0), true
 	default: // mapKindHost
 		host := slot.host
 		vmMap := make(map[string]Value, len(host))
@@ -834,6 +867,21 @@ func (s *ObjectStore) toAnyRec(v Value, depth int, seen map[objKey]any) (any, as
 			out, err := s.syncMapSlotToHost(idx, depth, seen)
 			if err != nil {
 				return nil, ast.Invalid, err
+			}
+			return out, ast.Map, nil
+		}
+		if slot.kind == mapKindConst {
+			entries := slot.constMap.Entries
+			out := make(map[string]any, len(entries))
+			if seen != nil {
+				seen[key] = out
+			}
+			for i := range entries {
+				goElem, _, err := s.toAnyRec(entries[i].val, depth+1, seen)
+				if err != nil {
+					return nil, ast.Invalid, err
+				}
+				out[entries[i].key] = goElem
 			}
 			return out, ast.Map, nil
 		}

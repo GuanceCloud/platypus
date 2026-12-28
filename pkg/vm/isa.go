@@ -117,6 +117,7 @@ const (
 	OpNewList      // R[A] = new list of B elements starting at R[C]
 	OpNewMap       // R[A] = new map of B k/v pairs starting at R[C]
 	OpNewMapShape  // R[A] = new map from MapShapes[B] with value regs starting at R[C]
+	OpLoadConstMap // R[A] = new map from ConstMaps[B] (slot-indirection COW)
 	OpIndexGet     // R[A] = R[B][R[C]]
 	OpIndexSet     // R[A][R[B]] = R[C]
 	OpSlice        // R[A] = slice(R[B], spec=SliceSpecs[C])
@@ -275,6 +276,7 @@ type localLookupEntry struct {
 }
 
 const localIndexMinLen = 8
+const scopeIndexMinLen = 8
 
 type FunctionProto struct {
 	Name              string
@@ -290,9 +292,12 @@ type FunctionProto struct {
 	Scopes            []ScopeRange
 	trampolineMaxRegs uint16
 	localIndex        map[string]localLookupEntry
+	scopeParents      []int32
+	scopesIndexed     bool
 }
 
 func (fp *FunctionProto) buildLocalIndex() {
+	fp.buildScopeIndex()
 	if len(fp.Locals) <= localIndexMinLen {
 		fp.localIndex = nil
 		return
@@ -321,6 +326,52 @@ func (fp *FunctionProto) buildLocalIndex() {
 	fp.localIndex = idx
 }
 
+// buildScopeIndex builds an O(log S + depth) preorder parent index for
+// innermostScopeRange when fp.Scopes forms a properly nested preorder tree.
+// Non-standard / hand-assembled scope slices safely fall back to linear scan.
+func (fp *FunctionProto) buildScopeIndex() {
+	n := len(fp.Scopes)
+	if n <= scopeIndexMinLen {
+		fp.scopeParents = nil
+		fp.scopesIndexed = false
+		return
+	}
+	parents := make([]int32, n)
+	var stackBuf [32]int32
+	stack := stackBuf[:0]
+	for i := 0; i < n; i++ {
+		sc := &fp.Scopes[i]
+		if sc.StartPC >= sc.EndPC {
+			fp.scopeParents = nil
+			fp.scopesIndexed = false
+			return
+		}
+		if i > 0 && sc.StartPC < fp.Scopes[i-1].StartPC {
+			fp.scopeParents = nil
+			fp.scopesIndexed = false
+			return
+		}
+		for len(stack) > 0 && fp.Scopes[stack[len(stack)-1]].EndPC <= sc.StartPC {
+			stack = stack[:len(stack)-1]
+		}
+		if len(stack) == 0 {
+			parents[i] = -1
+		} else {
+			p := stack[len(stack)-1]
+			ps := &fp.Scopes[p]
+			if sc.EndPC > ps.EndPC || sc.Depth <= ps.Depth {
+				fp.scopeParents = nil
+				fp.scopesIndexed = false
+				return
+			}
+			parents[i] = p
+		}
+		stack = append(stack, int32(i))
+	}
+	fp.scopeParents = parents
+	fp.scopesIndexed = true
+}
+
 // ConstSet is an immutable compile-time hash set for O(1) constant `in` / `not in`
 // membership checks on homogeneous all-string or all-int64 lists.
 type ConstSet struct {
@@ -333,6 +384,14 @@ type ConstSet struct {
 // keys are all compile-time string literals (deduplicated, sorted ascending).
 type MapShape struct {
 	Keys []string
+}
+
+// ConstMap is an immutable compile-time scalar map literal hoisted into Program.
+// Entries are sorted ascending by key; Hash is populated for O(1) lookup when
+// len(Entries) > smallMapMaxEntries.
+type ConstMap struct {
+	Entries []mapEntry
+	Hash    map[string]Value
 }
 
 // Program is an immutable, concurrency-safe compiled bytecode artifact.
@@ -350,6 +409,7 @@ type Program struct {
 	Consts     []Value
 	ConstLists [][]Value  // immutable hoisted constant list literals
 	ConstSets  []ConstSet // immutable compile-time hash sets for O(1) `in` / `not in`
+	ConstMaps  []ConstMap // immutable hoisted constant scalar map literals
 	MapShapes  []MapShape // immutable static key shapes for literal maps
 	Keys       []string   // static key table (for Input fallback & InputProjection)
 	SliceSpecs []SliceSpec

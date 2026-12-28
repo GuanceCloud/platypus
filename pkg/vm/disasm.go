@@ -147,6 +147,8 @@ func (op OpCode) String() string {
 		return "NEW_MAP"
 	case OpNewMapShape:
 		return "NEW_MAP_SHAPE"
+	case OpLoadConstMap:
+		return "LOAD_CONST_MAP"
 	case OpIndexGet:
 		return "INDEX_GET"
 	case OpIndexSet:
@@ -490,6 +492,12 @@ func (p *Program) FormatInst(pc uint32) string {
 			extra = fmt.Sprintf(" ; keys=%d", len(p.MapShapes[b].Keys))
 		}
 		detail = fmt.Sprintf("R%d = map_shape[%d](src=R%d)%s", a, b, c, extra)
+	case OpLoadConstMap:
+		extra := ""
+		if int(b) < len(p.ConstMaps) {
+			extra = fmt.Sprintf(" ; entries=%d", len(p.ConstMaps[b].Entries))
+		}
+		detail = fmt.Sprintf("R%d = const_map[%d]%s", a, b, extra)
 	case OpIndexGet:
 		if aux != 0 {
 			detail = fmt.Sprintf("R%d = R%d[R%d] (intermediate)", a, b, c)
@@ -681,6 +689,25 @@ func (p *Program) Disassemble() string {
 				n = len(cs.Ints)
 			}
 			writef("    ConstSets[%d] (%s, len=%d)\n", i, cs.Kind.String(), n)
+		}
+	}
+	if len(p.ConstMaps) > 0 {
+		writef("  ConstMaps (%d):\n", len(p.ConstMaps))
+		for i := range p.ConstMaps {
+			entries := p.ConstMaps[i].Entries
+			limit := len(entries)
+			if limit > 8 {
+				limit = 8
+			}
+			quoted := make([]string, 0, limit)
+			for j := 0; j < limit; j++ {
+				quoted = append(quoted, fmt.Sprintf("%q", entries[j].key))
+			}
+			suffix := ""
+			if len(entries) > limit {
+				suffix = fmt.Sprintf(", ...(+%d)", len(entries)-limit)
+			}
+			writef("    ConstMaps[%d] = {%s%s} (len=%d)\n", i, strings.Join(quoted, ", "), suffix, len(entries))
 		}
 	}
 	if len(p.MapShapes) > 0 {

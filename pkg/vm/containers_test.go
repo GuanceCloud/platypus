@@ -424,16 +424,21 @@ res = m1["a"] + m1["b"] + m2["a"] + m2["b"] + m3["dyn"] + m3["fixed"]
 		require.True(t, ok)
 		assert.Equal(t, int64(1+2+10+20+99+1), got.Int())
 
-		// Large (>12 keys) MapShape literal works identically and iterates deterministically.
+		// Large (>12 keys) dynamic-value MapShape literal works identically and iterates deterministically.
 		var pairs []string
 		wantKeys := make([]string, 0, 20)
 		for i := 0; i < 20; i++ {
 			key := fmt.Sprintf("key_%02d", (i*7+3)%20)
-			pairs = append(pairs, fmt.Sprintf("%q: %d", key, i))
+			if i == 0 {
+				pairs = append(pairs, fmt.Sprintf("%q: dyn_v", key))
+			} else {
+				pairs = append(pairs, fmt.Sprintf("%q: %d", key, i))
+			}
 			wantKeys = append(wantKeys, key)
 		}
 		sort.Strings(wantKeys)
 		bigSrc := fmt.Sprintf(`
+dyn_v = 0
 m = {%s}
 out = ""
 for k in m {
@@ -453,7 +458,7 @@ for k in m {
 	t.Run("small_map_literal_and_lookup_zero_alloc", func(t *testing.T) {
 		prog, err := CompileSource("small_map_zero.p", benchSmallMapSrc, CompileOptions{Profile: ProfileArbiterV2})
 		require.NoError(t, err)
-		assert.True(t, programContainsOp(prog, OpNewMapShape))
+		assert.True(t, programContainsOp(prog, OpNewMapShape) || programContainsOp(prog, OpLoadConstMap))
 
 		v := Acquire()
 		defer Release(v)
@@ -1209,14 +1214,17 @@ m = {"b": 2, "a": 1}
 l = [10, 20, 30]
 p = "svc"
 q = "prod"
+md = {"b": p, "a": q}
 tag = p + "/" + q + "/ok"
 res = m["a"] + m["b"] + l[1]
 `
 	progOpt, err := CompileSource("disasm_containers.p", src, CompileOptions{Profile: ProfileArbiterV2})
 	require.NoError(t, err)
 
-	// Disassembly covers OpNewMapShape, OpConcatN, and MapShapes section cleanly.
+	// Disassembly covers OpLoadConstMap, OpNewMapShape, OpConcatN, ConstMaps, and MapShapes cleanly.
 	dis := progOpt.Disassemble()
+	assert.Contains(t, dis, "ConstMaps (1):")
+	assert.Contains(t, dis, "LOAD_CONST_MAP")
 	assert.Contains(t, dis, "MapShapes (1):")
 	assert.Contains(t, dis, "NEW_MAP_SHAPE")
 	assert.Contains(t, dis, "CONCAT_N")
