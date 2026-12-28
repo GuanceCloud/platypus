@@ -543,7 +543,7 @@ func lexEscape(l *Lexer) stateFn {
 	case '0', '1', '2', '3', '4', '5', '6', '7':
 		x = uint32(ch - '0')
 		n, base, limit = 2, 8, 255
-	case 'x', 'X':
+	case 'x':
 		n, base, limit = 2, 16, 255
 	case 'u':
 		n, base, limit = 4, 16, unicode.MaxRune

@@ -19,6 +19,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func optimizeProgram(prog *Program) {
+	optimizeProgramWithSSA(prog, nil)
+}
+
 func countOp(prog *Program, target OpCode) int {
 	n := 0
 	for _, inst := range prog.Code {

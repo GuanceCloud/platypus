@@ -18,8 +18,10 @@ const (
 	maxInlineInsts      = 16
 	maxInlineCallerRegs = 1024
 	maxInlineCodeGrowth = 2048
-	maxOptRounds        = 6
+	maxOptRounds        = 3
+	maxPostSSARounds    = 2
 	maxJumpChainHops    = 64
+	maxOptDataflowBytes = 2 << 20 // 2 MiB cap matching SSA's dense interference matrix budget
 )
 
 // tryFoldConstExpr evaluates a pure constant AST expression at compile time,
@@ -413,12 +415,31 @@ func funcCodeBounds(prog *Program, fnIdx int) (uint32, uint32) {
 	return start, end
 }
 
+// funcBodyBounds returns [start, bodyEnd) excluding any trailing default-arg
+// entry trampolines stored in [bodyEnd, fnEnd).
+func funcBodyBounds(prog *Program, fnIdx int) (uint32, uint32) {
+	start, end := funcCodeBounds(prog, fnIdx)
+	fn := &prog.Functions[fnIdx]
+	if len(fn.DefaultEntryPCs) > 0 {
+		tStart := fn.DefaultEntryPCs[0]
+		if tStart >= start && tStart <= end {
+			return start, tStart
+		}
+	}
+	return start, end
+}
+
 func computeJumpTargets(prog *Program) []bool {
 	targets := make([]bool, len(prog.Code))
 	for i := range prog.Functions {
 		st := int(prog.Functions[i].StartPC)
 		if st >= 0 && st < len(targets) {
 			targets[st] = true
+		}
+		for _, ep := range prog.Functions[i].DefaultEntryPCs {
+			if int(ep) >= 0 && int(ep) < len(targets) {
+				targets[ep] = true
+			}
 		}
 	}
 	for _, inst := range prog.Code {
@@ -476,36 +497,56 @@ func isAnyLocalSlot(proto *FunctionProto, r uint16, isTopLevel bool) bool {
 	return false
 }
 
-func optimizeProgram(prog *Program) {
-	optimizeProgramWithSSA(prog, nil)
-}
-
 func optimizeProgramWithSSA(prog *Program, ssaOut *string) {
 	if prog == nil || len(prog.Code) == 0 || len(prog.Functions) == 0 {
 		return
 	}
-	runOptFixpoint(prog)
+	runPreOptFixpoint(prog)
 	if len(prog.Functions) > 1 && inlineSmallLeafFns(prog) {
-		runOptFixpoint(prog)
+		runPostSSACleanup(prog)
 	}
-	if optimizeProgramSSA(prog, ssaOut) {
-		runOptFixpoint(prog)
+	committed, anyBudgetSkipped := optimizeProgramSSAInternal(prog, ssaOut)
+	if committed {
+		runPostSSACleanup(prog)
+	} else if anyBudgetSkipped {
+		// Fallback for functions that exceeded SSA budget: bounded BB-local + 2 MiB-capped domCache.
+		if foldConstBranchesAndTypes(prog, true) {
+			runPostSSACleanup(prog)
+		}
 	}
 }
 
-func runOptFixpoint(prog *Program) {
+func runPreOptFixpoint(prog *Program) {
 	for round := 0; round < maxOptRounds; round++ {
 		changed := false
-		if foldConstBranchesAndTypes(prog) {
-			changed = true
-		}
-		if eliminateRedundantCheckTypes(prog) {
+		if foldConstBranchesAndTypes(prog, false) {
 			changed = true
 		}
 		if simplifyJumps(prog) {
 			changed = true
 		}
 		if peepholeAndCopyProp(prog) {
+			changed = true
+		}
+		if compactReachable(prog) {
+			changed = true
+		}
+		if !changed {
+			break
+		}
+	}
+}
+
+// runPostSSACleanup performs lightweight jump threading, adjacent temp-OpMove
+// fusion, and dead-block compaction after SSA lowering (avoiding redundant full
+// legacy dataflow fixpoints).
+func runPostSSACleanup(prog *Program) {
+	for round := 0; round < maxPostSSARounds; round++ {
+		changed := false
+		if simplifyJumps(prog) {
+			changed = true
+		}
+		if fuseAdjacentMoves(prog) {
 			changed = true
 		}
 		if compactReachable(prog) {
@@ -612,60 +653,68 @@ func reachableWithoutDef(code []Inst, fnStart, fnEnd uint32, skipRel int) []bool
 	return visited
 }
 
-func foldConstBranchesAndTypes(prog *Program) bool {
+func foldConstBranchesAndTypes(prog *Program, allowGlobalDom bool) bool {
 	changed := false
 	code := prog.Code
 	targets := computeJumpTargets(prog)
 
 	for fnIdx := range prog.Functions {
-		fnStart, fnEnd := funcCodeBounds(prog, fnIdx)
+		fnStart, fnEnd := funcBodyBounds(prog, fnIdx)
 		if fnStart >= fnEnd {
 			continue
 		}
 		proto := &prog.Functions[fnIdx]
 		isTop := fnIdx == 0
-		numRegs := int(proto.MaxRegs) + 1
+		fnLen := int(fnEnd - fnStart)
 
-		// Identify single-definition constant temp registers within this function.
-		writeCount := make([]int, numRegs)
-		defPC := make([]int, numRegs)
-		defConst := make([]knownConst, numRegs)
-		defIsConst := make([]bool, numRegs)
+		var getSingleDefConst func(relPC int, r uint16) (knownConst, bool)
+		if allowGlobalDom && fnLen > 0 && int64(fnLen) <= maxOptDataflowBytes {
+			numRegs := int(proto.MaxRegs) + 1
+			writeCount := make([]int, numRegs)
+			defPC := make([]int, numRegs)
+			defConst := make([]knownConst, numRegs)
+			defIsConst := make([]bool, numRegs)
 
-		for pc := fnStart; pc < fnEnd; pc++ {
-			inst := code[pc]
-			instReadsWrites(prog, proto, pc, inst, isTop, nil, func(w uint16) {
-				if int(w) < numRegs {
-					writeCount[w]++
-					defPC[w] = int(pc - fnStart)
+			for pc := fnStart; pc < fnEnd; pc++ {
+				inst := code[pc]
+				instReadsWrites(prog, proto, pc, inst, isTop, nil, func(w uint16) {
+					if int(w) < numRegs {
+						writeCount[w]++
+						defPC[w] = int(pc - fnStart)
+					}
+				})
+				if dst, kc, ok := extractPureConstLoad(prog, inst); ok && int(dst) < numRegs {
+					defConst[dst] = kc
+					defIsConst[dst] = true
 				}
-			})
-			if dst, kc, ok := extractPureConstLoad(prog, inst); ok && int(dst) < numRegs {
-				defConst[dst] = kc
-				defIsConst[dst] = true
 			}
-		}
 
-		// Lazily compute strict-dominance reachability maps only for single-def
-		// pure constant non-local temp registers.
-		domCache := make(map[int][]bool)
-		getSingleDefConst := func(relPC int, r uint16) (knownConst, bool) {
-			if int(r) >= numRegs || writeCount[r] != 1 || !defIsConst[r] || isAnyLocalSlot(proto, r, isTop) {
-				return knownConst{}, false
+			// Lazily compute strict-dominance reachability maps with an explicit
+			// 2 MiB memory budget cap so massive functions never OOM.
+			domCache := make(map[int][]bool)
+			var domCacheBytes int64
+			getSingleDefConst = func(relPC int, r uint16) (knownConst, bool) {
+				if int(r) >= numRegs || writeCount[r] != 1 || !defIsConst[r] || isAnyLocalSlot(proto, r, isTop) {
+					return knownConst{}, false
+				}
+				dRel := defPC[r]
+				if dRel == relPC {
+					return knownConst{}, false
+				}
+				without, cached := domCache[dRel]
+				if !cached {
+					if domCacheBytes+int64(fnLen) > maxOptDataflowBytes {
+						return knownConst{}, false
+					}
+					without = reachableWithoutDef(code, fnStart, fnEnd, dRel)
+					domCache[dRel] = without
+					domCacheBytes += int64(fnLen)
+				}
+				if without[relPC] {
+					return knownConst{}, false
+				}
+				return defConst[r], true
 			}
-			dRel := defPC[r]
-			if dRel == relPC {
-				return knownConst{}, false
-			}
-			without, cached := domCache[dRel]
-			if !cached {
-				without = reachableWithoutDef(code, fnStart, fnEnd, dRel)
-				domCache[dRel] = without
-			}
-			if without[relPC] {
-				return knownConst{}, false
-			}
-			return defConst[r], true
 		}
 
 		bbConst := make(map[uint16]knownConst)
@@ -678,7 +727,10 @@ func foldConstBranchesAndTypes(prog *Program) bool {
 			if kc, ok := bbConst[r]; ok {
 				return kc, true
 			}
-			return getSingleDefConst(relPC, r)
+			if getSingleDefConst != nil {
+				return getSingleDefConst(relPC, r)
+			}
+			return knownConst{}, false
 		}
 
 		for pc := fnStart; pc < fnEnd; pc++ {
@@ -813,112 +865,6 @@ func foldConstBranchesAndTypes(prog *Program) bool {
 	return changed
 }
 
-// eliminateRedundantCheckTypes removes an OpCheckType(r, kind) when an earlier
-// OpCheckType(r, kind) executes on EVERY control-flow path from both function
-// entry and any write to r (with zero intervening writes to r).
-func eliminateRedundantCheckTypes(prog *Program) bool {
-	changed := false
-	code := prog.Code
-
-	for fnIdx := range prog.Functions {
-		fnStart, fnEnd := funcCodeBounds(prog, fnIdx)
-		fnLen := int(fnEnd - fnStart)
-		if fnLen <= 1 {
-			continue
-		}
-		proto := &prog.Functions[fnIdx]
-		isTop := fnIdx == 0
-
-		type checkKey struct {
-			reg  uint16
-			kind uint16
-		}
-		var checks map[checkKey][]int
-		for rel := 0; rel < fnLen; rel++ {
-			inst := code[fnStart+uint32(rel)]
-			if inst.Op() == OpCheckType {
-				if checks == nil {
-					checks = make(map[checkKey][]int)
-				}
-				k := checkKey{reg: inst.A(), kind: inst.B()}
-				checks[k] = append(checks[k], rel)
-			}
-		}
-		if len(checks) == 0 {
-			continue
-		}
-
-		for key, pcs := range checks {
-			if len(pcs) < 2 {
-				continue
-			}
-			// Mark every instruction that may write key.reg.
-			writesReg := make([]bool, fnLen)
-			for rel := 0; rel < fnLen; rel++ {
-				pc := fnStart + uint32(rel)
-				instReadsWrites(prog, proto, pc, code[pc], isTop, nil, func(w uint16) {
-					if w == key.reg {
-						writesReg[rel] = true
-					}
-				})
-			}
-
-			// For each checkPC, find all pcs reachable from entry OR from any
-			// post-write point without crossing checkPC. Any other check in pcs
-			// NOT visited is strictly dominated by checkPC with no intervening write.
-			removed := make([]bool, len(pcs))
-			for i, checkRel := range pcs {
-				if removed[i] {
-					continue
-				}
-				visited := make([]bool, fnLen)
-				queue := make([]int, 0, fnLen)
-				enq := func(r int) {
-					if r >= 0 && r < fnLen && r != checkRel && !visited[r] {
-						visited[r] = true
-						queue = append(queue, r)
-					}
-				}
-				enq(0)
-				for rel := 0; rel < fnLen; rel++ {
-					if !writesReg[rel] {
-						continue
-					}
-					inst := code[fnStart+uint32(rel)]
-					op := inst.Op()
-					if instHasJumpTarget(op) {
-						enq(int(inst.C()) - int(fnStart))
-					}
-					if !instIsUnconditionalTerminator(op) {
-						enq(rel + 1)
-					}
-				}
-				for len(queue) > 0 {
-					cur := queue[0]
-					queue = queue[1:]
-					inst := code[fnStart+uint32(cur)]
-					op := inst.Op()
-					if instHasJumpTarget(op) {
-						enq(int(inst.C()) - int(fnStart))
-					}
-					if !instIsUnconditionalTerminator(op) {
-						enq(cur + 1)
-					}
-				}
-				for j, targetRel := range pcs {
-					if j != i && !removed[j] && !visited[targetRel] {
-						code[fnStart+uint32(targetRel)] = EncodeABC(OpNop, 0, 0, 0, 0)
-						removed[j] = true
-						changed = true
-					}
-				}
-			}
-		}
-	}
-
-	return changed
-}
-
 func cmpJumpOpToImmCode(op OpCode) uint8 {
 	switch op {
 	case OpCmpLtJumpFalse, OpCmpLtIntJumpFalse:
@@ -992,6 +938,13 @@ func simplifyJumps(prog *Program) bool {
 	changed := false
 	code := prog.Code
 	n := len(code)
+	fnStarts := make([]bool, n)
+	for i := range prog.Functions {
+		st := int(prog.Functions[i].StartPC)
+		if st >= 0 && st < n {
+			fnStarts[st] = true
+		}
+	}
 
 	for pc := 0; pc < n; pc++ {
 		inst := code[pc]
@@ -1000,10 +953,14 @@ func simplifyJumps(prog *Program) bool {
 			continue
 		}
 
-		// Thread jump-to-jump chains (and skip over OpNop landing pads).
+		// Thread jump-to-jump chains (and skip over OpNop landing pads), stopping
+		// at function entry PCs so default-arg trampolines always target StartPC.
 		origTarget := int(inst.C())
 		target := origTarget
 		for hops := 0; hops < maxJumpChainHops && target >= 0 && target < n; hops++ {
+			if fnStarts[target] {
+				break
+			}
 			tOp := code[target].Op()
 			if tOp == OpNop && target+1 < n {
 				target++
@@ -1275,9 +1232,12 @@ func instReadsWrites(
 	}
 }
 
-func computeFuncLiveness(prog *Program, fnIdx int) []regBitset {
-	fnStart, fnEnd := funcCodeBounds(prog, fnIdx)
+func computeFuncLiveness(prog *Program, fnIdx int) ([]regBitset, bool) {
+	fnStart, fnEnd := funcBodyBounds(prog, fnIdx)
 	fnLen := int(fnEnd - fnStart)
+	if fnLen <= 0 {
+		return nil, false
+	}
 	proto := &prog.Functions[fnIdx]
 	isTop := fnIdx == 0
 	numWords := (int(proto.MaxRegs) + 64) / 64
@@ -1285,16 +1245,25 @@ func computeFuncLiveness(prog *Program, fnIdx int) []regBitset {
 		numWords = 1
 	}
 
+	// Enforce explicit 2 MiB memory budget (matching SSA's dense interference cap)
+	// so massive functions skip backward liveness instead of OOMing.
+	estBytes := int64(fnLen) * (4*int64(numWords)*8 + 4*24)
+	if estBytes > maxOptDataflowBytes {
+		return nil, false
+	}
+
+	slab := make([]uint64, 4*fnLen*numWords)
 	uses := make([]regBitset, fnLen)
 	defs := make([]regBitset, fnLen)
 	liveIn := make([]regBitset, fnLen)
 	liveOut := make([]regBitset, fnLen)
 
 	for rel := 0; rel < fnLen; rel++ {
-		uses[rel] = newRegBitset(numWords)
-		defs[rel] = newRegBitset(numWords)
-		liveIn[rel] = newRegBitset(numWords)
-		liveOut[rel] = newRegBitset(numWords)
+		base := rel * 4 * numWords
+		uses[rel] = regBitset{words: slab[base : base+numWords]}
+		defs[rel] = regBitset{words: slab[base+numWords : base+2*numWords]}
+		liveIn[rel] = regBitset{words: slab[base+2*numWords : base+3*numWords]}
+		liveOut[rel] = regBitset{words: slab[base+3*numWords : base+4*numWords]}
 		pc := fnStart + uint32(rel)
 		inst := prog.Code[pc]
 		op := inst.Op()
@@ -1385,7 +1354,7 @@ func computeFuncLiveness(prog *Program, fnIdx int) []regBitset {
 		}
 	}
 
-	return liveOut
+	return liveOut, true
 }
 
 func rewriteInstReads(inst Inst, copyOf map[uint16]uint16) (Inst, bool) {
@@ -1465,7 +1434,7 @@ func peepholeAndCopyProp(prog *Program) bool {
 	targets := computeJumpTargets(prog)
 
 	for fnIdx := range prog.Functions {
-		fnStart, fnEnd := funcCodeBounds(prog, fnIdx)
+		fnStart, fnEnd := funcBodyBounds(prog, fnIdx)
 		if fnStart >= fnEnd {
 			continue
 		}
@@ -1528,9 +1497,33 @@ func peepholeAndCopyProp(prog *Program) bool {
 			}
 			instReadsWrites(prog, proto, pc, inst, isTop, nil, invalidateReg)
 		}
+	}
 
-		// Step 2: Exact backward liveness for adjacent temp-OpMove fusion & dead pure temp stores.
-		liveOut := computeFuncLiveness(prog, fnIdx)
+	if fuseAdjacentMovesWithTargets(prog, targets) {
+		changed = true
+	}
+	return changed
+}
+
+func fuseAdjacentMoves(prog *Program) bool {
+	return fuseAdjacentMovesWithTargets(prog, computeJumpTargets(prog))
+}
+
+func fuseAdjacentMovesWithTargets(prog *Program, targets []bool) bool {
+	changed := false
+	code := prog.Code
+
+	for fnIdx := range prog.Functions {
+		fnStart, fnEnd := funcBodyBounds(prog, fnIdx)
+		if fnStart >= fnEnd {
+			continue
+		}
+		proto := &prog.Functions[fnIdx]
+		isTop := fnIdx == 0
+		liveOut, ok := computeFuncLiveness(prog, fnIdx)
+		if !ok {
+			continue
+		}
 		fnLen := int(fnEnd - fnStart)
 
 		for rel := 0; rel < fnLen; rel++ {
@@ -1538,6 +1531,11 @@ func peepholeAndCopyProp(prog *Program) bool {
 			inst := code[pc]
 			op := inst.Op()
 			if op == OpNop {
+				continue
+			}
+			if op == OpMove && inst.A() == inst.B() {
+				code[pc] = EncodeABC(OpNop, 0, 0, 0, 0)
+				changed = true
 				continue
 			}
 
@@ -1612,6 +1610,9 @@ func compactReachable(prog *Program) bool {
 
 	for i := range prog.Functions {
 		enqueue(int(prog.Functions[i].StartPC))
+		for _, ep := range prog.Functions[i].DefaultEntryPCs {
+			enqueue(int(ep))
+		}
 	}
 
 	for len(queue) > 0 {
@@ -1636,9 +1637,9 @@ func compactReachable(prog *Program) bool {
 		}
 	}
 
-	// Ensure no function collapses to zero instructions.
+	// Ensure no function body collapses to zero instructions.
 	for fnIdx := range prog.Functions {
-		fnStart, fnEnd := funcCodeBounds(prog, fnIdx)
+		fnStart, fnEnd := funcBodyBounds(prog, fnIdx)
 		hasAny := false
 		for pc := fnStart; pc < fnEnd; pc++ {
 			if keep[pc] {
@@ -1702,6 +1703,9 @@ func remapFunctionsMetadata(prog *Program, pcMap []uint32) {
 	for i := range prog.Functions {
 		fn := &prog.Functions[i]
 		fn.StartPC = clampMap(fn.StartPC)
+		for j := range fn.DefaultEntryPCs {
+			fn.DefaultEntryPCs[j] = clampMap(fn.DefaultEntryPCs[j])
+		}
 
 		if len(fn.Locals) > 0 {
 			remapped := make([]LocalVarDesc, 0, len(fn.Locals))
@@ -1743,12 +1747,37 @@ type inlineCandidate struct {
 	paramDirectBind []bool // true when param p is never written or read via contiguous range
 }
 
+func instCanInline(op OpCode) bool {
+	switch op {
+	case OpNop, OpJump, OpCheckFuel, OpReturn,
+		OpLoadConst, OpLoadIntImm, OpLoadNil, OpLoadBool, OpLoadUnbound,
+		OpRequireBound, OpJumpIfFalse, OpJumpIfTrue, OpJumpIfBoolFalse,
+		OpJumpIfBoolTrue, OpRequireBool, OpJumpIfUnbound, OpJumpIfNotNil,
+		OpCheckType, OpCmpIntImmJumpFalse,
+		OpMove, OpAddIntImm, OpMulIntImm, OpModIntImm,
+		OpNeg, OpPos, OpNot, OpInConstList, OpInConstSet,
+		OpCmpLtJumpFalse, OpCmpLteJumpFalse, OpCmpGtJumpFalse,
+		OpCmpGteJumpFalse, OpCmpEqJumpFalse, OpCmpNeqJumpFalse,
+		OpCmpLtIntJumpFalse, OpCmpLteIntJumpFalse, OpCmpGtIntJumpFalse,
+		OpCmpGteIntJumpFalse, OpCmpEqIntJumpFalse, OpCmpNeqIntJumpFalse,
+		OpForLoopInt,
+		OpAdd, OpSub, OpMul, OpAddInt, OpSubInt, OpMulInt, OpAddFloat, OpSubFloat, OpMulFloat,
+		OpDiv, OpMod,
+		OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte, OpIn,
+		OpIndexGet, OpIndexSet,
+		OpNewList, OpNewMap, OpNewMapShape, OpConcatN, OpSlice:
+		return true
+	default:
+		return false
+	}
+}
+
 func analyzeInlineCandidates(prog *Program) ([]inlineCandidate, bool) {
 	cands := make([]inlineCandidate, len(prog.Functions))
 	anyEligible := false
 
 	for fnID := 1; fnID < len(prog.Functions); fnID++ {
-		fnStart, fnEnd := funcCodeBounds(prog, fnID)
+		fnStart, fnEnd := funcBodyBounds(prog, fnID)
 		proto := &prog.Functions[fnID]
 		bodyLen := int(fnEnd - fnStart)
 		if bodyLen <= 0 || bodyLen > maxInlineInsts || proto.NumIters > 0 {
@@ -1788,13 +1817,11 @@ func analyzeInlineCandidates(prog *Program) ([]inlineCandidate, bool) {
 		for pc := fnStart; pc < fnEnd; pc++ {
 			inst := prog.Code[pc]
 			op := inst.Op()
-			switch op {
-			case OpCallFn, OpCallRef, OpCallBuiltin, OpCallRawBuiltin,
-				OpLoadVarOrInput,
-				OpForIterNew, OpForIterNxt, OpForIterNxtKV,
-				OpExit, OpHalt,
-				OpMultiMark, OpMultiPush, OpMultiUnpack:
+			if !instCanInline(op) {
 				ok = false
+				break
+			}
+			switch op {
 			case OpSlice:
 				sliceOps++
 			case OpReturn:
@@ -1814,9 +1841,6 @@ func analyzeInlineCandidates(prog *Program) ([]inlineCandidate, bool) {
 				}
 			case OpRequireBound, OpJumpIfUnbound:
 				recordClearSlot(inst.A())
-			}
-			if !ok {
-				break
 			}
 			// Any param written inside callee cannot be direct-bound to caller arg reg.
 			instReadsWrites(prog, proto, pc, inst, false, nil, func(w uint16) {
@@ -1962,6 +1986,7 @@ func inlineSmallLeafFns(prog *Program) bool {
 
 	for fnIdx := range prog.Functions {
 		fnStart, fnEnd := funcCodeBounds(prog, fnIdx)
+		_, bodyEnd := funcBodyBounds(prog, fnIdx)
 		caller := &prog.Functions[fnIdx]
 
 		for pc := fnStart; pc < fnEnd; pc++ {
@@ -1972,7 +1997,7 @@ func inlineSmallLeafFns(prog *Program) bool {
 				pos = oldPos[pc]
 			}
 
-			if inst.Op() == OpCallFn {
+			if pc < bodyEnd && inst.Op() == OpCallFn {
 				calleeID := int(inst.B())
 				if calleeID > 0 && calleeID < len(cands) && calleeID != fnIdx && cands[calleeID].eligible {
 					cand := &cands[calleeID]
@@ -1991,16 +2016,17 @@ func inlineSmallLeafFns(prog *Program) bool {
 						int(caller.MaxRegs)+int(extraRegs) <= maxInlineCallerRegs &&
 						int(caller.MaxRegs)+int(extraRegs) < int(NoReg) &&
 						totalGrowth+estExpand <= maxInlineCodeGrowth &&
-						len(newCode)+estExpand+(n-int(pc)) <= math.MaxUint16 &&
-						len(prog.SliceSpecs)+cand.sliceOpCount <= math.MaxUint16 {
+						len(newCode)+estExpand+(n-int(pc)) <= maxCodeLen &&
+						len(prog.SliceSpecs)+cand.sliceOpCount <= maxCodeLen {
 
 						baseOff := caller.MaxRegs
 						caller.MaxRegs += extraRegs
 						startOut := len(newCode)
 						savedSliceSpecs := len(prog.SliceSpecs)
 
-						// Preserve exact Fuel / Signal behavior of OpCallFn.
-						emitNew(EncodeABC(OpCheckFuel, 0, 0, 0, 0), pos)
+						// Preserve exact Fuel / Signal / MaxCallDepth behavior of OpCallFn
+						// (A=1 encodes +1 logical call depth for MaxCallDepth enforcement).
+						emitNew(EncodeABC(OpCheckFuel, 1, 0, 0, 0), pos)
 
 						// Bind read-only parameters directly to caller arg registers (when disjoint
 						// from return slots), copying only mutated/contiguous-range parameters.

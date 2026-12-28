@@ -6,6 +6,7 @@
 package vm
 
 import (
+	"math"
 	"sort"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
@@ -109,7 +110,7 @@ const (
 	OpJumpIfUnbound   // if R[A].Kind == Unbound -> PC = C
 	OpJumpIfNotNil    // if R[A].Kind != Nil && != Unbound -> PC = C (Wave 1 ??)
 	OpCheckType       // verify R[A].Kind == Kind(B) (Wave 1 typed fn params/returns)
-	OpCheckFuel       // consume fuel and check signal cancellation (Aux=1 forces immediate signal check)
+	OpCheckFuel       // consume fuel and check signal cancellation (Aux=1 forces immediate signal check; A>0 enforces call depth len(frames)+A <= maxCallDepth for inlined calls)
 	OpForLoopInt      // fused C-style int counting loop back-edge: idx=R[A], limit=R[B], bodyPC=C, Aux=(cmp:2|step:6)
 
 	// Containers, indexing & slicing
@@ -183,6 +184,10 @@ type SliceSpec struct {
 const (
 	NoReg uint16 = 0xffff
 
+	// ISA 16-bit bytecode/table capacity bounds (indices 0..65535 fit in uint16).
+	maxCodeLen         = math.MaxUint16 + 1
+	maxConcatNOperands = math.MaxUint16 // OpConcatN B field is uint16 (bounded by register file < NoReg)
+
 	// OpForLoopInt / OpCmpIntImmJumpFalse comparison codes.
 	forLoopCmpLt   uint8 = 0
 	forLoopCmpLte  uint8 = 1
@@ -247,15 +252,29 @@ type CallSite struct {
 
 // FunctionProto describes either the top-level script (FnID=0) or a user-defined
 // function compiled into the same immutable Program.
+//
+// Default-argument entry contract (Wave 1 user fn):
+//   - MinParams is the number of required (non-default) parameters (0 <= MinParams <= NumParams).
+//   - When MinParams == NumParams, DefaultEntryPCs is nil and calls must supply NumParams args at StartPC.
+//   - When MinParams < NumParams, len(DefaultEntryPCs) == int(NumParams - MinParams).
+//     A call supplying argc args (MinParams <= argc < NumParams) in R[0..argc-1] enters at
+//     PC = DefaultEntryPCs[argc - MinParams], which initializes R[argc..NumParams-1] in
+//     declaration order (in isolated default scope without clobbering R[0..argc-1]) and
+//     jumps directly to StartPC. MaxRegs covers both the body and all trampolines.
+//   - ParamNames lists declared parameter names in declaration order (len == NumParams for user fns).
 type FunctionProto struct {
-	Name       string
-	StartPC    uint32
-	NumParams  uint16
-	MaxRegs    uint16
-	NumIters   uint16
-	LocalNames []string
-	Locals     []LocalVarDesc
-	Scopes     []ScopeRange
+	Name              string
+	StartPC           uint32
+	NumParams         uint16
+	MinParams         uint16
+	DefaultEntryPCs   []uint32
+	ParamNames        []string
+	MaxRegs           uint16
+	NumIters          uint16
+	LocalNames        []string
+	Locals            []LocalVarDesc
+	Scopes            []ScopeRange
+	trampolineMaxRegs uint16
 }
 
 // ConstSet is an immutable compile-time hash set for O(1) constant `in` / `not in`
@@ -304,6 +323,9 @@ type Program struct {
 	RefSites []RefCallSite
 	RefIndex map[string]uint16
 
+	// Static O(1) lookup table for Keys built at compile time (nil on hand-assembled Programs).
+	keyIndex map[string]uint16
+
 	// Cached dispatch tables built once at compile time when legacy bridge calls exist.
 	legacyV1Funcs map[string]runtime.FuncCall
 	legacyV2Funcs map[string]*runtimev2.Fn
@@ -337,7 +359,23 @@ func (p *Program) AllKeys() []string {
 
 // KeyIndex returns the static slot index in Program.Keys for name, if present.
 func (p *Program) KeyIndex(name string) (uint16, bool) {
-	if p == nil {
+	if p == nil || len(p.Keys) == 0 {
+		return 0, false
+	}
+	if p.keyIndex != nil {
+		if idx, ok := p.keyIndex[name]; ok && int(idx) < len(p.Keys) && p.Keys[idx] == name {
+			return idx, true
+		}
+		if len(p.keyIndex) == len(p.Keys) {
+			return 0, false
+		}
+		// Keys may have been appended post-compile (e.g. LinkBundle mergeChildKeys);
+		// scan only the unindexed tail without mutating p.keyIndex.
+		for i := len(p.keyIndex); i < len(p.Keys); i++ {
+			if p.Keys[i] == name {
+				return uint16(i), true
+			}
+		}
 		return 0, false
 	}
 	for i, k := range p.Keys {
