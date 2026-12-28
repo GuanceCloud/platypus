@@ -48,6 +48,34 @@
 					],
 					"default": "off",
 					"description": "Traces the communication between VS Code and the language server."
+				},
+				"platypus.lsp.enabled": {
+					"scope": "window",
+					"type": "boolean",
+					"default": false,
+					"description": "Enable the native Go Platypus Language Server (`platypus lsp`)."
+				},
+				"platypus.lsp.path": {
+					"scope": "window",
+					"type": "string",
+					"default": "platypus",
+					"description": "Path to the `platypus` CLI binary used to launch the LSP server."
+				},
+				"platypus.lsp.profile": {
+					"scope": "resource",
+					"type": "string",
+					"enum": [
+						"pipeline",
+						"arbiter"
+					],
+					"default": "pipeline",
+					"description": "Default VM evaluation profile for Platypus LSP diagnostics and builtins."
+				},
+				"platypus.lsp.wave1": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Enable Wave 1 syntax extensions (fn, while, for k,v, ??, not in) in Platypus LSP."
 				}
 			}
 		},

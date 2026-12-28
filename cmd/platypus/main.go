@@ -12,6 +12,7 @@ func main() {
 	rootCmd.AddCommand(newVersionCmd())
 	addVMCommands(rootCmd)
 	addInspectCommands(rootCmd)
+	rootCmd.AddCommand(newLSPCmd())
 
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Println(err)
