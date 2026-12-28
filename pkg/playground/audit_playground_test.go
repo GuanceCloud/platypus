@@ -8,7 +8,6 @@ package playground
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -128,10 +127,7 @@ func TestAuditHTTPEdgeBugsH3ToH6(t *testing.T) {
 		panicking.ServeHTTP(rec, req)
 
 		assert.Equal(t, http.StatusInternalServerError, rec.Code)
-		resp := rec.Result()
-		defer func() { _ = resp.Body.Close() }()
-		raw, err := io.ReadAll(resp.Body)
-		require.NoError(t, err)
+		raw := rec.Body.Bytes()
 		var decoded map[string]any
 		require.NoError(t, json.Unmarshal(raw, &decoded), "response must be valid JSON, got %q", string(raw))
 		assert.Equal(t, false, decoded["ok"])

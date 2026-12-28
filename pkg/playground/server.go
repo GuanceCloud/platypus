@@ -19,6 +19,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -242,6 +243,9 @@ func (bw *bufferedResponseWriter) flushTo(w http.ResponseWriter) {
 	status := bw.statusCode
 	if !bw.wroteHdr {
 		status = http.StatusOK
+	}
+	if bw.buf.Len() > 0 && dst.Get("Content-Length") == "" {
+		dst.Set("Content-Length", strconv.Itoa(bw.buf.Len()))
 	}
 	w.WriteHeader(status)
 	if bw.buf.Len() > 0 {
