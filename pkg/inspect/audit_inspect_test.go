@@ -595,4 +595,46 @@ emit(val=100, key="swapped")
 		assert.Contains(t, chk.OutputKeys, "answer")
 		assert.Contains(t, chk.OutputKeys, "swapped")
 	})
+
+	t.Run("D7_oracle_diff_distinguishes_trigger_from_emit_triggers_key", func(t *testing.T) {
+		// trigger(...) vs emit(key="triggers", ...) with identical JSON shape MUST NOT match!
+		res := eng.OracleDiff(OracleDiffRequest{
+			OldScript: `trigger(result=1, status="info")`,
+			NewScript: `emit(key="triggers", val=[{"result": 1, "status": "info", "dimension_tags": {}, "related_data": {}}])`,
+			Profile:   "arbiter",
+			Wave1:     boolPtr(true),
+			Inputs:    []json.RawMessage{json.RawMessage(`{}`)},
+		})
+		require.True(t, res.OK, "error: %s", res.Error)
+		assert.Equal(t, 0, res.Matches)
+		assert.Equal(t, 1, res.Mismatches)
+		require.Len(t, res.Cases, 1)
+		assert.False(t, res.Cases[0].Matched)
+		assert.Contains(t, res.Cases[0].MismatchReasons, "triggers mismatch")
+
+		// Differing emitted "triggers" fields when both also call trigger(...) must still mismatch!
+		resOverlay := eng.OracleDiff(OracleDiffRequest{
+			OldScript: `emit("triggers", "left"); trigger(result=1, status="info")`,
+			NewScript: `emit("triggers", "right"); trigger(result=1, status="info")`,
+			Profile:   "arbiter",
+			Wave1:     boolPtr(true),
+			Inputs:    []json.RawMessage{json.RawMessage(`{}`)},
+		})
+		require.True(t, resOverlay.OK, "error: %s", resOverlay.Error)
+		assert.False(t, resOverlay.Cases[0].Matched)
+		assert.Contains(t, resOverlay.Cases[0].MismatchReasons, "fields mismatch")
+
+		// Identical trigger(...) calls still match cleanly.
+		resMatch := eng.OracleDiff(OracleDiffRequest{
+			OldScript: `trigger(result=1, status="info")`,
+			NewScript: `trigger(result=1, status="info")`,
+			Profile:   "arbiter",
+			Wave1:     boolPtr(true),
+			Inputs:    []json.RawMessage{json.RawMessage(`{}`)},
+		})
+		require.True(t, resMatch.OK, "error: %s", resMatch.Error)
+		assert.Equal(t, 1, resMatch.Matches)
+		assert.Equal(t, 0, resMatch.Mismatches)
+		assert.True(t, resMatch.Cases[0].Matched)
+	})
 }

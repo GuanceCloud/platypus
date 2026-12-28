@@ -611,13 +611,14 @@ func (c *contextSignal) ExitSignal() bool {
 
 type runOutput struct {
 	rawOutput         map[string]any
-	rawFields         map[string]any // PipelineV1 fields excluding tags (nil for ArbiterV2)
+	rawFields         map[string]any // fields excluding tags (PipelineV1) or triggers overlay (ArbiterV2)
 	tags              map[string]string
 	measurement       string
 	dropped           bool
 	stdout            []string
 	stdoutTruncated   bool
 	triggers          []map[string]any
+	rawTriggers       []map[string]any
 	triggersTruncated bool
 	durationNS        int64
 }
@@ -714,22 +715,25 @@ func (e *Engine) executeVMSandboxed(
 	if prof == vm.ProfilePipelineV1 {
 		out.rawOutput, out.rawFields, out.tags, out.measurement, out.dropped = materializePointRaw(pt)
 	} else {
-		out.triggers = trigRec.Entries()
-		out.triggersTruncated = trigRec.Truncated()
-		attachRawTriggers(arbiterOut, trigRec)
-		out.rawOutput = arbiterOut
+		finalizeArbiterRunOutput(&out, arbiterOut, trigRec)
 	}
 	return trace, out, execErr
 }
 
-func attachRawTriggers(arbiterOut map[string]any, trigRec *TriggerRecorder) {
-	if rawTrigs := trigRec.RawEntries(); len(rawTrigs) > 0 {
+func finalizeArbiterRunOutput(out *runOutput, arbiterOut map[string]any, trigRec *TriggerRecorder) {
+	out.triggers = trigRec.Entries()
+	out.triggersTruncated = trigRec.Truncated()
+	out.rawFields = DeepCopyMap(arbiterOut)
+	rawTrigs := trigRec.RawEntries()
+	out.rawTriggers = rawTrigs
+	if len(rawTrigs) > 0 {
 		trigAny := make([]any, len(rawTrigs))
 		for i, tr := range rawTrigs {
 			trigAny[i] = tr
 		}
 		arbiterOut["triggers"] = trigAny
 	}
+	out.rawOutput = arbiterOut
 }
 
 func computeFuelUsed(fuelLimit int64, trace *vm.ExecutionTrace, execErr error) int64 {
@@ -1051,10 +1055,7 @@ func executeLegacySandboxed(
 	}
 	out.stdout = stdoutRec.Lines()
 	out.stdoutTruncated = stdoutRec.Truncated()
-	out.triggers = trigRec.Entries()
-	out.triggersTruncated = trigRec.Truncated()
-	attachRawTriggers(arbiterOut, trigRec)
-	out.rawOutput = arbiterOut
+	finalizeArbiterRunOutput(&out, arbiterOut, trigRec)
 	return out, runErr
 }
 
@@ -1080,6 +1081,13 @@ func stringSlicesEqual(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+func rawTriggersEqual(a, b []map[string]any) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return rawValuesEqual(a, b)
 }
 
 func normalizeRuntimeErrMsg(err error) string {
@@ -1211,7 +1219,9 @@ func buildOracleCaseResult(
 			reasons = append(reasons, "stdout truncated on both sides (equivalence unproven)")
 		}
 	}
-	if left.triggersTruncated || right.triggersTruncated {
+	if !rawTriggersEqual(left.rawTriggers, right.rawTriggers) {
+		reasons = append(reasons, "triggers mismatch")
+	} else if left.triggersTruncated || right.triggersTruncated {
 		if left.triggersTruncated != right.triggersTruncated {
 			reasons = append(reasons, fmt.Sprintf("triggers truncation mismatch: %v vs %v", left.triggersTruncated, right.triggersTruncated))
 		} else {
