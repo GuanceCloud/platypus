@@ -7,6 +7,7 @@ package vm
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
+	"github.com/GuanceCloud/platypus/pkg/token"
 )
 
 var errEmptyInputNotFound = errors.New("not found")
@@ -38,7 +40,10 @@ func (b *slotInputBridge) Get(key string) (any, ast.DType, error) {
 	}
 	if slot, ok := targetProg.KeyIndex(key); ok {
 		if sv, found := b.vm.slotInput.GetSlot(slot); found {
-			v, dt := b.vm.Objects.ToAny(sv)
+			v, dt, err := b.vm.Objects.ToAnyChecked(sv)
+			if err != nil {
+				return nil, ast.Nil, err
+			}
 			return v, dt, nil
 		}
 	}
@@ -82,7 +87,7 @@ func NewLegacyV1FunctionSpec(name string, checkFn runtime.FuncCheck, callFn runt
 	}
 	spec.RawInvoke = func(v *VM, site *CallSite) (int, error) {
 		if callFn == nil {
-			return 0, nil
+			return 0, fmt.Errorf("legacy builtin %q has nil call function", name)
 		}
 		task, isTemp := v.acquireBridgeV1()
 		defer v.releaseBridgeV1(task, isTemp)
@@ -92,14 +97,24 @@ func NewLegacyV1FunctionSpec(name string, checkFn runtime.FuncCheck, callFn runt
 		task.SetHost(v)
 
 		var syncState bridgeSyncState
-		syncState.pushVMLocals(v, func(k string, val any, dt ast.DType) {
+		if err := syncState.pushVMLocals(v, func(k string, val any, dt ast.DType) {
 			_ = task.SetVarb(k, val, dt)
-		})
+		}); err != nil {
+			return 0, err
+		}
 
-		if plErr := callFn(task, site.RawExpr); plErr != nil {
+		prevBridge := v.Objects.activeBridge
+		v.Objects.activeBridge = &syncState
+		plErr := callFn(task, site.RawExpr)
+		v.Objects.activeBridge = prevBridge
+		if plErr != nil {
 			return 0, plErr
 		}
-		if syncState.finishBridgeCall(v, task.RangeCurrentStack, task.ProcExit()) {
+		exited, err := syncState.finishBridgeCall(v, task.RangeCurrentStack, task.ProcExit())
+		if err != nil {
+			return 0, err
+		}
+		if exited {
 			return 0, nil
 		}
 
@@ -119,7 +134,11 @@ func NewLegacyV1FunctionSpec(name string, checkFn runtime.FuncCheck, callFn runt
 			if err != nil {
 				return 0, err
 			}
-			rets[i] = syncState.fromAnyTracked(&v.Objects, rawVal, dt)
+			val, err := syncState.fromAnyTracked(&v.Objects, rawVal, dt)
+			if err != nil {
+				return 0, err
+			}
+			rets[i] = val
 		}
 		v.WriteCallResults(site, rets)
 		return count, nil
@@ -150,7 +169,7 @@ func NewLegacyV2FunctionSpec(name string, checkFn runtimev2.FnCall, callFn runti
 	}
 	spec.RawInvoke = func(v *VM, site *CallSite) (int, error) {
 		if callFn == nil {
-			return 0, nil
+			return 0, fmt.Errorf("legacy builtin %q has nil call function", name)
 		}
 		task, isTemp := v.acquireBridgeV2()
 		defer v.releaseBridgeV2(task, isTemp)
@@ -160,14 +179,24 @@ func NewLegacyV2FunctionSpec(name string, checkFn runtimev2.FnCall, callFn runti
 		task.SetHost(v)
 
 		var syncState bridgeSyncState
-		syncState.pushVMLocals(v, func(k string, val any, dt ast.DType) {
+		if err := syncState.pushVMLocals(v, func(k string, val any, dt ast.DType) {
 			task.SetVarb(k, runtimev2.V{V: val, T: dt})
-		})
+		}); err != nil {
+			return 0, err
+		}
 
-		if plErr := callFn(task, site.RawExpr); plErr != nil {
+		prevBridge := v.Objects.activeBridge
+		v.Objects.activeBridge = &syncState
+		plErr := callFn(task, site.RawExpr)
+		v.Objects.activeBridge = prevBridge
+		if plErr != nil {
 			return 0, plErr
 		}
-		if syncState.finishBridgeCall(v, task.RangeCurrentStack, task.ProcExit()) {
+		exited, err := syncState.finishBridgeCall(v, task.RangeCurrentStack, task.ProcExit())
+		if err != nil {
+			return 0, err
+		}
+		if exited {
 			return 0, nil
 		}
 
@@ -184,7 +213,11 @@ func NewLegacyV2FunctionSpec(name string, checkFn runtimev2.FnCall, callFn runti
 			rets = make([]Value, count)
 		}
 		for i, rv := range vals {
-			rets[i] = syncState.fromAnyTracked(&v.Objects, rv.V, rv.T)
+			val, err := syncState.fromAnyTracked(&v.Objects, rv.V, rv.T)
+			if err != nil {
+				return 0, err
+			}
+			rets[i] = val
 		}
 		v.WriteCallResults(site, rets)
 		return count, nil
@@ -225,12 +258,20 @@ type bridgeSyncState struct {
 	listPtrToRef map[sliceIdentity]uint32
 }
 
-func (s *bridgeSyncState) pushVMLocals(v *VM, setVar func(name string, val any, dt ast.DType)) {
+func (s *bridgeSyncState) pushVMLocals(v *VM, setVar func(name string, val any, dt ast.DType)) error {
+	var pushErr error
 	v.rangeActiveLocals(func(name string, val Value) {
+		if pushErr != nil {
+			return
+		}
 		if s.orig == nil {
 			s.orig = make(map[string]syncedLocal)
 		}
-		goVal, dt := s.toAnyTracked(&v.Objects, val, 0)
+		goVal, dt, err := s.toAnyTracked(&v.Objects, val, 0)
+		if err != nil {
+			pushErr = err
+			return
+		}
 		entry := syncedLocal{
 			goVal: goVal,
 			dtype: dt,
@@ -253,6 +294,7 @@ func (s *bridgeSyncState) pushVMLocals(v *VM, setVar func(name string, val any, 
 		s.orig[name] = entry
 		setVar(name, goVal, dt)
 	})
+	return pushErr
 }
 
 func (v *VM) progName() string {
@@ -262,17 +304,19 @@ func (v *VM) progName() string {
 	return ""
 }
 
-func (s *bridgeSyncState) finishBridgeCall(v *VM, rangeStack func(func(string, *runtime.Varb) bool), procExit bool) bool {
-	s.pullTaskLocals(v, rangeStack)
+func (s *bridgeSyncState) finishBridgeCall(v *VM, rangeStack func(func(string, *runtime.Varb) bool), procExit bool) (bool, error) {
+	if err := s.pullTaskLocals(v, rangeStack); err != nil {
+		return false, err
+	}
 	if v.signalTriggered() {
 		v.SetExited()
-		return true
+		return true, nil
 	}
 	if procExit {
 		v.FrameExit()
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
 func (s *bridgeSyncState) trackList(key objKey, ref uint32, track bool, out []any) {
@@ -312,104 +356,197 @@ func (s *bridgeSyncState) trackMap(key objKey, ref uint32, out map[string]any) {
 	}
 }
 
-func (s *bridgeSyncState) toAnyTracked(store *ObjectStore, v Value, depth int) (any, ast.DType) {
+func (s *bridgeSyncState) toAnyTracked(store *ObjectStore, v Value, depth int) (any, ast.DType, error) {
 	if v.Kind != KindList && v.Kind != KindMap {
-		return store.ToAny(v)
-	}
-	if depth >= maxContainerDepth {
-		return nil, ast.Nil
+		return store.ToAnyChecked(v)
 	}
 	key := objKey{kind: v.Kind, ref: v.Ref, flags: v.Flags}
 	if s.seenToAny != nil {
 		if prev, exists := s.seenToAny[key]; exists {
-			return prev, v.Kind.DType()
+			return prev, v.Kind.DType(), nil
 		}
+	}
+	if depth >= maxContainerDepth {
+		return nil, ast.Invalid, ErrContainerDepthExceeded
 	}
 	if v.Kind == KindList {
 		mutable := v.Flags&ValueFlagConstList == 0
 		if mutable {
 			if hostList, isHost := store.isListLazyHost(v.Ref); isHost {
 				s.trackList(key, v.Ref, true, hostList)
-				return hostList, ast.List
+				return hostList, ast.List, nil
 			}
 		}
 		list, _, ok := store.listIterTarget(v)
 		if !ok {
-			return []any{}, ast.List
+			return nil, ast.Invalid, ErrInvalidContainerRef
 		}
 		out := make([]any, len(list))
 		s.trackList(key, v.Ref, mutable, out)
 		for i := range list {
-			out[i], _ = s.toAnyTracked(store, list[i], depth+1)
+			goElem, _, err := s.toAnyTracked(store, list[i], depth+1)
+			if err != nil {
+				return nil, ast.Invalid, err
+			}
+			out[i] = goElem
 		}
-		return out, ast.List
+		return out, ast.List, nil
 	}
 	if hostMap, isHost := store.isMapLazyHost(v.Ref); isHost {
 		s.trackMap(key, v.Ref, hostMap)
-		return hostMap, ast.Map
+		return hostMap, ast.Map, nil
 	}
 	n, ok := store.MapLen(v.Ref)
 	if !ok {
-		return map[string]any{}, ast.Map
+		return nil, ast.Invalid, ErrInvalidContainerRef
 	}
 	out := make(map[string]any, n)
 	s.trackMap(key, v.Ref, out)
+	var rangeErr error
 	store.MapRange(v.Ref, func(k string, elem Value) bool {
-		out[k], _ = s.toAnyTracked(store, elem, depth+1)
+		goElem, _, err := s.toAnyTracked(store, elem, depth+1)
+		if err != nil {
+			rangeErr = err
+			return false
+		}
+		out[k] = goElem
 		return true
 	})
-	return out, ast.Map
+	if rangeErr != nil {
+		return nil, ast.Invalid, rangeErr
+	}
+	return out, ast.Map, nil
 }
 
-func (s *bridgeSyncState) fromAnyTracked(store *ObjectStore, val any, dt ast.DType) Value {
+func (s *bridgeSyncState) fromAnyTracked(store *ObjectStore, val any, dt ast.DType) (Value, error) {
 	if val == nil || dt == ast.Nil {
-		return NilValue()
+		return NilValue(), nil
 	}
 	switch dt {
 	case ast.Map:
 		raw, ok := val.(map[string]any)
 		if !ok {
-			return NilValue()
+			return NilValue(), nil
 		}
 		if ptr := reflect.ValueOf(raw).Pointer(); ptr != 0 && s.mapPtrToRef != nil {
 			if ref, exists := s.mapPtrToRef[ptr]; exists {
-				return MapRefValue(ref)
+				return MapRefValue(ref), nil
 			}
 		}
-		return store.BoxHostMap(raw)
+		return store.BoxHostMap(raw), nil
 	case ast.List:
 		raw, ok := val.([]any)
 		if !ok {
-			return NilValue()
+			return NilValue(), nil
 		}
 		if len(raw) > 0 {
 			if ptr := reflect.ValueOf(raw).Pointer(); ptr != 0 && s.listPtrToRef != nil {
 				id := sliceIdentity{ptr: ptr, length: len(raw)}
 				if ref, exists := s.listPtrToRef[id]; exists {
-					return ListRefValue(ref)
+					return ListRefValue(ref), nil
 				}
 			}
 		}
-		return store.BoxHostList(raw)
+		return store.BoxHostList(raw), nil
 	default:
-		return store.FromAny(val, dt)
+		return store.FromAnyChecked(val, dt)
 	}
 }
 
-func (s *bridgeSyncState) pullTaskLocals(v *VM, rangeStack func(fn func(key string, val *runtime.Varb) bool)) {
-	// Step 1: Propagate in-place mutations of synced maps & lists back to ObjectStore
-	// so every VM alias to those handles immediately observes updates (e.g. delete(m, k)).
-	conv := func(val any, dt ast.DType) Value {
-		return s.fromAnyTracked(&v.Objects, val, dt)
+func (s *bridgeSyncState) syncGoToVM(store *ObjectStore) error {
+	conv := func(val any, dt ast.DType) (Value, error) {
+		return s.fromAnyTracked(store, val, dt)
 	}
 	for ref, goMap := range s.trackedMaps {
-		v.Objects.syncMapFromBridge(ref, goMap, conv)
+		if err := store.syncMapFromBridge(ref, goMap, conv); err != nil {
+			return err
+		}
 	}
 	for ref, goSlice := range s.trackedLists {
-		v.Objects.syncListFromBridge(ref, goSlice, conv)
+		if err := store.syncListFromBridge(ref, goSlice, conv); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// syncVMToGo pushes in-place VM mutations made by a nested user fn or Tier-1
+// builtin back into tracked Go container mirrors so the enclosing legacy call
+// (and its final pullTaskLocals) observes those mutations.
+func (s *bridgeSyncState) syncVMToGo(store *ObjectStore) error {
+	if len(s.trackedMaps) > 0 {
+		var mapRefBuf [8]uint32
+		mapRefs := mapRefBuf[:0]
+		for ref := range s.trackedMaps {
+			mapRefs = append(mapRefs, ref)
+		}
+		for _, ref := range mapRefs {
+			if _, isHost := store.isMapLazyHost(ref); isHost {
+				continue
+			}
+			goMap := s.trackedMaps[ref]
+			for k := range goMap {
+				if !store.MapHas(ref, k) {
+					delete(goMap, k)
+				}
+			}
+			var rangeErr error
+			if !store.MapRange(ref, func(k string, elem Value) bool {
+				goElem, _, err := s.toAnyTracked(store, elem, 0)
+				if err != nil {
+					rangeErr = err
+					return false
+				}
+				goMap[k] = goElem
+				return true
+			}) {
+				return ErrInvalidContainerRef
+			}
+			if rangeErr != nil {
+				return rangeErr
+			}
+		}
+	}
+	if len(s.trackedLists) > 0 {
+		var listRefBuf [8]uint32
+		listRefs := listRefBuf[:0]
+		for ref := range s.trackedLists {
+			listRefs = append(listRefs, ref)
+		}
+		for _, ref := range listRefs {
+			if _, isHost := store.isListLazyHost(ref); isHost {
+				continue
+			}
+			goSlice := s.trackedLists[ref]
+			vmList, _, ok := store.listIterTarget(ListRefValue(ref))
+			if !ok {
+				return ErrInvalidContainerRef
+			}
+			limit := len(vmList)
+			if len(goSlice) < limit {
+				limit = len(goSlice)
+			}
+			for i := 0; i < limit; i++ {
+				goElem, _, err := s.toAnyTracked(store, vmList[i], 0)
+				if err != nil {
+					return err
+				}
+				goSlice[i] = goElem
+			}
+		}
+	}
+	return nil
+}
+
+func (s *bridgeSyncState) pullTaskLocals(v *VM, rangeStack func(fn func(key string, val *runtime.Varb) bool)) error {
+	// Step 1: Propagate in-place mutations of synced maps & lists back to ObjectStore
+	// so every VM alias to those handles immediately observes updates (e.g. delete(m, k)).
+	if err := s.syncGoToVM(&v.Objects); err != nil {
+		return err
 	}
 
 	// Step 2: Sync back newly created or reassigned locals in the bridge task stack.
+	var pullErr error
 	rangeStack(func(k string, varb *runtime.Varb) bool {
 		if varb == nil {
 			return true
@@ -419,9 +556,15 @@ func (s *bridgeSyncState) pullTaskLocals(v *VM, rangeStack func(fn func(key stri
 				return true
 			}
 		}
-		v.SetLocal(k, s.fromAnyTracked(&v.Objects, varb.Value, varb.DType))
+		val, err := s.fromAnyTracked(&v.Objects, varb.Value, varb.DType)
+		if err != nil {
+			pullErr = err
+			return false
+		}
+		v.SetLocal(k, val)
 		return true
 	})
+	return pullErr
 }
 
 func isUnchangedVarb(orig syncedLocal, cur *runtime.Varb) bool {
@@ -533,8 +676,15 @@ func (v *VM) effectiveLegacyV1Funcs() map[string]runtime.FuncCall {
 	if v.prog == nil || len(v.prog.Functions) <= 1 {
 		return base
 	}
-	if v.mergedV1Funcs != nil {
+	if v.mergedV1Funcs != nil && v.mergedV1Prog == v.prog {
 		return v.mergedV1Funcs
+	}
+	if v.mergedV1ByProg != nil {
+		if cached, ok := v.mergedV1ByProg[v.prog]; ok {
+			v.mergedV1Prog = v.prog
+			v.mergedV1Funcs = cached
+			return cached
+		}
 	}
 	merged := make(map[string]runtime.FuncCall, len(base)+len(v.prog.Functions)-1)
 	for k, fn := range base {
@@ -545,6 +695,14 @@ func (v *VM) effectiveLegacyV1Funcs() map[string]runtime.FuncCall {
 			merged[fnName] = makeUserFnToV1Adapter(uint32(i))
 		}
 	}
+	if v.mergedV1Funcs != nil && v.mergedV1Prog != nil {
+		if v.mergedV1ByProg == nil {
+			v.mergedV1ByProg = make(map[*Program]map[string]runtime.FuncCall, 2)
+		}
+		v.mergedV1ByProg[v.mergedV1Prog] = v.mergedV1Funcs
+		v.mergedV1ByProg[v.prog] = merged
+	}
+	v.mergedV1Prog = v.prog
 	v.mergedV1Funcs = merged
 	v.hasColdState = true
 	return merged
@@ -561,8 +719,15 @@ func (v *VM) effectiveLegacyV2Funcs() map[string]*runtimev2.Fn {
 	if v.prog == nil || len(v.prog.Functions) <= 1 {
 		return base
 	}
-	if v.mergedV2Funcs != nil {
+	if v.mergedV2Funcs != nil && v.mergedV2Prog == v.prog {
 		return v.mergedV2Funcs
+	}
+	if v.mergedV2ByProg != nil {
+		if cached, ok := v.mergedV2ByProg[v.prog]; ok {
+			v.mergedV2Prog = v.prog
+			v.mergedV2Funcs = cached
+			return cached
+		}
 	}
 	merged := make(map[string]*runtimev2.Fn, len(base)+len(v.prog.Functions)-1)
 	for k, fn := range base {
@@ -575,81 +740,145 @@ func (v *VM) effectiveLegacyV2Funcs() map[string]*runtimev2.Fn {
 			}
 		}
 	}
+	if v.mergedV2Funcs != nil && v.mergedV2Prog != nil {
+		if v.mergedV2ByProg == nil {
+			v.mergedV2ByProg = make(map[*Program]map[string]*runtimev2.Fn, 2)
+		}
+		v.mergedV2ByProg[v.mergedV2Prog] = v.mergedV2Funcs
+		v.mergedV2ByProg[v.prog] = merged
+	}
+	v.mergedV2Prog = v.prog
 	v.mergedV2Funcs = merged
 	v.hasColdState = true
 	return merged
 }
 
-func makeUserFnToV1Adapter(fnID uint32) runtime.FuncCall {
-	return func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
-		v, ok := ctx.Host().(*VM)
-		if !ok || v == nil {
-			return runtime.NewRunError(ctx, "missing vm host for user fn call", expr.NamePos)
-		}
-		args := make([]Value, len(expr.Param))
-		for i, param := range expr.Param {
-			val, dt, err := runtime.RunStmt(ctx, param)
-			if err != nil {
-				return err
-			}
-			args[i] = v.Objects.FromAny(val, dt)
-		}
-		rets, err := v.callUserFn(fnID, args)
-		if err != nil {
-			var plErr *errchain.PlError
-			if errors.As(err, &plErr) {
-				return plErr
-			}
-			return runtime.NewRunError(ctx, err.Error(), expr.NamePos)
-		}
-		for _, r := range rets {
-			gv, gdt := v.Objects.ToAny(r)
-			ctx.Regs.ReturnAppend(gv, gdt)
-		}
-		return nil
+func wrapBridgeErrV1(ctx *runtime.Task, pos token.LnColPos, err error) *errchain.PlError {
+	var plErr *errchain.PlError
+	if errors.As(err, &plErr) {
+		return plErr
 	}
+	plErr = runtime.NewRunError(ctx, err.Error(), pos)
+	plErr.Cause = err
+	return plErr
 }
 
-func makeUserFnToV2Adapter(fnID uint32) runtimev2.FnCall {
-	return func(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
-		v, ok := ctx.Host().(*VM)
-		if !ok || v == nil {
-			return runtimev2.NewRunError(ctx, "missing vm host for user fn call", expr.NamePos)
-		}
-		args := make([]Value, len(expr.Param))
-		for i, param := range expr.Param {
-			if err := runtimev2.RunExpr(ctx, param); err != nil {
-				return err
-			}
-			rv, errReg := ctx.Regs.GetRet()
-			if errReg != nil {
-				return runtimev2.NewRunError(ctx, errReg.Error(), param.StartPos())
-			}
-			args[i] = v.Objects.FromAny(rv.V, rv.T)
-		}
-		rets, err := v.callUserFn(fnID, args)
-		if err != nil {
-			var plErr *errchain.PlError
-			if errors.As(err, &plErr) {
-				return plErr
-			}
-			return runtimev2.NewRunError(ctx, err.Error(), expr.NamePos)
-		}
-		if len(rets) > 0 {
-			out := make([]runtimev2.V, len(rets))
-			for i, r := range rets {
-				gv, gdt := v.Objects.ToAny(r)
-				out[i] = runtimev2.V{V: gv, T: gdt}
-			}
-			ctx.Regs.ReturnAppend(out...)
-		} else {
-			ctx.Regs.Reset()
-		}
-		return nil
+func wrapBridgeErrV2(ctx *runtimev2.Task, pos token.LnColPos, err error) *errchain.PlError {
+	var plErr *errchain.PlError
+	if errors.As(err, &plErr) {
+		return plErr
 	}
+	plErr = runtimev2.NewRunError(ctx, err.Error(), pos)
+	plErr.Cause = err
+	return plErr
 }
 
-func makeTier1ToV1Adapter(spec *FunctionSpec) runtime.FuncCall {
+func bridgeArgToVM(v *VM, val any, dt ast.DType) (Value, error) {
+	if s := v.Objects.activeBridge; s != nil {
+		return s.fromAnyTracked(&v.Objects, val, dt)
+	}
+	return v.Objects.FromAnyChecked(val, dt)
+}
+
+func bridgeValueToGo(v *VM, val Value) (any, ast.DType, error) {
+	if s := v.Objects.activeBridge; s != nil {
+		return s.toAnyTracked(&v.Objects, val, 0)
+	}
+	return v.Objects.ToAnyChecked(val)
+}
+
+func invokeUserFnFromBridge(v *VM, fnID uint32, args []Value) ([]Value, error) {
+	s := v.Objects.activeBridge
+	if s != nil {
+		if err := s.syncGoToVM(&v.Objects); err != nil {
+			return nil, err
+		}
+	}
+	rets, err := v.callUserFn(fnID, args)
+	if err != nil {
+		return nil, err
+	}
+	if s != nil {
+		if err := s.syncVMToGo(&v.Objects); err != nil {
+			return nil, err
+		}
+	}
+	return rets, nil
+}
+
+func invokeTier1FromBridge(v *VM, spec *FunctionSpec, expr *ast.CallExpr, args []Value) ([]Value, error) {
+	s := v.Objects.activeBridge
+	if s != nil {
+		if err := s.syncGoToVM(&v.Objects); err != nil {
+			return nil, err
+		}
+	}
+	var dst []Value
+	usingPoolBuf := false
+	if !v.bridgeDstBusy {
+		if len(v.bridgeDstBuf) < bridgeTier1DstCap {
+			v.bridgeDstBuf = make([]Value, bridgeTier1DstCap)
+			v.hasColdState = true
+		}
+		dst = v.bridgeDstBuf
+		v.bridgeDstBusy = true
+		usingPoolBuf = true
+	} else {
+		dst = make([]Value, bridgeTier1DstCap)
+	}
+	mark := len(v.multiBuf)
+	site := CallSite{
+		Name:      expr.Name,
+		Pos:       expr.NamePos,
+		ArgCount:  uint8(len(args)),
+		RetCount:  MultiBufRetCount,
+		RawExpr:   expr,
+		ConstData: expr.PrivateData,
+	}
+	prevSite := v.activeBuiltinSite
+	prevWrote := v.activeBuiltinWrote
+	v.activeBuiltinSite = &site
+	v.activeBuiltinWrote = false
+	defer func() {
+		v.activeBuiltinSite = prevSite
+		v.activeBuiltinWrote = prevWrote
+		if usingPoolBuf {
+			clearValueSlice(dst)
+			v.bridgeDstBusy = false
+		}
+	}()
+
+	nRet, err := spec.Invoke(v, &site, args, dst)
+	wroteViaAPI := v.activeBuiltinWrote
+	var rets []Value
+	if wroteViaAPI && len(v.multiBuf) > mark {
+		rets = make([]Value, len(v.multiBuf)-mark)
+		copy(rets, v.multiBuf[mark:])
+		clearValueSlice(v.multiBuf[mark:])
+		v.multiBuf = v.multiBuf[:mark]
+	}
+	if err != nil {
+		return nil, err
+	}
+	if nRet < 0 {
+		return nil, fmt.Errorf("builtin %q returned negative count %d", spec.FullName(), nRet)
+	}
+	if !wroteViaAPI && nRet > 0 {
+		if nRet > len(dst) {
+			return nil, fmt.Errorf("builtin %q returned %d values, exceeding bridge buffer capacity %d", spec.FullName(), nRet, len(dst))
+		}
+		rets = make([]Value, nRet)
+		copy(rets, dst[:nRet])
+	}
+	if s != nil {
+		if err := s.syncVMToGo(&v.Objects); err != nil {
+			return nil, err
+		}
+	}
+	return rets, nil
+}
+
+func makeV1BridgeAdapter(label string, invoke func(v *VM, expr *ast.CallExpr, args []Value) ([]Value, error)) runtime.FuncCall {
 	return func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
 		v, ok := ctx.Host().(*VM)
 		if !ok || v == nil {
@@ -661,33 +890,30 @@ func makeTier1ToV1Adapter(spec *FunctionSpec) runtime.FuncCall {
 			if err != nil {
 				return err
 			}
-			args[i] = v.Objects.FromAny(val, dt)
-		}
-		var dst [6]Value
-		site := CallSite{
-			Name:      expr.Name,
-			Pos:       expr.NamePos,
-			ArgCount:  uint8(len(args)),
-			RawExpr:   expr,
-			ConstData: expr.PrivateData,
-		}
-		nRet, err := spec.Invoke(v, &site, args, dst[:])
-		if err != nil {
-			var plErr *errchain.PlError
-			if errors.As(err, &plErr) {
-				return plErr
+			argVal, convErr := bridgeArgToVM(v, val, dt)
+			if convErr != nil {
+				return wrapBridgeErrV1(ctx, param.StartPos(), convErr)
 			}
-			return runtime.NewRunError(ctx, err.Error(), expr.NamePos)
+			args[i] = argVal
 		}
-		for i := 0; i < nRet && i < len(dst); i++ {
-			gv, gdt := v.Objects.ToAny(dst[i])
-			ctx.Regs.ReturnAppend(gv, gdt)
+		rets, err := invoke(v, expr, args)
+		if err != nil {
+			return wrapBridgeErrV1(ctx, expr.NamePos, err)
+		}
+		for _, r := range rets {
+			gv, gdt, convErr := bridgeValueToGo(v, r)
+			if convErr != nil {
+				return wrapBridgeErrV1(ctx, expr.NamePos, convErr)
+			}
+			if !ctx.Regs.ReturnAppend(gv, gdt) {
+				return runtime.NewRunError(ctx, fmt.Sprintf("%s returned %d values, exceeding legacy v1 register limit 6", label, len(rets)), expr.NamePos)
+			}
 		}
 		return nil
 	}
 }
 
-func makeTier1ToV2Adapter(spec *FunctionSpec) runtimev2.FnCall {
+func makeV2BridgeAdapter(invoke func(v *VM, expr *ast.CallExpr, args []Value) ([]Value, error)) runtimev2.FnCall {
 	return func(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 		v, ok := ctx.Host().(*VM)
 		if !ok || v == nil {
@@ -702,37 +928,53 @@ func makeTier1ToV2Adapter(spec *FunctionSpec) runtimev2.FnCall {
 			if errReg != nil {
 				return runtimev2.NewRunError(ctx, errReg.Error(), param.StartPos())
 			}
-			args[i] = v.Objects.FromAny(rv.V, rv.T)
+			argVal, convErr := bridgeArgToVM(v, rv.V, rv.T)
+			if convErr != nil {
+				return wrapBridgeErrV2(ctx, param.StartPos(), convErr)
+			}
+			args[i] = argVal
 		}
-		var dst [8]Value
-		site := CallSite{
-			Name:      expr.Name,
-			Pos:       expr.NamePos,
-			ArgCount:  uint8(len(args)),
-			RawExpr:   expr,
-			ConstData: expr.PrivateData,
-		}
-		nRet, err := spec.Invoke(v, &site, args, dst[:])
+		rets, err := invoke(v, expr, args)
 		if err != nil {
-			var plErr *errchain.PlError
-			if errors.As(err, &plErr) {
-				return plErr
-			}
-			return runtimev2.NewRunError(ctx, err.Error(), expr.NamePos)
+			return wrapBridgeErrV2(ctx, expr.NamePos, err)
 		}
-		if nRet > 0 {
-			if nRet > len(dst) {
-				nRet = len(dst)
+		if len(rets) > 0 {
+			out := make([]runtimev2.V, len(rets))
+			for i, r := range rets {
+				gv, gdt, convErr := bridgeValueToGo(v, r)
+				if convErr != nil {
+					return wrapBridgeErrV2(ctx, expr.NamePos, convErr)
+				}
+				out[i] = runtimev2.V{V: gv, T: gdt}
 			}
-			rets := make([]runtimev2.V, nRet)
-			for i := 0; i < nRet; i++ {
-				gv, gdt := v.Objects.ToAny(dst[i])
-				rets[i] = runtimev2.V{V: gv, T: gdt}
-			}
-			ctx.Regs.ReturnAppend(rets...)
+			ctx.Regs.ReturnAppend(out...)
 		} else {
 			ctx.Regs.Reset()
 		}
 		return nil
 	}
+}
+
+func makeUserFnToV1Adapter(fnID uint32) runtime.FuncCall {
+	return makeV1BridgeAdapter("user fn", func(v *VM, _ *ast.CallExpr, args []Value) ([]Value, error) {
+		return invokeUserFnFromBridge(v, fnID, args)
+	})
+}
+
+func makeUserFnToV2Adapter(fnID uint32) runtimev2.FnCall {
+	return makeV2BridgeAdapter(func(v *VM, _ *ast.CallExpr, args []Value) ([]Value, error) {
+		return invokeUserFnFromBridge(v, fnID, args)
+	})
+}
+
+func makeTier1ToV1Adapter(spec *FunctionSpec) runtime.FuncCall {
+	return makeV1BridgeAdapter(fmt.Sprintf("builtin %q", spec.FullName()), func(v *VM, expr *ast.CallExpr, args []Value) ([]Value, error) {
+		return invokeTier1FromBridge(v, spec, expr, args)
+	})
+}
+
+func makeTier1ToV2Adapter(spec *FunctionSpec) runtimev2.FnCall {
+	return makeV2BridgeAdapter(func(v *VM, expr *ast.CallExpr, args []Value) ([]Value, error) {
+		return invokeTier1FromBridge(v, spec, expr, args)
+	})
 }
