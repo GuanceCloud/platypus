@@ -883,15 +883,18 @@ func (s *ObjectStore) toAnyRec(v Value, depth int, seen map[objKey]any) (any, as
 }
 
 func (s *ObjectStore) Truthy(v Value) bool {
+	if v.Kind <= KindInt {
+		return v.Kind >= KindBool && v.Bits != 0
+	}
+	return s.truthySlow(v)
+}
+
+func (s *ObjectStore) truthySlow(v Value) bool {
 	switch v.Kind {
-	case KindBool:
-		return v.Bits != 0
-	case KindInt:
-		return int64(v.Bits) != 0
-	case KindFloat:
-		return math.Float64frombits(v.Bits) != 0
 	case KindString:
 		return len(v.Str) != 0
+	case KindFloat:
+		return math.Float64frombits(v.Bits) != 0
 	case KindList:
 		n, ok := s.ListLen(v)
 		return ok && n != 0
@@ -904,12 +907,44 @@ func (s *ObjectStore) Truthy(v Value) bool {
 }
 
 func (s *ObjectStore) Equal(a, b Value, compatFloatIntEq bool) bool {
+	if a.Kind == KindString {
+		return b.Kind == KindString && a.Str == b.Str
+	}
+	return s.equalSlow(a, b, compatFloatIntEq)
+}
+
+func (s *ObjectStore) equalSlow(a, b Value, compatFloatIntEq bool) bool {
+	if a.Kind == KindNil || a.Kind == KindUnbound {
+		return b.Kind == KindNil || b.Kind == KindUnbound
+	}
+	if a.Kind == KindInt && b.Kind == KindInt && !compatFloatIntEq {
+		return a.Bits == b.Bits
+	}
+	if a.Kind == KindBool && b.Kind == KindBool {
+		return a.Bits == b.Bits
+	}
 	return s.equalRec(a, b, compatFloatIntEq, false, 0, nil)
 }
 
 // StrictEqual checks exact runtime type and value equality (matching
 // reflect.DeepEqual semantics used by legacy runtime v1/v2 'in' on lists).
 func (s *ObjectStore) StrictEqual(a, b Value) bool {
+	if a.Kind == KindString {
+		return b.Kind == KindString && a.Str == b.Str
+	}
+	return s.strictEqualSlow(a, b)
+}
+
+func (s *ObjectStore) strictEqualSlow(a, b Value) bool {
+	if a.Kind == KindNil || a.Kind == KindUnbound {
+		return b.Kind == KindNil || b.Kind == KindUnbound
+	}
+	if a.Kind != b.Kind {
+		return false
+	}
+	if a.Kind == KindInt || a.Kind == KindBool {
+		return a.Bits == b.Bits
+	}
 	return s.equalRec(a, b, false, true, 0, nil)
 }
 

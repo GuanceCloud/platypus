@@ -1232,11 +1232,85 @@ func instReadsWrites(
 	}
 }
 
-func computeFuncLiveness(prog *Program, fnIdx int) ([]regBitset, bool) {
+func instLivenessReadsWrites(
+	prog *Program,
+	proto *FunctionProto,
+	pc uint32,
+	inst Inst,
+	isTop bool,
+	emitRead func(uint16),
+	emitWrite func(uint16),
+) {
+	op := inst.Op()
+	// OpForIterNxt / OpForIterNxtKV only write B (and B+1) along the fallthrough
+	// edge, never along the exit jump edge; kill them edge-sensitively on the fallthrough edge.
+	if op == OpForIterNxt || op == OpForIterNxtKV {
+		return
+	}
+	if op == OpCallFn {
+		// For backward liveness (must-kill set), OpCallFn only guarantees wiping
+		// [argBase, argBase+callee.MaxRegs); registers past that depend on dynamic regHigh.
+		argBase := inst.A()
+		var calleeMax uint32
+		if fnID := int(inst.B()); fnID < len(prog.Functions) {
+			calleeProto := &prog.Functions[fnID]
+			calleeMax = uint32(calleeProto.MaxRegs)
+			for i := 0; i < int(calleeProto.NumParams); i++ {
+				emitRead(argBase + uint16(i))
+			}
+		}
+		rawC := inst.C()
+		aux := inst.Aux()
+		if !(rawC == NoReg && aux == MultiBufRetCount) {
+			rc := int(aux & 0x0f)
+			for i := 0; i < rc; i++ {
+				emitWrite(rawC + uint16(i))
+			}
+		}
+		wipeEnd := uint32(argBase) + calleeMax
+		if wipeEnd > uint32(proto.MaxRegs) {
+			wipeEnd = uint32(proto.MaxRegs)
+		}
+		for r := uint32(argBase); r < wipeEnd; r++ {
+			emitWrite(uint16(r))
+		}
+		return
+	}
+	instReadsWrites(prog, proto, pc, inst, isTop, emitRead, emitWrite)
+}
+
+type liveBlock struct {
+	startRel int32
+	endRel   int32
+	jumpSucc int32
+	fallSucc int32
+}
+
+func findLiveBlock(blocks []liveBlock, rel int32) int32 {
+	lo, hi := 0, len(blocks)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if blocks[mid].startRel <= rel {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	b := lo - 1
+	if b >= 0 && rel >= blocks[b].startRel && rel < blocks[b].endRel {
+		return int32(b)
+	}
+	return -1
+}
+
+// computeFuncBlockLiveness computes backward register liveness at basic-block
+// granularity, returning the ordered basic blocks and their liveOut bitsets.
+// Memory scales with O(numBlocks * numWords) rather than O(fnLen * numWords).
+func computeFuncBlockLiveness(prog *Program, fnIdx int, targets []bool) ([]liveBlock, []regBitset, int, bool) {
 	fnStart, fnEnd := funcBodyBounds(prog, fnIdx)
 	fnLen := int(fnEnd - fnStart)
 	if fnLen <= 0 {
-		return nil, false
+		return nil, nil, 0, false
 	}
 	proto := &prog.Functions[fnIdx]
 	isTop := fnIdx == 0
@@ -1245,101 +1319,117 @@ func computeFuncLiveness(prog *Program, fnIdx int) ([]regBitset, bool) {
 		numWords = 1
 	}
 
-	// Enforce explicit 2 MiB memory budget (matching SSA's dense interference cap)
-	// so massive functions skip backward liveness instead of OOMing.
-	estBytes := int64(fnLen) * (4*int64(numWords)*8 + 4*24)
-	if estBytes > maxOptDataflowBytes {
-		return nil, false
+	code := prog.Code
+	// Partition [fnStart, fnEnd) into basic blocks.
+	initBlocks := fnLen
+	if initBlocks > 32 {
+		initBlocks = 32
+	}
+	blocks := make([]liveBlock, 0, initBlocks)
+	blkStart := int32(0)
+	for rel := 0; rel < fnLen; rel++ {
+		if rel > int(blkStart) && targets[fnStart+uint32(rel)] {
+			blocks = append(blocks, liveBlock{startRel: blkStart, endRel: int32(rel), jumpSucc: -1, fallSucc: -1})
+			blkStart = int32(rel)
+		}
+		op := code[fnStart+uint32(rel)].Op()
+		if instHasJumpTarget(op) || instIsUnconditionalTerminator(op) {
+			blocks = append(blocks, liveBlock{startRel: blkStart, endRel: int32(rel + 1), jumpSucc: -1, fallSucc: -1})
+			blkStart = int32(rel + 1)
+		}
+	}
+	if int(blkStart) < fnLen {
+		blocks = append(blocks, liveBlock{startRel: blkStart, endRel: int32(fnLen), jumpSucc: -1, fallSucc: -1})
+	}
+	numBlocks := len(blocks)
+	if numBlocks == 0 {
+		return nil, nil, 0, false
 	}
 
-	slab := make([]uint64, 4*fnLen*numWords)
-	uses := make([]regBitset, fnLen)
-	defs := make([]regBitset, fnLen)
-	liveIn := make([]regBitset, fnLen)
-	liveOut := make([]regBitset, fnLen)
+	// Enforce explicit 2 MiB memory budget (matching SSA's dense interference cap)
+	// so pathological multi-block functions skip backward liveness instead of OOMing.
+	estBytes := int64(numBlocks) * (4*int64(numWords)*8 + 4*24)
+	if estBytes > maxOptDataflowBytes {
+		return nil, nil, 0, false
+	}
 
-	for rel := 0; rel < fnLen; rel++ {
-		base := rel * 4 * numWords
-		uses[rel] = regBitset{words: slab[base : base+numWords]}
-		defs[rel] = regBitset{words: slab[base+numWords : base+2*numWords]}
-		liveIn[rel] = regBitset{words: slab[base+2*numWords : base+3*numWords]}
-		liveOut[rel] = regBitset{words: slab[base+3*numWords : base+4*numWords]}
-		pc := fnStart + uint32(rel)
-		inst := prog.Code[pc]
-		op := inst.Op()
-		// OpForIterNxt / OpForIterNxtKV only write B (and B+1) along the fallthrough
-		// edge, never along the exit jump edge; kill them edge-sensitively below.
-		if op == OpForIterNxt || op == OpForIterNxtKV {
-			continue
+	for b := 0; b < numBlocks; b++ {
+		lastInst := code[fnStart+uint32(blocks[b].endRel-1)]
+		lastOp := lastInst.Op()
+		if !instIsUnconditionalTerminator(lastOp) && b+1 < numBlocks {
+			blocks[b].fallSucc = int32(b + 1)
 		}
-		if op == OpCallFn {
-			// For backward liveness (must-kill set), OpCallFn only guarantees wiping
-			// [argBase, argBase+callee.MaxRegs); registers past that depend on dynamic regHigh.
-			argBase := inst.A()
-			var calleeMax uint32
-			if fnID := int(inst.B()); fnID < len(prog.Functions) {
-				calleeProto := &prog.Functions[fnID]
-				calleeMax = uint32(calleeProto.MaxRegs)
-				for i := 0; i < int(calleeProto.NumParams); i++ {
-					uses[rel].set(argBase + uint16(i))
-				}
+		if instHasJumpTarget(lastOp) {
+			t := int32(lastInst.C()) - int32(fnStart)
+			if t >= 0 && int(t) < fnLen {
+				blocks[b].jumpSucc = findLiveBlock(blocks, t)
 			}
-			rawC := inst.C()
-			aux := inst.Aux()
-			if !(rawC == NoReg && aux == MultiBufRetCount) {
-				rc := int(aux & 0x0f)
-				for i := 0; i < rc; i++ {
-					defs[rel].set(rawC + uint16(i))
-				}
-			}
-			wipeEnd := uint32(argBase) + calleeMax
-			if wipeEnd > uint32(proto.MaxRegs) {
-				wipeEnd = uint32(proto.MaxRegs)
-			}
-			for r := uint32(argBase); r < wipeEnd; r++ {
-				defs[rel].set(uint16(r))
-			}
-			continue
 		}
-		instReadsWrites(prog, proto, pc, inst, isTop,
-			func(r uint16) { uses[rel].set(r) },
-			func(w uint16) { defs[rel].set(w) },
-		)
+	}
+
+	slab := make([]uint64, (4*numBlocks+2)*numWords)
+	blkUse := make([]regBitset, numBlocks)
+	blkDef := make([]regBitset, numBlocks)
+	blkLiveIn := make([]regBitset, numBlocks)
+	blkLiveOut := make([]regBitset, numBlocks)
+	stepUse := regBitset{words: slab[4*numBlocks*numWords : (4*numBlocks+1)*numWords]}
+	stepDef := regBitset{words: slab[(4*numBlocks+1)*numWords : (4*numBlocks+2)*numWords]}
+
+	for b := 0; b < numBlocks; b++ {
+		base := b * 4 * numWords
+		blkUse[b] = regBitset{words: slab[base : base+numWords]}
+		blkDef[b] = regBitset{words: slab[base+numWords : base+2*numWords]}
+		blkLiveIn[b] = regBitset{words: slab[base+2*numWords : base+3*numWords]}
+		blkLiveOut[b] = regBitset{words: slab[base+3*numWords : base+4*numWords]}
+
+		useW := blkUse[b].words
+		defW := blkDef[b].words
+		for rel := int(blocks[b].startRel); rel < int(blocks[b].endRel); rel++ {
+			for w := 0; w < numWords; w++ {
+				stepUse.words[w] = 0
+				stepDef.words[w] = 0
+			}
+			pc := fnStart + uint32(rel)
+			instLivenessReadsWrites(prog, proto, pc, code[pc], isTop,
+				func(r uint16) { stepUse.set(r) },
+				func(w uint16) { stepDef.set(w) },
+			)
+			for w := 0; w < numWords; w++ {
+				useW[w] |= stepUse.words[w] &^ defW[w]
+				defW[w] |= stepDef.words[w]
+			}
+		}
 	}
 
 	changed := true
 	for changed {
 		changed = false
-		for rel := fnLen - 1; rel >= 0; rel-- {
-			pc := fnStart + uint32(rel)
-			inst := prog.Code[pc]
-			op := inst.Op()
-			outW := liveOut[rel].words
-			inW := liveIn[rel].words
-			useW := uses[rel].words
-			defW := defs[rel].words
+		for b := numBlocks - 1; b >= 0; b-- {
+			blk := &blocks[b]
+			lastInst := code[fnStart+uint32(blk.endRel-1)]
+			lastOp := lastInst.Op()
+			outW := blkLiveOut[b].words
+			inW := blkLiveIn[b].words
+			useW := blkUse[b].words
+			defW := blkDef[b].words
 
-			// Recompute liveOut = union(liveIn[succ]) (with edge-sensitive kill on OpForIterNxt* fallthrough).
 			for w := 0; w < numWords; w++ {
 				var newOut uint64
-				if !instIsUnconditionalTerminator(op) && rel+1 < fnLen {
-					fallW := liveIn[rel+1].words[w]
-					if op == OpForIterNxt || op == OpForIterNxtKV {
-						b := inst.B()
-						if int(b)>>6 == w {
-							fallW &^= uint64(1) << (b & 63)
+				if blk.fallSucc >= 0 {
+					fallW := blkLiveIn[blk.fallSucc].words[w]
+					if lastOp == OpForIterNxt || lastOp == OpForIterNxtKV {
+						regB := lastInst.B()
+						if int(regB)>>6 == w {
+							fallW &^= uint64(1) << (regB & 63)
 						}
-						if op == OpForIterNxtKV && int(b+1)>>6 == w {
-							fallW &^= uint64(1) << ((b + 1) & 63)
+						if lastOp == OpForIterNxtKV && int(regB+1)>>6 == w {
+							fallW &^= uint64(1) << ((regB + 1) & 63)
 						}
 					}
 					newOut |= fallW
 				}
-				if instHasJumpTarget(op) {
-					t := int(inst.C()) - int(fnStart)
-					if t >= 0 && t < fnLen {
-						newOut |= liveIn[t].words[w]
-					}
+				if blk.jumpSucc >= 0 {
+					newOut |= blkLiveIn[blk.jumpSucc].words[w]
 				}
 				if newOut != outW[w] {
 					outW[w] = newOut
@@ -1354,7 +1444,7 @@ func computeFuncLiveness(prog *Program, fnIdx int) ([]regBitset, bool) {
 		}
 	}
 
-	return liveOut, true
+	return blocks, blkLiveOut, numWords, true
 }
 
 func rewriteInstReads(inst Inst, copyOf map[uint16]uint16) (Inst, bool) {
@@ -1520,68 +1610,110 @@ func fuseAdjacentMovesWithTargets(prog *Program, targets []bool) bool {
 		}
 		proto := &prog.Functions[fnIdx]
 		isTop := fnIdx == 0
-		liveOut, ok := computeFuncLiveness(prog, fnIdx)
+		blocks, blkLiveOut, numWords, ok := computeFuncBlockLiveness(prog, fnIdx, targets)
 		if !ok {
 			continue
 		}
-		fnLen := int(fnEnd - fnStart)
 
-		for rel := 0; rel < fnLen; rel++ {
-			pc := fnStart + uint32(rel)
-			inst := code[pc]
-			op := inst.Op()
-			if op == OpNop {
-				continue
-			}
-			if op == OpMove && inst.A() == inst.B() {
-				code[pc] = EncodeABC(OpNop, 0, 0, 0, 0)
-				changed = true
-				continue
-			}
+		// Reusable 4*numWords scratch for backward per-block liveness sweep:
+		// live holds liveOut[rel], nextLive holds liveOut[rel+1] within the block.
+		scratch := make([]uint64, 4*numWords)
+		live := regBitset{words: scratch[:numWords]}
+		nextLive := regBitset{words: scratch[numWords : 2*numWords]}
+		stepUse := regBitset{words: scratch[2*numWords : 3*numWords]}
+		stepDef := regBitset{words: scratch[3*numWords : 4*numWords]}
 
-			// Eliminate redundant OpRequireBool right after an instruction guaranteed to write KindBool.
-			if rel+1 < fnLen && !targets[pc+1] && code[pc+1].Op() == OpRequireBool &&
-				instAlwaysWritesBoolA(op) && code[pc+1].A() == inst.A() {
-				code[pc+1] = EncodeABC(OpNop, 0, 0, 0, 0)
-				changed = true
-				rel++
-				continue
+		stepBackward := func(pc uint32, inst Inst) {
+			for w := 0; w < numWords; w++ {
+				stepUse.words[w] = 0
+				stepDef.words[w] = 0
 			}
+			instLivenessReadsWrites(prog, proto, pc, inst, isTop,
+				func(r uint16) { stepUse.set(r) },
+				func(w uint16) { stepDef.set(w) },
+			)
+			for w := 0; w < numWords; w++ {
+				live.words[w] = stepUse.words[w] | (live.words[w] &^ stepDef.words[w])
+			}
+		}
 
-			// Adjacent fusion: `inst rTmp, ...; OpMove rDst, rTmp` -> `inst rDst, ...`
-			if rel+1 < fnLen && !targets[pc+1] && code[pc+1].Op() == OpMove {
-				dstIsA, dstIsC := instCanFuseMove(op)
-				if dstIsA || dstIsC {
-					rTmp := inst.A()
-					if dstIsC {
-						rTmp = inst.C()
-					}
-					moveInst := code[pc+1]
-					rDst := moveInst.A()
-					if moveInst.B() == rTmp &&
-						!liveOut[rel+1].has(rTmp) &&
-						!isProtectedLocalReg(proto, pc+1, rTmp, isTop) {
-						if op == OpMove && rDst == inst.B() {
-							code[pc] = EncodeABC(OpNop, 0, 0, 0, 0)
-						} else if dstIsA {
-							code[pc] = setInstA(inst, rDst)
-						} else {
-							code[pc] = inst.SetC(rDst)
+		for b := range blocks {
+			startRel := int(blocks[b].startRel)
+			endRel := int(blocks[b].endRel)
+			copy(live.words, blkLiveOut[b].words)
+
+			for rel := endRel - 1; rel >= startRel; rel-- {
+				pc := fnStart + uint32(rel)
+				inst := code[pc]
+				op := inst.Op()
+				if op == OpNop {
+					copy(nextLive.words, live.words)
+					continue
+				}
+				if op == OpMove && inst.A() == inst.B() {
+					code[pc] = EncodeABC(OpNop, 0, 0, 0, 0)
+					changed = true
+					copy(nextLive.words, live.words)
+					continue
+				}
+
+				// Eliminate redundant OpRequireBool right after an instruction guaranteed to write KindBool.
+				if rel+1 < endRel && code[pc+1].Op() == OpRequireBool &&
+					instAlwaysWritesBoolA(op) && code[pc+1].A() == inst.A() {
+					code[pc+1] = EncodeABC(OpNop, 0, 0, 0, 0)
+					changed = true
+					// pc+1 became OpNop, so liveOut[pc] is now liveOut[pc+1] (nextLive).
+					copy(live.words, nextLive.words)
+				}
+
+				// Adjacent fusion: `inst rTmp, ...; OpMove rDst, rTmp` -> `inst rDst, ...`
+				if rel+1 < endRel && code[pc+1].Op() == OpMove {
+					dstIsA, dstIsC := instCanFuseMove(op)
+					if dstIsA || dstIsC {
+						rTmp := inst.A()
+						if dstIsC {
+							rTmp = inst.C()
 						}
-						code[pc+1] = EncodeABC(OpNop, 0, 0, 0, 0)
+						moveInst := code[pc+1]
+						rDst := moveInst.A()
+						if moveInst.B() == rTmp &&
+							!nextLive.has(rTmp) &&
+							!isProtectedLocalReg(proto, pc+1, rTmp, isTop) {
+							if op == OpMove && rDst == inst.B() {
+								code[pc] = EncodeABC(OpNop, 0, 0, 0, 0)
+								code[pc+1] = EncodeABC(OpNop, 0, 0, 0, 0)
+								changed = true
+								copy(live.words, nextLive.words)
+								continue
+							}
+							if dstIsA {
+								inst = setInstA(inst, rDst)
+							} else {
+								inst = inst.SetC(rDst)
+							}
+							code[pc] = inst
+							code[pc+1] = EncodeABC(OpNop, 0, 0, 0, 0)
+							changed = true
+							// pc+1 became OpNop, so liveOut of the fused inst is nextLive.
+							copy(live.words, nextLive.words)
+							stepBackward(pc, inst)
+							continue
+						}
+					}
+				}
+
+				// Dead pure temporary write elimination.
+				if dst, ok := instIsPureTempWrite(inst); ok {
+					if !live.has(dst) && !isProtectedLocalReg(proto, pc, dst, isTop) {
+						code[pc] = EncodeABC(OpNop, 0, 0, 0, 0)
 						changed = true
-						rel++ // skip fused OpNop
+						copy(nextLive.words, live.words)
 						continue
 					}
 				}
-			}
 
-			// Dead pure temporary write elimination.
-			if dst, ok := instIsPureTempWrite(inst); ok {
-				if !liveOut[rel].has(dst) && !isProtectedLocalReg(proto, pc, dst, isTop) {
-					code[pc] = EncodeABC(OpNop, 0, 0, 0, 0)
-					changed = true
-				}
+				copy(nextLive.words, live.words)
+				stepBackward(pc, inst)
 			}
 		}
 	}
@@ -1599,40 +1731,52 @@ func compactReachable(prog *Program) bool {
 		return false
 	}
 
-	reachable := make([]bool, n)
-	queue := make([]int, 0, n)
-	enqueue := func(pc int) {
-		if pc >= 0 && pc < n && !reachable[pc] {
-			reachable[pc] = true
-			queue = append(queue, pc)
+	const (
+		flagReachable byte = 1 << iota
+		flagKeep
+	)
+
+	flags := make([]byte, n)
+	var stackBuf [64]uint32
+	stack := stackBuf[:0]
+	push := func(pc uint32) {
+		if int(pc) < n && flags[pc]&flagReachable == 0 {
+			flags[pc] |= flagReachable
+			stack = append(stack, pc)
 		}
 	}
 
 	for i := range prog.Functions {
-		enqueue(int(prog.Functions[i].StartPC))
+		push(prog.Functions[i].StartPC)
 		for _, ep := range prog.Functions[i].DefaultEntryPCs {
-			enqueue(int(ep))
+			push(ep)
 		}
 	}
 
-	for len(queue) > 0 {
-		pc := queue[0]
-		queue = queue[1:]
-		inst := code[pc]
-		op := inst.Op()
-		if instHasJumpTarget(op) {
-			enqueue(int(inst.C()))
-		}
-		if !instIsUnconditionalTerminator(op) {
-			enqueue(pc + 1)
+	for len(stack) > 0 {
+		pc := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for {
+			inst := code[pc]
+			op := inst.Op()
+			if instHasJumpTarget(op) {
+				push(uint32(inst.C()))
+			}
+			if instIsUnconditionalTerminator(op) {
+				break
+			}
+			pc++
+			if int(pc) >= n || flags[pc]&flagReachable != 0 {
+				break
+			}
+			flags[pc] |= flagReachable
 		}
 	}
 
-	keep := make([]bool, n)
 	keptCount := 0
 	for i := 0; i < n; i++ {
-		if reachable[i] && code[i].Op() != OpNop {
-			keep[i] = true
+		if flags[i]&flagReachable != 0 && code[i].Op() != OpNop {
+			flags[i] |= flagKeep
 			keptCount++
 		}
 	}
@@ -1642,13 +1786,13 @@ func compactReachable(prog *Program) bool {
 		fnStart, fnEnd := funcBodyBounds(prog, fnIdx)
 		hasAny := false
 		for pc := fnStart; pc < fnEnd; pc++ {
-			if keep[pc] {
+			if flags[pc]&flagKeep != 0 {
 				hasAny = true
 				break
 			}
 		}
 		if !hasAny && int(fnStart) < n {
-			keep[fnStart] = true
+			flags[fnStart] |= flagKeep
 			keptCount++
 		}
 	}
@@ -1661,7 +1805,7 @@ func compactReachable(prog *Program) bool {
 	var nextPC uint32
 	for i := 0; i < n; i++ {
 		pcMap[i] = nextPC
-		if keep[i] {
+		if flags[i]&flagKeep != 0 {
 			nextPC++
 		}
 	}
@@ -1670,7 +1814,7 @@ func compactReachable(prog *Program) bool {
 	newCode := make([]Inst, 0, keptCount)
 	newPos := make([]token.LnColPos, 0, keptCount)
 	for i := 0; i < n; i++ {
-		if !keep[i] {
+		if flags[i]&flagKeep == 0 {
 			continue
 		}
 		inst := code[i]
