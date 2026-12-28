@@ -44,6 +44,8 @@ const (
 // BuiltinFunc is the zero-boxing VM builtin ABI.
 // args is a contiguous subslice of the VM register window; results are written
 // directly into dst (len == expected returns).
+// args should be treated as read-only; in-place mutations to args are not
+// propagated back to caller variables.
 type BuiltinFunc func(vm *VM, site *CallSite, args []Value, dst []Value) (int, error)
 
 // RawBuiltinFunc is invoked via OpCallRawBuiltin without eager argument evaluation,

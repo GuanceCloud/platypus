@@ -181,6 +181,10 @@ func (c *compiler) optimizationsEnabled() bool {
 
 // CompileSource parses Platypus source and compiles its AST into an immutable Program.
 func CompileSource(name, src string, opts CompileOptions) (*Program, error) {
+	return compileSourceInternal(name, src, opts, nil)
+}
+
+func compileSourceInternal(name, src string, opts CompileOptions, ssaOut *string) (*Program, error) {
 	if opts.LanguageABI >= parser.LanguageABIWave1 {
 		res := parser.ParsePipelineWithOptions(name, src, parser.ParseOptions{
 			LanguageABI: opts.LanguageABI,
@@ -188,7 +192,7 @@ func CompileSource(name, src string, opts CompileOptions) (*Program, error) {
 		if len(res.Errors) > 0 {
 			return nil, res.Errors[0]
 		}
-		prog, err := CompileAST(name, res.Stmts, opts)
+		prog, err := compileASTInternal(name, res.Stmts, opts, ssaOut)
 		if err != nil {
 			return nil, err
 		}
@@ -201,7 +205,7 @@ func CompileSource(name, src string, opts CompileOptions) (*Program, error) {
 	if err != nil {
 		return nil, err
 	}
-	return CompileAST(name, stmts, opts)
+	return compileASTInternal(name, stmts, opts, ssaOut)
 }
 
 type userFnInfo struct {
@@ -212,6 +216,10 @@ type userFnInfo struct {
 
 // CompileAST compiles an existing Platypus AST directly into an immutable Program.
 func CompileAST(name string, stmts ast.Stmts, opts CompileOptions) (*Program, error) {
+	return compileASTInternal(name, stmts, opts, nil)
+}
+
+func compileASTInternal(name string, stmts ast.Stmts, opts CompileOptions, ssaOut *string) (*Program, error) {
 	c := &compiler{
 		prog: &Program{
 			Name:             name,
@@ -318,7 +326,9 @@ func CompileAST(name string, stmts ast.Stmts, opts CompileOptions) (*Program, er
 	}
 
 	if c.optimizationsEnabled() {
-		optimizeProgram(c.prog)
+		optimizeProgramWithSSA(c.prog, ssaOut)
+	} else if ssaOut != nil {
+		*ssaOut = c.prog.DisassembleSSA()
 	}
 
 	if len(c.prog.Code) > math.MaxUint16+1 {

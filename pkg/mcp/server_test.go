@@ -213,7 +213,42 @@ if code in ["200", "201", "204", "301", "302"] {
 	assert.True(t, disRes.OK)
 	assert.NotEmpty(t, disRes.NoOpt)
 	assert.NotEmpty(t, disRes.Opt)
+	assert.Empty(t, disRes.SSAIR, "ssa_ir should be omitted unless include_ssa is true")
 	assert.GreaterOrEqual(t, disRes.NoOptInstructions, disRes.OptInstructions)
+
+	// 7b. platypus_disasm with include_ssa: true returns CFG + SSA IR dump.
+	disSSAResp := sendRPC(t, c2sW, br, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      60,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "platypus_disasm",
+			"arguments": map[string]any{
+				"profile":     "arbiter",
+				"include_ssa": true,
+				"script": `
+fn accum(n int) -> int {
+    s = 0
+    i = 0
+    while i < n {
+        s = s + i
+        i += 1
+    }
+    return s
+}
+out = accum(10)
+`,
+			},
+		},
+	})
+	disSSARes, isErr := decodeToolResult[DisasmResult](t, disSSAResp)
+	assert.False(t, isErr)
+	assert.True(t, disSSARes.OK)
+	assert.Contains(t, disSSARes.SSAIR, "SSA Program:")
+	assert.Contains(t, disSSARes.SSAIR, "PHI(")
+	assert.Contains(t, disSSARes.SSAIR, ":int")
+	assert.Contains(t, disSSARes.SSAIR, "SCCP+TypeProp")
+	assert.Contains(t, disSSARes.SSAIR, "ADD_INT")
 
 	// 8. Tool 4: platypus_list_builtins
 	biResp := sendRPC(t, c2sW, br, map[string]any{

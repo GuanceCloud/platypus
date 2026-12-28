@@ -432,6 +432,8 @@ func (v *VM) GetLocal(name string) (Value, bool) {
 
 // SetLocal assigns val to name in the active frame, honoring Stack.Set
 // outer-scope mutation when name is already declared in an enclosing scope.
+// It is only valid to call during host builtin invocations (OpCallBuiltin /
+// OpCallRawBuiltin) or after Execute() returns.
 func (v *VM) SetLocal(name string, val Value) {
 	if v.prog == nil || len(v.frames) == 0 {
 		return
@@ -1590,6 +1592,30 @@ reloadFrame:
 			}
 			return v.runErr(curPC, formatValueError(ast.MUL, bv.Kind, KindInt).Error())
 
+		case OpAddInt:
+			regs[base+uint32(inst.A())].SetInt(int64(regs[base+uint32(inst.B())].Bits) + int64(regs[base+uint32(inst.C())].Bits))
+
+		case OpSubInt:
+			regs[base+uint32(inst.A())].SetInt(int64(regs[base+uint32(inst.B())].Bits) - int64(regs[base+uint32(inst.C())].Bits))
+
+		case OpMulInt:
+			regs[base+uint32(inst.A())].SetInt(int64(regs[base+uint32(inst.B())].Bits) * int64(regs[base+uint32(inst.C())].Bits))
+
+		case OpAddFloat:
+			regs[base+uint32(inst.A())].setFloatBits(math.Float64bits(
+				math.Float64frombits(regs[base+uint32(inst.B())].Bits) +
+					math.Float64frombits(regs[base+uint32(inst.C())].Bits)))
+
+		case OpSubFloat:
+			regs[base+uint32(inst.A())].setFloatBits(math.Float64bits(
+				math.Float64frombits(regs[base+uint32(inst.B())].Bits) -
+					math.Float64frombits(regs[base+uint32(inst.C())].Bits)))
+
+		case OpMulFloat:
+			regs[base+uint32(inst.A())].setFloatBits(math.Float64bits(
+				math.Float64frombits(regs[base+uint32(inst.B())].Bits) *
+					math.Float64frombits(regs[base+uint32(inst.C())].Bits)))
+
 		case OpDiv:
 			a := base + uint32(inst.A())
 			lv := regs[base+uint32(inst.B())]
@@ -1838,6 +1864,36 @@ reloadFrame:
 				continue
 			}
 			if v.Objects.Equal(lv, rv, compatFloatEq) {
+				pc = uint32(inst.C())
+			}
+
+		case OpCmpLtIntJumpFalse:
+			if !(int64(regs[base+uint32(inst.A())].Bits) < int64(regs[base+uint32(inst.B())].Bits)) {
+				pc = uint32(inst.C())
+			}
+
+		case OpCmpLteIntJumpFalse:
+			if !(int64(regs[base+uint32(inst.A())].Bits) <= int64(regs[base+uint32(inst.B())].Bits)) {
+				pc = uint32(inst.C())
+			}
+
+		case OpCmpGtIntJumpFalse:
+			if !(int64(regs[base+uint32(inst.A())].Bits) > int64(regs[base+uint32(inst.B())].Bits)) {
+				pc = uint32(inst.C())
+			}
+
+		case OpCmpGteIntJumpFalse:
+			if !(int64(regs[base+uint32(inst.A())].Bits) >= int64(regs[base+uint32(inst.B())].Bits)) {
+				pc = uint32(inst.C())
+			}
+
+		case OpCmpEqIntJumpFalse:
+			if int64(regs[base+uint32(inst.A())].Bits) != int64(regs[base+uint32(inst.B())].Bits) {
+				pc = uint32(inst.C())
+			}
+
+		case OpCmpNeqIntJumpFalse:
+			if int64(regs[base+uint32(inst.A())].Bits) == int64(regs[base+uint32(inst.B())].Bits) {
 				pc = uint32(inst.C())
 			}
 

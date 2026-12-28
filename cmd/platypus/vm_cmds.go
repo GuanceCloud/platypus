@@ -144,11 +144,12 @@ func newDisasmCmd() *cobra.Command {
 		profile   string
 		debugMode bool
 		legacyABI bool
+		ssaMode   bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "disasm [script]",
-		Short: "Disassemble a Platypus script into VM register bytecode",
+		Short: "Disassemble a Platypus script into VM register bytecode or SSA IR",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if script == "" && len(args) > 0 {
 				script = args[0]
@@ -157,8 +158,37 @@ func newDisasmCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if ssaMode && workspace == "" {
+				if strings.TrimSpace(script) == "" {
+					return errors.New("script path or name is required")
+				}
+				abi := parser.LanguageABIWave1
+				if legacyABI {
+					abi = parser.LanguageABILegacy
+				}
+				cleanPath := filepath.Clean(script)
+				data, readErr := os.ReadFile(cleanPath) //nolint:gosec // user-specified script file path
+				if readErr != nil {
+					return fmt.Errorf("read script %q: %w", script, readErr)
+				}
+				_, ssaText, compErr := vm.CompileSSA(filepath.Base(cleanPath), string(data), vm.CompileOptions{
+					Profile:     prof,
+					Registry:    buildCLIRegistry(prof),
+					LanguageABI: abi,
+					Debug:       debugMode,
+				})
+				if compErr != nil {
+					return compErr
+				}
+				_, err = io.WriteString(cmd.OutOrStdout(), ssaText)
+				return err
+			}
 			prog, err := loadAndCompileCLIProgram(script, workspace, prof, debugMode, legacyABI)
 			if err != nil {
+				return err
+			}
+			if ssaMode {
+				_, err = io.WriteString(cmd.OutOrStdout(), prog.DisassembleSSA())
 				return err
 			}
 			_, err = io.WriteString(cmd.OutOrStdout(), prog.Disassemble())
@@ -171,6 +201,7 @@ func newDisasmCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&profile, "profile", "p", "pipeline", "VM evaluation profile: pipeline, arbiter")
 	cmd.Flags().BoolVar(&debugMode, "debug", false, "compile with debug hook instrumentation enabled")
 	cmd.Flags().BoolVar(&legacyABI, "legacy-abi", false, "parse using legacy ABI instead of Wave 1")
+	cmd.Flags().BoolVar(&ssaMode, "ssa", false, "print conservative CFG + SSA middle-end IR instead of bytecode")
 	return cmd
 }
 
