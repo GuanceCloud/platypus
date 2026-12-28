@@ -2273,6 +2273,44 @@ res = x + "!"
 		assert.False(t, builtinSkipsLocalClobber(&Program{Builtins: []*FunctionSpec{mockCIDRSpec(true)}}, OpCallRawBuiltin, 0))
 		assert.True(t, builtinSkipsLocalClobber(&Program{Builtins: []*FunctionSpec{mockCIDRSpec(true)}}, OpCallBuiltin, 0))
 
+		// Promoted Tier-1 spec built from NewLegacyV2FunctionSpec with RawInvoke cleared
+		// and Invoke set (Arbiter v2 pattern) must allow OpCallBuiltin barrier elision
+		// while still preserving barriers when invoked via OpCallRawBuiltin.
+		promotedV2 := NewLegacyV2FunctionSpec("promoted_v2", nil, func(ctx *runtimev2.Task, _ *ast.CallExpr) *errchain.PlError {
+			ctx.SetVarb("x", runtimev2.V{V: "nested_legacy", T: ast.String})
+			ctx.Regs.ReturnAppend(runtimev2.V{V: true, T: ast.Bool})
+			return nil
+		}, EffectPure)
+		promotedV2.RawInvoke = nil
+		promotedV2.Invoke = mockCIDRSpec(true).Invoke
+		promotedV2.NoLocalMutation = true
+		assert.True(t, promotedV2.skipsLocalClobber())
+		assert.True(t, builtinSkipsLocalClobber(&Program{Builtins: []*FunctionSpec{&promotedV2}}, OpCallBuiltin, 0))
+		assert.False(t, builtinSkipsLocalClobber(&Program{Builtins: []*FunctionSpec{&promotedV2}}, OpCallRawBuiltin, 0))
+
+		outerV2 := NewLegacyV2FunctionSpec("outer_v2", nil, func(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
+			if len(expr.Param) > 0 {
+				if err := runtimev2.RunExpr(ctx, expr.Param[0]); err != nil {
+					return err
+				}
+			}
+			return nil
+		}, 0)
+		regPromoted := NewRegistryBuilder().MustRegister(&promotedV2).MustRegister(&outerV2).Build()
+		progNested, ssaNested, err := CompileSSA("promoted_nested.p", `x = 1; outer_v2(promoted_v2("a", "a")); out = x + "!"`, CompileOptions{
+			Profile:  ProfileArbiterV2,
+			Registry: regPromoted,
+		})
+		require.NoError(t, err)
+		assertProgramInvariants(t, progNested)
+		assert.Contains(t, ssaNested, "; clob=[")
+		vNested := Acquire()
+		defer Release(vNested)
+		require.NoError(t, vNested.Execute(progNested, ExecOptions{}))
+		gotNested, ok := vNested.LocalValue("out")
+		require.True(t, ok)
+		assert.Equal(t, "nested_legacy!", gotNested.Str)
+
 		// End-to-end runtime soundness for RawInvoke, LegacyV1, and LegacyV2 with NoLocalMutation=true.
 		regV1 := NewRegistryBuilder().MustRegister(rawSpec).MustRegister(&v1Spec).Build()
 		for _, tc := range []struct {
