@@ -76,13 +76,14 @@ type TraceStep struct {
 // ExecutionTrace is a bounded, JSON-serializable execution log suitable for
 // Web Console step-by-step replay and rule diagnostics.
 type ExecutionTrace struct {
-	Script     string      `json:"script"`
-	Profile    string      `json:"profile"`
-	Steps      []TraceStep `json:"steps"`
-	TotalSteps int         `json:"total_steps"`
-	Truncated  bool        `json:"truncated,omitempty"`
-	DurationNS int64       `json:"duration_ns,omitempty"`
-	Error      string      `json:"error,omitempty"`
+	Script        string      `json:"script"`
+	Profile       string      `json:"profile"`
+	Steps         []TraceStep `json:"steps"`
+	TotalSteps    int         `json:"total_steps"`
+	Truncated     bool        `json:"truncated,omitempty"`
+	DurationNS    int64       `json:"duration_ns,omitempty"`
+	FuelRemaining *int64      `json:"fuel_remaining,omitempty"`
+	Error         string      `json:"error,omitempty"`
 }
 
 type frameDiffKey struct {
@@ -145,8 +146,32 @@ func (v *VM) ExecuteTrace(prog *Program, opts ExecOptions, topts TraceOptions) (
 		trace.Profile = prog.Profile.String()
 	}
 
-	if prog == nil || isTrivialProgram(prog) {
+	if prog == nil || len(prog.Code) == 0 {
+		if v.dirty || v.hasColdState || v.prog != nil {
+			v.Reset()
+		}
+		if opts.Fuel > 0 {
+			rem := opts.Fuel
+			trace.FuelRemaining = &rem
+		}
 		return trace, nil
+	}
+	if isTrivialProgram(prog) {
+		if v.dirty || v.hasColdState || v.prog != nil {
+			v.Reset()
+		}
+		execErr := v.executeOpts(prog, &opts)
+		if v.fuelEnabled {
+			rem := v.fuel
+			if rem < 0 {
+				rem = 0
+			}
+			trace.FuelRemaining = &rem
+		}
+		if execErr != nil {
+			trace.Error = execErr.Error()
+		}
+		return trace, execErr
 	}
 	if !prog.HasDebugHooks() {
 		return nil, ErrProgramNotDebug
@@ -186,6 +211,22 @@ func (v *VM) ExecuteTrace(prog *Program, opts ExecOptions, topts TraceOptions) (
 	if topts.CaptureTiming {
 		trace.DurationNS = time.Since(start).Nanoseconds()
 	}
+	if execErr == nil && len(rec.builtinStack) > 0 {
+		rec.flushPendingBuiltinsOnExit(v)
+	}
+	if v.fuelEnabled {
+		rem := v.fuel
+		if rem < 0 {
+			rem = 0
+		}
+		trace.FuelRemaining = &rem
+	} else if rec.lastFuelValid {
+		rem := rec.lastFuel
+		if rem < 0 {
+			rem = 0
+		}
+		trace.FuelRemaining = &rem
+	}
 	if execErr != nil {
 		trace.Error = execErr.Error()
 		if !rec.errorRecorded {
@@ -203,6 +244,57 @@ func (r *traceRecorder) appendStep(step TraceStep) {
 		r.trace.Steps = append(r.trace.Steps, step)
 	} else {
 		r.trace.Truncated = true
+	}
+}
+
+func (r *traceRecorder) appendTerminalErrorStep(step TraceStep) {
+	r.trace.TotalSteps++
+	step.Seq = r.trace.TotalSteps
+	if len(r.trace.Steps) < r.opts.MaxSteps {
+		r.trace.Steps = append(r.trace.Steps, step)
+		return
+	}
+	r.trace.Truncated = true
+	if len(r.trace.Steps) > 0 {
+		r.trace.Steps[len(r.trace.Steps)-1] = step
+	}
+}
+
+func (r *traceRecorder) appendBuiltinStep(v *VM, pb pendingBuiltin, results []any) {
+	if len(r.trace.Steps) >= r.opts.MaxSteps {
+		r.trace.TotalSteps++
+		r.trace.Truncated = true
+		return
+	}
+	var durNS int64
+	if r.opts.CaptureTiming && !pb.startTime.IsZero() {
+		durNS = time.Since(pb.startTime).Nanoseconds()
+	}
+	r.appendStep(TraceStep{
+		Script: pb.script,
+		Fn:     pb.fn,
+		Depth:  pb.depth,
+		Line:   pb.line,
+		Col:    pb.col,
+		PC:     pb.pc,
+		Event:  TraceEventBuiltin,
+		Builtin: &TraceBuiltinCall{
+			Name:       pb.name,
+			Args:       pb.args,
+			ArgNames:   pb.argNames,
+			Results:    results,
+			DurationNS: durNS,
+		},
+		FuelRemaining: r.captureFuel(v),
+	})
+}
+
+func (r *traceRecorder) flushPendingBuiltinsOnExit(v *VM) {
+	for len(r.builtinStack) > 0 {
+		last := len(r.builtinStack) - 1
+		pb := r.builtinStack[last]
+		r.builtinStack = r.builtinStack[:last]
+		r.appendBuiltinStep(v, pb, nil)
 	}
 }
 
@@ -316,6 +408,10 @@ func (r *traceRecorder) recordBasicStep(
 }
 
 func (r *traceRecorder) handleHook(v *VM, curPC uint32, inst Inst) error {
+	if v.signalTriggered() {
+		v.exited = true
+		return nil
+	}
 	script, fnName, line, col := currentLocation(v, curPC)
 	depth := len(v.frames)
 	r.lastScript = script
@@ -406,11 +502,6 @@ func (r *traceRecorder) handleHook(v *VM, curPC uint32, inst Inst) error {
 			return nil
 		}
 
-		var durNS int64
-		if r.opts.CaptureTiming && !pb.startTime.IsZero() {
-			durNS = time.Since(pb.startTime).Nanoseconds()
-		}
-
 		var results []any
 		siteID := inst.C()
 		if v.prog != nil && int(siteID) < len(v.prog.CallSites) {
@@ -431,24 +522,7 @@ func (r *traceRecorder) handleHook(v *VM, curPC uint32, inst Inst) error {
 			}
 		}
 
-		step := TraceStep{
-			Script: pb.script,
-			Fn:     pb.fn,
-			Depth:  pb.depth,
-			Line:   pb.line,
-			Col:    pb.col,
-			PC:     pb.pc,
-			Event:  TraceEventBuiltin,
-			Builtin: &TraceBuiltinCall{
-				Name:       pb.name,
-				Args:       pb.args,
-				ArgNames:   pb.argNames,
-				Results:    results,
-				DurationNS: durNS,
-			},
-			FuelRemaining: r.captureFuel(v),
-		}
-		r.appendStep(step)
+		r.appendBuiltinStep(v, pb, results)
 	}
 	return nil
 }
@@ -483,7 +557,7 @@ func (r *traceRecorder) recordErrorStep(v *VM, execErr error) {
 		fuelPtr = &rem
 	}
 
-	r.appendStep(TraceStep{
+	r.appendTerminalErrorStep(TraceStep{
 		Script:        script,
 		Fn:            fnName,
 		Depth:         depth,

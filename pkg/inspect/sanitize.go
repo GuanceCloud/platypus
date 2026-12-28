@@ -78,6 +78,9 @@ func ValueTypeName(v any) string {
 }
 
 // ComputeFieldDiff computes a structured diff between before and after maps.
+// Equality is evaluated against raw (unsanitized) values so type mismatches
+// such as float64(NaN) vs "NaN" or differences beyond display limits are never
+// masked, while values stored in the returned FieldDiff are sanitized for JSON.
 func ComputeFieldDiff(before, after map[string]any) *FieldDiff {
 	diff := &FieldDiff{}
 
@@ -87,24 +90,21 @@ func ComputeFieldDiff(before, after map[string]any) *FieldDiff {
 			if diff.Added == nil {
 				diff.Added = make(map[string]FieldEntry)
 			}
-			sAfter := SanitizeValue(afterVal)
 			diff.Added[k] = FieldEntry{
-				Value: sAfter,
-				Type:  ValueTypeName(sAfter),
+				Value: SanitizeValue(afterVal),
+				Type:  ValueTypeName(afterVal),
 			}
 			continue
 		}
-		sBefore := SanitizeValue(beforeVal)
-		sAfter := SanitizeValue(afterVal)
-		if !valuesEqual(sBefore, sAfter) {
+		if !rawValuesEqual(beforeVal, afterVal) {
 			if diff.Modified == nil {
 				diff.Modified = make(map[string]FieldChange)
 			}
 			diff.Modified[k] = FieldChange{
-				Before:     sBefore,
-				BeforeType: ValueTypeName(sBefore),
-				After:      sAfter,
-				AfterType:  ValueTypeName(sAfter),
+				Before:     SanitizeValue(beforeVal),
+				BeforeType: ValueTypeName(beforeVal),
+				After:      SanitizeValue(afterVal),
+				AfterType:  ValueTypeName(afterVal),
 			}
 		}
 	}
@@ -114,10 +114,9 @@ func ComputeFieldDiff(before, after map[string]any) *FieldDiff {
 			if diff.Removed == nil {
 				diff.Removed = make(map[string]FieldEntry)
 			}
-			sBefore := SanitizeValue(beforeVal)
 			diff.Removed[k] = FieldEntry{
-				Value: sBefore,
-				Type:  ValueTypeName(sBefore),
+				Value: SanitizeValue(beforeVal),
+				Type:  ValueTypeName(beforeVal),
 			}
 		}
 	}
@@ -125,7 +124,20 @@ func ComputeFieldDiff(before, after map[string]any) *FieldDiff {
 	return diff
 }
 
-func valuesEqual(a, b any) bool {
+type rawEqPair struct {
+	aKind reflect.Kind
+	aPtr  uintptr
+	aLen  int
+	bKind reflect.Kind
+	bPtr  uintptr
+	bLen  int
+}
+
+func rawValuesEqual(a, b any) bool {
+	return rawValuesEqualRec(a, b, nil)
+}
+
+func rawValuesEqualRec(a, b any, seen map[rawEqPair]struct{}) bool {
 	if a == nil && b == nil {
 		return true
 	}
@@ -136,8 +148,125 @@ func valuesEqual(a, b any) bool {
 		if bi, ok2 := toInt64Exact(b); ok2 {
 			return ai == bi
 		}
+		return false
 	}
+	if _, ok := toInt64Exact(b); ok {
+		return false
+	}
+	if af, ok := toFloat64Exact(a); ok {
+		bf, ok2 := toFloat64Exact(b)
+		if !ok2 {
+			return false
+		}
+		if math.IsNaN(af) && math.IsNaN(bf) {
+			return true
+		}
+		return af == bf
+	}
+	if _, ok := toFloat64Exact(b); ok {
+		return false
+	}
+	if as, ok := a.(string); ok {
+		bs, ok2 := b.(string)
+		return ok2 && as == bs
+	}
+	if _, ok := b.(string); ok {
+		return false
+	}
+	if ab, ok := a.(bool); ok {
+		bb, ok2 := b.(bool)
+		return ok2 && ab == bb
+	}
+	if _, ok := b.(bool); ok {
+		return false
+	}
+
+	ra := reflect.ValueOf(a)
+	rb := reflect.ValueOf(b)
+	aIsSeq := ra.Kind() == reflect.Slice || ra.Kind() == reflect.Array
+	bIsSeq := rb.Kind() == reflect.Slice || rb.Kind() == reflect.Array
+	if aIsSeq || bIsSeq {
+		if !aIsSeq || !bIsSeq || ra.Len() != rb.Len() {
+			return false
+		}
+		var pair rawEqPair
+		trackPair := ra.Kind() == reflect.Slice && rb.Kind() == reflect.Slice && ra.Len() > 0
+		if trackPair {
+			pair = rawEqPair{
+				aKind: ra.Kind(), aPtr: ra.Pointer(), aLen: ra.Len(),
+				bKind: rb.Kind(), bPtr: rb.Pointer(), bLen: rb.Len(),
+			}
+			if seen != nil {
+				if _, ok := seen[pair]; ok {
+					return true
+				}
+			} else {
+				seen = make(map[rawEqPair]struct{}, 4)
+			}
+			seen[pair] = struct{}{}
+		}
+		for i := 0; i < ra.Len(); i++ {
+			if !rawValuesEqualRec(ra.Index(i).Interface(), rb.Index(i).Interface(), seen) {
+				return false
+			}
+		}
+		return true
+	}
+
+	if ra.Kind() == reflect.Map || rb.Kind() == reflect.Map {
+		if ra.Kind() != reflect.Map || rb.Kind() != reflect.Map || ra.Len() != rb.Len() {
+			return false
+		}
+		pair := rawEqPair{
+			aKind: reflect.Map, aPtr: ra.Pointer(),
+			bKind: reflect.Map, bPtr: rb.Pointer(),
+		}
+		if seen != nil {
+			if _, ok := seen[pair]; ok {
+				return true
+			}
+		} else {
+			seen = make(map[rawEqPair]struct{}, 4)
+		}
+		seen[pair] = struct{}{}
+
+		if ma, ok := a.(map[string]any); ok {
+			if mb, ok2 := b.(map[string]any); ok2 {
+				for k, va := range ma {
+					vb, exists := mb[k]
+					if !exists || !rawValuesEqualRec(va, vb, seen) {
+						return false
+					}
+				}
+				return true
+			}
+		}
+		iter := ra.MapRange()
+		for iter.Next() {
+			k := iter.Key()
+			if !k.Type().AssignableTo(rb.Type().Key()) {
+				return false
+			}
+			vb := rb.MapIndex(k)
+			if !vb.IsValid() || !rawValuesEqualRec(iter.Value().Interface(), vb.Interface(), seen) {
+				return false
+			}
+		}
+		return true
+	}
+
 	return reflect.DeepEqual(a, b)
+}
+
+func toFloat64Exact(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float32:
+		return float64(x), true
+	case float64:
+		return x, true
+	default:
+		return 0, false
+	}
 }
 
 func toInt64Exact(v any) (int64, bool) {
@@ -188,9 +317,167 @@ func SanitizeJSONMap(m map[string]any) map[string]any {
 	return map[string]any{}
 }
 
-// DeepCopyMap creates an independent deep copy of a JSON-like map, breaking cycles safely.
+// DeepCopyMap creates an independent deep copy of m without truncating items,
+// limiting container depth, or mutating float values (NaN/Inf). Cycles are
+// preserved structurally via pointer memoization without recursing infinitely.
 func DeepCopyMap(m map[string]any) map[string]any {
-	return SanitizeJSONMap(m)
+	if m == nil {
+		return map[string]any{}
+	}
+	seen := make(map[visitKey]any, 8)
+	res := deepCopyValue(m, seen)
+	if out, ok := res.(map[string]any); ok {
+		return out
+	}
+	return map[string]any{}
+}
+
+// DeepCopyValue creates an independent deep copy of v preserving exact runtime
+// types, NaN/Inf values, full container sizes, and cyclic references.
+func DeepCopyValue(v any) any {
+	if v == nil {
+		return nil
+	}
+	return deepCopyValue(v, make(map[visitKey]any, 4))
+}
+
+func deepCopyValue(v any, seen map[visitKey]any) any {
+	if v == nil {
+		return nil
+	}
+	switch x := v.(type) {
+	case bool, string, int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, float32, float64:
+		return x
+	case map[string]any:
+		if x == nil {
+			return map[string]any{}
+		}
+		ptr := reflect.ValueOf(x).Pointer()
+		key := visitKey{kind: reflect.Map, ptr: ptr}
+		if prev, ok := seen[key]; ok {
+			return prev
+		}
+		cp := make(map[string]any, len(x))
+		seen[key] = cp
+		for k, val := range x {
+			cp[k] = deepCopyValue(val, seen)
+		}
+		return cp
+	case []any:
+		if len(x) == 0 {
+			return []any{}
+		}
+		ptr := reflect.ValueOf(x).Pointer()
+		key := visitKey{kind: reflect.Slice, ptr: ptr, len: len(x)}
+		if prev, ok := seen[key]; ok {
+			return prev
+		}
+		cp := make([]any, len(x))
+		seen[key] = cp
+		for i, elem := range x {
+			cp[i] = deepCopyValue(elem, seen)
+		}
+		return cp
+	case map[string]string:
+		if x == nil {
+			return map[string]string{}
+		}
+		cp := make(map[string]string, len(x))
+		for k, val := range x {
+			cp[k] = val
+		}
+		return cp
+	case []string:
+		if x == nil {
+			return []string{}
+		}
+		cp := make([]string, len(x))
+		copy(cp, x)
+		return cp
+	}
+
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Map:
+		if rv.IsNil() {
+			return nil
+		}
+		key := visitKey{kind: reflect.Map, ptr: rv.Pointer()}
+		if prev, ok := seen[key]; ok {
+			return prev
+		}
+		cp := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+		seen[key] = cp.Interface()
+		iter := rv.MapRange()
+		for iter.Next() {
+			elem := deepCopyValue(iter.Value().Interface(), seen)
+			if elem == nil {
+				cp.SetMapIndex(iter.Key(), reflect.Zero(rv.Type().Elem()))
+			} else if ev := reflect.ValueOf(elem); ev.Type().AssignableTo(rv.Type().Elem()) {
+				cp.SetMapIndex(iter.Key(), ev)
+			} else {
+				cp.SetMapIndex(iter.Key(), iter.Value())
+			}
+		}
+		return cp.Interface()
+	case reflect.Slice:
+		if rv.IsNil() {
+			return nil
+		}
+		var key visitKey
+		hasPtr := rv.Len() > 0
+		if hasPtr {
+			key = visitKey{kind: reflect.Slice, ptr: rv.Pointer(), len: rv.Len()}
+			if prev, ok := seen[key]; ok {
+				return prev
+			}
+		}
+		cp := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+		if hasPtr {
+			seen[key] = cp.Interface()
+		}
+		for i := 0; i < rv.Len(); i++ {
+			elem := deepCopyValue(rv.Index(i).Interface(), seen)
+			if elem == nil {
+				cp.Index(i).Set(reflect.Zero(rv.Type().Elem()))
+			} else if ev := reflect.ValueOf(elem); ev.Type().AssignableTo(rv.Type().Elem()) {
+				cp.Index(i).Set(ev)
+			} else {
+				cp.Index(i).Set(rv.Index(i))
+			}
+		}
+		return cp.Interface()
+	case reflect.Array:
+		cp := reflect.New(rv.Type()).Elem()
+		for i := 0; i < rv.Len(); i++ {
+			elem := deepCopyValue(rv.Index(i).Interface(), seen)
+			if elem == nil {
+				cp.Index(i).Set(reflect.Zero(rv.Type().Elem()))
+			} else if ev := reflect.ValueOf(elem); ev.Type().AssignableTo(rv.Type().Elem()) {
+				cp.Index(i).Set(ev)
+			} else {
+				cp.Index(i).Set(rv.Index(i))
+			}
+		}
+		return cp.Interface()
+	default:
+		return v
+	}
+}
+
+func setTruncatedMarker(out map[string]any, origHas func(string) bool) {
+	if _, exists := out["__truncated__"]; !exists && !origHas("__truncated__") {
+		out["__truncated__"] = true
+		return
+	}
+	for i := 1; ; i++ {
+		cand := fmt.Sprintf("__truncated_%d__", i)
+		if _, exists := out[cand]; !exists && !origHas(cand) {
+			out[cand] = true
+			return
+		}
+	}
 }
 
 func sanitizeValue(v any, depth int, visiting map[visitKey]struct{}) any {
@@ -213,17 +500,9 @@ func sanitizeValue(v any, depth int, visiting map[visitKey]struct{}) any {
 	case []any:
 		return sanitizeSliceAny(x, depth, visiting)
 	case map[string]string:
-		out := make(map[string]any, len(x))
-		for k, val := range x {
-			out[k] = val
-		}
-		return out
+		return sanitizeMapStringString(x)
 	case []string:
-		out := make([]any, len(x))
-		for i, val := range x {
-			out[i] = val
-		}
-		return out
+		return sanitizeSliceString(x)
 	}
 
 	rv := reflect.ValueOf(v)
@@ -239,20 +518,37 @@ func sanitizeValue(v any, depth int, visiting map[visitKey]struct{}) any {
 		visiting[key] = struct{}{}
 		defer delete(visiting, key)
 
-		n := rv.Len()
-		if n > maxSanitizeItems {
-			n = maxSanitizeItems
+		type mapKV struct {
+			k string
+			v reflect.Value
 		}
-		out := make(map[string]any, n)
+		pairs := make([]mapKV, 0, rv.Len())
+		origKeys := make(map[string]struct{}, rv.Len())
 		iter := rv.MapRange()
-		count := 0
 		for iter.Next() {
-			if count >= maxSanitizeItems {
-				out["__truncated__"] = true
-				break
-			}
-			out[fmt.Sprint(iter.Key().Interface())] = sanitizeValue(iter.Value().Interface(), depth+1, visiting)
-			count++
+			ks := fmt.Sprint(iter.Key().Interface())
+			pairs = append(pairs, mapKV{k: ks, v: iter.Value()})
+			origKeys[ks] = struct{}{}
+		}
+		sort.Slice(pairs, func(i, j int) bool {
+			return pairs[i].k < pairs[j].k
+		})
+
+		limit := len(pairs)
+		truncated := false
+		if limit > maxSanitizeItems {
+			limit = maxSanitizeItems
+			truncated = true
+		}
+		out := make(map[string]any, limit)
+		for i := 0; i < limit; i++ {
+			out[pairs[i].k] = sanitizeValue(pairs[i].v.Interface(), depth+1, visiting)
+		}
+		if truncated {
+			setTruncatedMarker(out, func(k string) bool {
+				_, ok := origKeys[k]
+				return ok
+			})
 		}
 		return out
 
@@ -270,24 +566,85 @@ func sanitizeValue(v any, depth int, visiting map[visitKey]struct{}) any {
 			visiting[key] = struct{}{}
 			defer delete(visiting, key)
 		}
-		limit := rv.Len()
-		truncated := false
-		if limit > maxSanitizeItems {
-			limit = maxSanitizeItems
-			truncated = true
-		}
-		out := make([]any, 0, limit+1)
-		for i := 0; i < limit; i++ {
-			out = append(out, sanitizeValue(rv.Index(i).Interface(), depth+1, visiting))
-		}
-		if truncated {
-			out = append(out, "<truncated>")
-		}
-		return out
+		return sanitizeReflectSeq(rv, depth, visiting)
+
+	case reflect.Array:
+		return sanitizeReflectSeq(rv, depth, visiting)
 
 	default:
 		return fmt.Sprint(v)
 	}
+}
+
+func sanitizeReflectSeq(rv reflect.Value, depth int, visiting map[visitKey]struct{}) []any {
+	limit := rv.Len()
+	truncated := false
+	if limit > maxSanitizeItems {
+		limit = maxSanitizeItems
+		truncated = true
+	}
+	out := make([]any, 0, limit+1)
+	for i := 0; i < limit; i++ {
+		out = append(out, sanitizeValue(rv.Index(i).Interface(), depth+1, visiting))
+	}
+	if truncated {
+		out = append(out, "<truncated>")
+	}
+	return out
+}
+
+func sanitizeSortedStringMap[V any](m map[string]V, convert func(V) any) map[string]any {
+	if len(m) == 0 {
+		return map[string]any{}
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	limit := len(keys)
+	truncated := false
+	if limit > maxSanitizeItems {
+		limit = maxSanitizeItems
+		truncated = true
+	}
+	out := make(map[string]any, limit)
+	for i := 0; i < limit; i++ {
+		k := keys[i]
+		out[k] = convert(m[k])
+	}
+	if truncated {
+		setTruncatedMarker(out, func(k string) bool {
+			_, ok := m[k]
+			return ok
+		})
+	}
+	return out
+}
+
+func sanitizeMapStringString(m map[string]string) map[string]any {
+	return sanitizeSortedStringMap(m, func(v string) any { return v })
+}
+
+func sanitizeSliceString(s []string) []any {
+	if len(s) == 0 {
+		return []any{}
+	}
+	limit := len(s)
+	truncated := false
+	if limit > maxSanitizeItems {
+		limit = maxSanitizeItems
+		truncated = true
+	}
+	out := make([]any, 0, limit+1)
+	for i := 0; i < limit; i++ {
+		out = append(out, s[i])
+	}
+	if truncated {
+		out = append(out, "<truncated>")
+	}
+	return out
 }
 
 func sanitizeFloat64(f float64) any {
@@ -315,27 +672,9 @@ func sanitizeMapStringAny(m map[string]any, depth int, visiting map[visitKey]str
 	visiting[key] = struct{}{}
 	defer delete(visiting, key)
 
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	limit := len(keys)
-	truncated := false
-	if limit > maxSanitizeItems {
-		limit = maxSanitizeItems
-		truncated = true
-	}
-	out := make(map[string]any, limit)
-	for i := 0; i < limit; i++ {
-		k := keys[i]
-		out[k] = sanitizeValue(m[k], depth+1, visiting)
-	}
-	if truncated {
-		out["__truncated__"] = true
-	}
-	return out
+	return sanitizeSortedStringMap(m, func(v any) any {
+		return sanitizeValue(v, depth+1, visiting)
+	})
 }
 
 func sanitizeSliceAny(s []any, depth int, visiting map[visitKey]struct{}) any {

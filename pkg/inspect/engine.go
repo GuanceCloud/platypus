@@ -9,12 +9,14 @@
 package inspect
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
@@ -42,9 +44,13 @@ const (
 	DefaultMaxCallDepth = 64
 
 	maxOracleInputs      = 64
-	legacyOracleTimeout  = 500 * time.Millisecond
 	defaultScriptName    = "main.p"
 	defaultTraceValueCap = 4096
+)
+
+var (
+	legacyOracleTimeout = 500 * time.Millisecond
+	errLegacyTimeout    = errors.New("legacy execution timed out")
 )
 
 // Diagnostic represents a syntax or compile-time error with source coordinates.
@@ -119,29 +125,31 @@ type RunTraceRequest struct {
 
 // RunTraceResult contains sandboxed execution output, diff, trace, and optional disassembly.
 type RunTraceResult struct {
-	OK             bool                 `json:"ok"`
-	Profile        string               `json:"profile"`
-	LanguageABI    int                  `json:"language_abi"`
-	MinLanguageABI int                  `json:"min_language_abi"`
-	InputKeys      []string             `json:"input_keys,omitempty"`
-	OutputKeys     []string             `json:"output_keys,omitempty"`
-	Effects        string               `json:"effects,omitempty"`
-	Output         map[string]any       `json:"output,omitempty"`
-	Diff           *FieldDiff           `json:"diff,omitempty"`
-	Tags           map[string]string    `json:"tags,omitempty"`
-	Measurement    string               `json:"measurement,omitempty"`
-	Dropped        bool                 `json:"dropped,omitempty"`
-	Stdout         []string             `json:"stdout,omitempty"`
-	Triggers       []map[string]any     `json:"triggers,omitempty"`
-	DurationNS     int64                `json:"duration_ns"`
-	FuelLimit      int64                `json:"fuel_limit"`
-	FuelUsed       int64                `json:"fuel_used"`
-	Trace          *vm.ExecutionTrace   `json:"trace,omitempty"`
-	Disasm         *DisasmResult        `json:"disasm,omitempty"`
-	SSAIR          string               `json:"ssa_ir,omitempty"`
-	GrokAnalyses   []ScriptGrokAnalysis `json:"grok_analyses,omitempty"`
-	Diagnostics    []Diagnostic         `json:"diagnostics,omitempty"`
-	Error          string               `json:"error,omitempty"`
+	OK                bool                 `json:"ok"`
+	Profile           string               `json:"profile"`
+	LanguageABI       int                  `json:"language_abi"`
+	MinLanguageABI    int                  `json:"min_language_abi"`
+	InputKeys         []string             `json:"input_keys,omitempty"`
+	OutputKeys        []string             `json:"output_keys,omitempty"`
+	Effects           string               `json:"effects,omitempty"`
+	Output            map[string]any       `json:"output,omitempty"`
+	Diff              *FieldDiff           `json:"diff,omitempty"`
+	Tags              map[string]string    `json:"tags,omitempty"`
+	Measurement       string               `json:"measurement,omitempty"`
+	Dropped           bool                 `json:"dropped,omitempty"`
+	Stdout            []string             `json:"stdout,omitempty"`
+	StdoutTruncated   bool                 `json:"stdout_truncated,omitempty"`
+	Triggers          []map[string]any     `json:"triggers,omitempty"`
+	TriggersTruncated bool                 `json:"triggers_truncated,omitempty"`
+	DurationNS        int64                `json:"duration_ns"`
+	FuelLimit         int64                `json:"fuel_limit"`
+	FuelUsed          int64                `json:"fuel_used"`
+	Trace             *vm.ExecutionTrace   `json:"trace,omitempty"`
+	Disasm            *DisasmResult        `json:"disasm,omitempty"`
+	SSAIR             string               `json:"ssa_ir,omitempty"`
+	GrokAnalyses      []ScriptGrokAnalysis `json:"grok_analyses,omitempty"`
+	Diagnostics       []Diagnostic         `json:"diagnostics,omitempty"`
+	Error             string               `json:"error,omitempty"`
 }
 
 // ListBuiltinsRequest configures Engine.ListBuiltins.
@@ -179,6 +187,7 @@ type OracleCaseResult struct {
 	LeftError        string         `json:"left_error,omitempty"`
 	RightError       string         `json:"right_error,omitempty"`
 	Diff             *FieldDiff     `json:"diff,omitempty"`
+	MismatchReasons  []string       `json:"mismatch_reasons,omitempty"`
 	LeftDurationNS   int64          `json:"left_duration_ns"`
 	RightDurationNS  int64          `json:"right_duration_ns"`
 	LegacySkipReason string         `json:"legacy_skip_reason,omitempty"`
@@ -202,16 +211,20 @@ type Engine struct {
 	opts EngineOptions
 }
 
-// NewEngine creates an Engine with defaults populated from opts.
+// NewEngine creates an Engine with defaults populated and bounded from opts.
 func NewEngine(opts EngineOptions) *Engine {
 	if opts.DefaultFuel <= 0 {
 		opts.DefaultFuel = DefaultFuel
+	} else if opts.DefaultFuel > MaxAllowedFuel {
+		opts.DefaultFuel = MaxAllowedFuel
 	}
 	if opts.MaxStringBytes <= 0 {
 		opts.MaxStringBytes = DefaultMaxStringBytes
 	}
 	if opts.DefaultMaxSteps <= 0 {
 		opts.DefaultMaxSteps = DefaultMaxSteps
+	} else if opts.DefaultMaxSteps > MaxAllowedSteps {
+		opts.DefaultMaxSteps = MaxAllowedSteps
 	}
 	return &Engine{opts: opts}
 }
@@ -242,7 +255,7 @@ func (e *Engine) legacyV2Funcs() map[string]*runtimev2.Fn {
 
 func (e *Engine) clampFuel(requested int64) int64 {
 	if requested <= 0 {
-		return e.opts.DefaultFuel
+		requested = e.opts.DefaultFuel
 	}
 	if requested > MaxAllowedFuel {
 		return MaxAllowedFuel
@@ -252,7 +265,7 @@ func (e *Engine) clampFuel(requested int64) int64 {
 
 func (e *Engine) clampMaxSteps(requested int) int {
 	if requested <= 0 {
-		return e.opts.DefaultMaxSteps
+		requested = e.opts.DefaultMaxSteps
 	}
 	if requested > MaxAllowedSteps {
 		return MaxAllowedSteps
@@ -464,6 +477,16 @@ func (e *Engine) Disasm(req DisasmRequest) DisasmResult {
 // RunTrace executes a script under strict sandbox limits with structured tracing,
 // output capture, field diffing, and optional side-by-side disassembly.
 func (e *Engine) RunTrace(req RunTraceRequest) RunTraceResult {
+	return e.RunTraceContext(context.Background(), req)
+}
+
+// RunTraceContext executes a script under strict sandbox limits while respecting
+// ctx cancellation (propagated to VM execution signal so canceled requests stop
+// burning fuel immediately).
+func (e *Engine) RunTraceContext(ctx context.Context, req RunTraceRequest) RunTraceResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	prof, err := vm.ParseEvalProfile(req.Profile, vm.ProfilePipelineV1)
 	if err != nil {
 		return RunTraceResult{
@@ -480,6 +503,11 @@ func (e *Engine) RunTrace(req RunTraceRequest) RunTraceResult {
 		Profile:     prof.String(),
 		LanguageABI: int(abi),
 		FuelLimit:   fuelLimit,
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		res.Error = ctxErr.Error()
+		return res
 	}
 
 	inputMap, inErr := decodeInputJSON(req.Input)
@@ -538,16 +566,18 @@ func (e *Engine) RunTrace(req RunTraceRequest) RunTraceResult {
 	}
 
 	origSnapshot := DeepCopyMap(inputMap)
-	trace, runOut, execErr := e.executeVMSandboxed(prog, prof, inputMap, fuelLimit, maxSteps, req.SnapshotLocals, true)
+	trace, runOut, execErr := e.executeVMSandboxed(ctx, prog, prof, inputMap, fuelLimit, maxSteps, req.SnapshotLocals, true)
 
 	res.DurationNS = runOut.durationNS
-	res.Output = SanitizeJSONMap(runOut.output)
+	res.Output = SanitizeJSONMap(runOut.rawOutput)
 	res.Tags = runOut.tags
 	res.Measurement = runOut.measurement
 	res.Dropped = runOut.dropped
 	res.Stdout = runOut.stdout
+	res.StdoutTruncated = runOut.stdoutTruncated
 	res.Triggers = runOut.triggers
-	res.Diff = ComputeFieldDiff(origSnapshot, res.Output)
+	res.TriggersTruncated = runOut.triggersTruncated
+	res.Diff = ComputeFieldDiff(origSnapshot, runOut.rawOutput)
 	res.Trace = trace
 	res.FuelUsed = computeFuelUsed(fuelLimit, trace, execErr)
 
@@ -560,17 +590,40 @@ func (e *Engine) RunTrace(req RunTraceRequest) RunTraceResult {
 	return res
 }
 
-type vmRunOutput struct {
-	output      map[string]any
-	tags        map[string]string
-	measurement string
-	dropped     bool
-	stdout      []string
-	triggers    []map[string]any
-	durationNS  int64
+type contextSignal struct {
+	ctx       context.Context
+	triggered atomic.Bool
+}
+
+func (c *contextSignal) ExitSignal() bool {
+	if c == nil || c.ctx == nil {
+		return false
+	}
+	if c.triggered.Load() {
+		return true
+	}
+	if c.ctx.Err() != nil {
+		c.triggered.Store(true)
+		return true
+	}
+	return false
+}
+
+type runOutput struct {
+	rawOutput         map[string]any
+	rawFields         map[string]any // PipelineV1 fields excluding tags (nil for ArbiterV2)
+	tags              map[string]string
+	measurement       string
+	dropped           bool
+	stdout            []string
+	stdoutTruncated   bool
+	triggers          []map[string]any
+	triggersTruncated bool
+	durationNS        int64
 }
 
 func (e *Engine) executeVMSandboxed(
+	ctx context.Context,
 	prog *vm.Program,
 	prof vm.EvalProfile,
 	inputMap map[string]any,
@@ -578,18 +631,29 @@ func (e *Engine) executeVMSandboxed(
 	maxSteps int,
 	snapshotLocals bool,
 	withTrace bool,
-) (trace *vm.ExecutionTrace, out vmRunOutput, execErr error) {
+) (trace *vm.ExecutionTrace, out runOutput, execErr error) {
 	defer func() {
 		if r := recover(); r != nil {
 			execErr = fmt.Errorf("sandbox panic recovered: %v", r)
 		}
 	}()
 
+	if ctx != nil && ctx.Err() != nil {
+		out.rawOutput = DeepCopyMap(inputMap)
+		return nil, out, ctx.Err()
+	}
+
 	stdoutRec := &StdoutRecorder{}
 	execOpts := vm.ExecOptions{
 		Fuel:           fuelLimit,
 		MaxCallDepth:   DefaultMaxCallDepth,
 		MaxStringBytes: e.opts.MaxStringBytes,
+	}
+	var ctxSig *contextSignal
+	if ctx != nil && ctx.Done() != nil {
+		ctxSig = &contextSignal{ctx: ctx}
+		execOpts.Signal = ctxSig
+		execOpts.SignalV2 = ctxSig
 	}
 
 	var pt *input.Point
@@ -637,11 +701,21 @@ func (e *Engine) executeVMSandboxed(
 		out.durationNS = trace.DurationNS
 	}
 
+	if execErr == nil && ctxSig != nil && (ctxSig.triggered.Load() || ctx.Err() != nil) {
+		if ctx.Err() != nil {
+			execErr = ctx.Err()
+		} else {
+			execErr = context.Canceled
+		}
+	}
+
 	out.stdout = stdoutRec.Lines()
+	out.stdoutTruncated = stdoutRec.Truncated()
 	if prof == vm.ProfilePipelineV1 {
-		out.output, out.tags, out.measurement, out.dropped = materializePoint(pt)
+		out.rawOutput, out.rawFields, out.tags, out.measurement, out.dropped = materializePointRaw(pt)
 	} else {
 		out.triggers = trigRec.Entries()
+		out.triggersTruncated = trigRec.Truncated()
 		if len(out.triggers) > 0 {
 			trigAny := make([]any, len(out.triggers))
 			for i, tr := range out.triggers {
@@ -649,7 +723,7 @@ func (e *Engine) executeVMSandboxed(
 			}
 			arbiterOut["triggers"] = trigAny
 		}
-		out.output = SanitizeJSONMap(arbiterOut)
+		out.rawOutput = arbiterOut
 	}
 	return trace, out, execErr
 }
@@ -661,8 +735,18 @@ func computeFuelUsed(fuelLimit int64, trace *vm.ExecutionTrace, execErr error) i
 	if errors.Is(execErr, vm.ErrFuelExhausted) || (execErr != nil && strings.Contains(execErr.Error(), vm.ErrFuelExhausted.Error())) {
 		return fuelLimit
 	}
-	if trace == nil || len(trace.Steps) == 0 {
+	if trace == nil {
 		return 0
+	}
+	if trace.FuelRemaining != nil {
+		used := fuelLimit - *trace.FuelRemaining
+		if used < 0 {
+			return 0
+		}
+		if used > fuelLimit {
+			return fuelLimit
+		}
+		return used
 	}
 	for i := len(trace.Steps) - 1; i >= 0; i-- {
 		if trace.Steps[i].FuelRemaining != nil {
@@ -790,10 +874,10 @@ func (e *Engine) runRuleDiff(
 			res.Error = fmt.Sprintf("inputs[%d]: %v", i, decErr)
 			return res
 		}
-		_, leftOut, leftErr := e.executeVMSandboxed(oldProg, prof, DeepCopyMap(inMap), fuelLimit, 0, false, false)
-		_, rightOut, rightErr := e.executeVMSandboxed(newProg, prof, DeepCopyMap(inMap), fuelLimit, 0, false, false)
+		_, leftOut, leftErr := e.executeVMSandboxed(context.Background(), oldProg, prof, DeepCopyMap(inMap), fuelLimit, 0, false, false)
+		_, rightOut, rightErr := e.executeVMSandboxed(context.Background(), newProg, prof, DeepCopyMap(inMap), fuelLimit, 0, false, false)
 
-		c := buildOracleCaseResult(i, leftOut.output, rightOut.output, leftErr, rightErr, leftOut.durationNS, rightOut.durationNS)
+		c := buildOracleCaseResult(i, leftOut, rightOut, leftErr, rightErr, true)
 		if c.Matched {
 			res.Matches++
 		} else {
@@ -861,13 +945,13 @@ func (e *Engine) runLegacyVsVMOracle(
 		}
 
 		// Execute bounded Register VM first so infinite loops are caught safely before invoking Legacy AST.
-		_, vmOut, vmErr := e.executeVMSandboxed(vmProg, prof, DeepCopyMap(inMap), fuelLimit, 0, false, false)
+		_, vmOut, vmErr := e.executeVMSandboxed(context.Background(), vmProg, prof, DeepCopyMap(inMap), fuelLimit, 0, false, false)
 
 		if isSandboxLimitError(vmErr) {
 			c := OracleCaseResult{
 				Index:            i,
 				Matched:          false,
-				RightOutput:      vmOut.output,
+				RightOutput:      SanitizeJSONMap(vmOut.rawOutput),
 				RightError:       vmErr.Error(),
 				RightDurationNS:  vmOut.durationNS,
 				LegacySkipReason: "skipped legacy AST execution because VM hit sandbox resource limit",
@@ -877,8 +961,8 @@ func (e *Engine) runLegacyVsVMOracle(
 			continue
 		}
 
-		legOut, legDur, legErr := executeLegacySandboxed(prof, legacyV1, legacyV2, DeepCopyMap(inMap))
-		c := buildOracleCaseResult(i, legOut, vmOut.output, legErr, vmErr, legDur, vmOut.durationNS)
+		legOut, legErr := executeLegacySandboxed(prof, legacyV1, legacyV2, DeepCopyMap(inMap))
+		c := buildOracleCaseResult(i, legOut, vmOut, legErr, vmErr, false)
 		if c.Matched {
 			res.Matches++
 		} else {
@@ -891,11 +975,16 @@ func (e *Engine) runLegacyVsVMOracle(
 }
 
 type deadlineSignal struct {
-	deadline time.Time
+	deadline  time.Time
+	triggered atomic.Bool
 }
 
 func (d *deadlineSignal) ExitSignal() bool {
-	return time.Now().After(d.deadline)
+	if time.Now().After(d.deadline) {
+		d.triggered.Store(true)
+		return true
+	}
+	return false
 }
 
 func isSandboxLimitError(err error) bool {
@@ -918,14 +1007,15 @@ func executeLegacySandboxed(
 	v1 *runtime.Script,
 	v2 *runtimev2.Script,
 	inputMap map[string]any,
-) (out map[string]any, durNS int64, runErr error) {
+) (out runOutput, runErr error) {
 	defer func() {
 		if r := recover(); r != nil {
 			runErr = fmt.Errorf("legacy panic recovered: %v", r)
 		}
 	}()
 
-	sig := &deadlineSignal{deadline: time.Now().Add(legacyOracleTimeout)}
+	timeout := legacyOracleTimeout
+	sig := &deadlineSignal{deadline: time.Now().Add(timeout)}
 	stdoutRec := &StdoutRecorder{}
 	start := time.Now()
 
@@ -936,9 +1026,14 @@ func executeLegacySandboxed(
 		})); plErr != nil {
 			runErr = plErr
 		}
-		durNS = time.Since(start).Nanoseconds()
-		out, _, _, _ = materializePoint(pt)
-		return out, durNS, runErr
+		out.durationNS = time.Since(start).Nanoseconds()
+		if runErr == nil && (sig.triggered.Load() || sig.ExitSignal()) {
+			runErr = fmt.Errorf("%w after %s", errLegacyTimeout, timeout)
+		}
+		out.stdout = stdoutRec.Lines()
+		out.stdoutTruncated = stdoutRec.Truncated()
+		out.rawOutput, out.rawFields, out.tags, out.measurement, out.dropped = materializePointRaw(pt)
+		return out, runErr
 	}
 
 	inCopy := DeepCopyMap(inputMap)
@@ -952,33 +1047,140 @@ func executeLegacySandboxed(
 	})); plErr != nil {
 		runErr = plErr
 	}
-	durNS = time.Since(start).Nanoseconds()
-	if trigs := trigRec.Entries(); len(trigs) > 0 {
-		trigAny := make([]any, len(trigs))
-		for i, tr := range trigs {
+	out.durationNS = time.Since(start).Nanoseconds()
+	if runErr == nil && (sig.triggered.Load() || sig.ExitSignal()) {
+		runErr = fmt.Errorf("%w after %s", errLegacyTimeout, timeout)
+	}
+	out.stdout = stdoutRec.Lines()
+	out.stdoutTruncated = stdoutRec.Truncated()
+	out.triggers = trigRec.Entries()
+	out.triggersTruncated = trigRec.Truncated()
+	if len(out.triggers) > 0 {
+		trigAny := make([]any, len(out.triggers))
+		for i, tr := range out.triggers {
 			trigAny[i] = tr
 		}
 		arbiterOut["triggers"] = trigAny
 	}
-	return SanitizeJSONMap(arbiterOut), durNS, runErr
+	out.rawOutput = arbiterOut
+	return out, runErr
+}
+
+func stringMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeRuntimeErrMsg(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	var plErr *errchain.PlError
+	if errors.As(err, &plErr) && plErr != nil && strings.TrimSpace(plErr.Err) != "" {
+		msg = plErr.Err
+	}
+	msg = strings.ToLower(strings.TrimSpace(msg))
+	msg = strings.ReplaceAll(msg, "unsuppored ", "unsupported ")
+	return msg
+}
+
+func classifyRuntimeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, vm.ErrFuelExhausted) {
+		return "fuel_exhausted"
+	}
+	if errors.Is(err, vm.ErrMemoryLimitExceeded) {
+		return "memory_limit"
+	}
+	if errors.Is(err, vm.ErrCallDepthExceeded) {
+		return "call_depth"
+	}
+	if errors.Is(err, errLegacyTimeout) {
+		return "timeout"
+	}
+	msg := normalizeRuntimeErrMsg(err)
+	switch {
+	case strings.Contains(msg, "fuel exhausted"):
+		return "fuel_exhausted"
+	case strings.Contains(msg, "memory limit exceeded"):
+		return "memory_limit"
+	case strings.Contains(msg, "call depth exceeded"):
+		return "call_depth"
+	case strings.Contains(msg, "timed out"):
+		return "timeout"
+	case strings.Contains(msg, "division by zero") || strings.Contains(msg, "divided by zero") || strings.Contains(msg, "modulo by zero"):
+		return "division_by_zero"
+	case strings.Contains(msg, "index out of range"):
+		return "index_out_of_range"
+	case strings.Contains(msg, "unsupported operand"):
+		return "unsupported_operand"
+	case strings.Contains(msg, "key not found"):
+		return "key_not_found"
+	case strings.Contains(msg, "undefined variable") || strings.Contains(msg, "varb not found"):
+		return "undefined_variable"
+	case strings.Contains(msg, "panic"):
+		return "panic"
+	default:
+		return ""
+	}
+}
+
+func oracleErrorsMatch(leftErr, rightErr error, strictMsg bool) bool {
+	if leftErr == nil && rightErr == nil {
+		return true
+	}
+	if leftErr == nil || rightErr == nil {
+		return false
+	}
+	lMsg := normalizeRuntimeErrMsg(leftErr)
+	rMsg := normalizeRuntimeErrMsg(rightErr)
+	if lMsg == rMsg {
+		return true
+	}
+	if strictMsg {
+		return false
+	}
+	lCat := classifyRuntimeError(leftErr)
+	rCat := classifyRuntimeError(rightErr)
+	return lCat != "" && lCat == rCat
 }
 
 func buildOracleCaseResult(
 	idx int,
-	leftOut, rightOut map[string]any,
+	left, right runOutput,
 	leftErr, rightErr error,
-	leftDurNS, rightDurNS int64,
+	strictErrMsg bool,
 ) OracleCaseResult {
-	sLeft := SanitizeJSONMap(leftOut)
-	sRight := SanitizeJSONMap(rightOut)
-	diff := ComputeFieldDiff(sLeft, sRight)
+	diff := ComputeFieldDiff(left.rawOutput, right.rawOutput)
 
 	c := OracleCaseResult{
 		Index:           idx,
-		LeftOutput:      sLeft,
-		RightOutput:     sRight,
-		LeftDurationNS:  leftDurNS,
-		RightDurationNS: rightDurNS,
+		LeftOutput:      SanitizeJSONMap(left.rawOutput),
+		RightOutput:     SanitizeJSONMap(right.rawOutput),
+		LeftDurationNS:  left.durationNS,
+		RightDurationNS: right.durationNS,
 	}
 	if leftErr != nil {
 		c.LeftError = leftErr.Error()
@@ -990,9 +1192,35 @@ func buildOracleCaseResult(
 		c.Diff = diff
 	}
 
-	bothFailed := leftErr != nil && rightErr != nil
-	bothSucceeded := leftErr == nil && rightErr == nil
-	c.Matched = (bothSucceeded && diff.IsEmpty()) || bothFailed
+	var reasons []string
+	if !diff.IsEmpty() {
+		reasons = append(reasons, "output diff")
+	}
+	if left.rawFields != nil || right.rawFields != nil {
+		if !ComputeFieldDiff(left.rawFields, right.rawFields).IsEmpty() {
+			reasons = append(reasons, "fields mismatch")
+		}
+	}
+	if !stringMapsEqual(left.tags, right.tags) {
+		reasons = append(reasons, "tags mismatch")
+	}
+	if left.measurement != right.measurement {
+		reasons = append(reasons, fmt.Sprintf("measurement mismatch: %q vs %q", left.measurement, right.measurement))
+	}
+	if left.dropped != right.dropped {
+		reasons = append(reasons, fmt.Sprintf("drop mismatch: %v vs %v", left.dropped, right.dropped))
+	}
+	if !stringSlicesEqual(left.stdout, right.stdout) {
+		reasons = append(reasons, "stdout mismatch")
+	}
+	if !oracleErrorsMatch(leftErr, rightErr, strictErrMsg) {
+		reasons = append(reasons, "error mismatch")
+	}
+
+	c.Matched = len(reasons) == 0
+	if len(reasons) > 0 {
+		c.MismatchReasons = reasons
+	}
 	return c
 }
 
@@ -1028,12 +1256,14 @@ func newPointFromMap(m map[string]any) *input.Point {
 	return pt
 }
 
-func materializePoint(pt *input.Point) (map[string]any, map[string]string, string, bool) {
+func materializePointRaw(pt *input.Point) (map[string]any, map[string]any, map[string]string, string, bool) {
 	if pt == nil {
-		return map[string]any{}, nil, "", false
+		return map[string]any{}, map[string]any{}, nil, "", false
 	}
+	fields := make(map[string]any, len(pt.Fields))
 	out := make(map[string]any, len(pt.Fields)+len(pt.Tags))
 	for k, v := range pt.Fields {
+		fields[k] = v
 		out[k] = v
 	}
 	var tags map[string]string
@@ -1044,7 +1274,7 @@ func materializePoint(pt *input.Point) (map[string]any, map[string]string, strin
 			out[k] = v
 		}
 	}
-	return SanitizeJSONMap(out), tags, pt.Measurement, pt.Drop
+	return out, fields, tags, pt.Measurement, pt.Drop
 }
 
 func copyStrings(in []string) []string {
