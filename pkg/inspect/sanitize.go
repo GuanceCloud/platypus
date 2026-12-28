@@ -3,7 +3,7 @@
 // This product includes software developed at Guance Cloud (https://www.guance.com/).
 // Copyright 2021-present Guance, Inc.
 
-package mcp
+package inspect
 
 import (
 	"fmt"
@@ -87,15 +87,15 @@ func ComputeFieldDiff(before, after map[string]any) *FieldDiff {
 			if diff.Added == nil {
 				diff.Added = make(map[string]FieldEntry)
 			}
-			sAfter := SanitizeJSONValue(afterVal)
+			sAfter := SanitizeValue(afterVal)
 			diff.Added[k] = FieldEntry{
 				Value: sAfter,
 				Type:  ValueTypeName(sAfter),
 			}
 			continue
 		}
-		sBefore := SanitizeJSONValue(beforeVal)
-		sAfter := SanitizeJSONValue(afterVal)
+		sBefore := SanitizeValue(beforeVal)
+		sAfter := SanitizeValue(afterVal)
 		if !valuesEqual(sBefore, sAfter) {
 			if diff.Modified == nil {
 				diff.Modified = make(map[string]FieldChange)
@@ -114,7 +114,7 @@ func ComputeFieldDiff(before, after map[string]any) *FieldDiff {
 			if diff.Removed == nil {
 				diff.Removed = make(map[string]FieldEntry)
 			}
-			sBefore := SanitizeJSONValue(beforeVal)
+			sBefore := SanitizeValue(beforeVal)
 			diff.Removed[k] = FieldEntry{
 				Value: sBefore,
 				Type:  ValueTypeName(sBefore),
@@ -163,11 +163,16 @@ type visitKey struct {
 	len  int
 }
 
-// SanitizeJSONValue returns a cycle-safe, depth-bounded, NaN/Inf-safe value
+// SanitizeValue returns a cycle-safe, depth-bounded, NaN/Inf-safe value
 // guaranteed to marshal cleanly with encoding/json.
-func SanitizeJSONValue(v any) any {
+func SanitizeValue(v any) any {
 	visiting := make(map[visitKey]struct{}, 8)
 	return sanitizeValue(v, 0, visiting)
+}
+
+// SanitizeJSONValue is an alias of SanitizeValue for JSON-safe value sanitization.
+func SanitizeJSONValue(v any) any {
+	return SanitizeValue(v)
 }
 
 // SanitizeJSONMap returns a cycle-safe, depth-bounded copy of m suitable for JSON encoding.

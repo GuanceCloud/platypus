@@ -3,28 +3,23 @@
 // This product includes software developed at Guance Cloud (https://www.guance.com/).
 // Copyright 2021-present Guance, Inc.
 
-package mcp
+package inspect
 
 import (
 	"fmt"
-	"regexp/syntax"
 	"sort"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/GuanceCloud/grok"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 )
 
 const (
-	// Go stdlib regexp/backtrack.go constants.
-	goRegexpMaxBacktrackProg   = 500
-	goRegexpMaxBacktrackVector = 256 * 1024
-
 	maxGrokSamples          = 64
 	maxGrokSampleInputBytes = 256 << 10 // 256 KiB per sample
 	maxGrokPatternBytes     = 64 << 10  // 64 KiB raw pattern cap
+	maxGrokExpandedBytes    = 64 << 10  // 64 KiB expanded regex cap
 )
 
 // GrokSampleResult describes matching one sample input line against a Grok pattern.
@@ -36,15 +31,18 @@ type GrokSampleResult struct {
 	Error      string         `json:"error,omitempty"`
 }
 
-// GrokAnalysis holds compile results, Go regexp/syntax NFA metrics, risk
-// assessment, actionable suggestions, and optional sample test results.
+// GrokAnalysis holds compile results, NFA metrics from grok.AnalyzePattern,
+// risk assessment, actionable suggestions, and optional sample test results.
 type GrokAnalysis struct {
 	Valid                 bool               `json:"valid"`
 	Pattern               string             `json:"pattern"`
 	Expanded              string             `json:"expanded,omitempty"`
 	ExpandedBytes         int                `json:"expanded_bytes,omitempty"`
 	NumInst               int                `json:"num_inst"`
+	NumCaptureGroups      int                `json:"num_capture_groups,omitempty"`
+	NamedCaptures         int                `json:"named_captures,omitempty"`
 	AnchoredStart         bool               `json:"anchored_start"`
+	AnchoredEnd           bool               `json:"anchored_end,omitempty"`
 	WildcardCount         int                `json:"wildcard_count"`
 	MaxBitStateInputBytes int                `json:"max_bitstate_input_bytes"`
 	MatchCount            int                `json:"match_count,omitempty"`
@@ -73,22 +71,22 @@ type GrokCheckRequest struct {
 	TrimSpace      *bool             `json:"trim_space,omitempty"`
 }
 
-// AnalyzeGrok compiles a Grok pattern, runs Go regexp/syntax NFA inspection,
-// assesses CPU/PikeVM fallback risk, and tests any provided sample lines.
+// AnalyzeGrok compiles a Grok pattern, delegates NFA complexity and risk
+// assessment to grok.AnalyzePattern, and runs any provided sample lines.
 func AnalyzeGrok(req GrokCheckRequest) GrokAnalysis {
 	res := GrokAnalysis{
 		Pattern: req.Pattern,
-		Risk:    "low",
+		Risk:    grok.RiskLow.String(),
 	}
 
 	if strings.TrimSpace(req.Pattern) == "" {
 		res.CompileError = "pattern must not be empty"
-		res.Risk = "high"
+		res.Risk = grok.RiskHigh.String()
 		return res
 	}
 	if len(req.Pattern) > maxGrokPatternBytes {
 		res.CompileError = fmt.Sprintf("pattern length %d exceeds limit %d bytes", len(req.Pattern), maxGrokPatternBytes)
-		res.Risk = "critical"
+		res.Risk = grok.RiskCritical.String()
 		return res
 	}
 
@@ -103,7 +101,7 @@ func AnalyzeGrok(req GrokCheckRequest) GrokAnalysis {
 			}
 			sort.Strings(names)
 			res.CompileError = fmt.Sprintf("invalid custom pattern %q: %s", names[0], invalid[names[0]])
-			res.Risk = "high"
+			res.Risk = grok.RiskHigh.String()
 			return res
 		}
 		storage = grok.PatternStorage{customDenorm, defaults}
@@ -112,21 +110,50 @@ func AnalyzeGrok(req GrokCheckRequest) GrokAnalysis {
 	gp, err := grok.DenormalizePattern(req.Pattern, storage)
 	if err != nil {
 		res.CompileError = err.Error()
-		res.Risk = "high"
+		res.Risk = grok.RiskHigh.String()
+		return res
+	}
+
+	expanded := gp.Denormalized()
+	res.ExpandedBytes = len(expanded)
+	if len(expanded) > maxGrokExpandedBytes {
+		res.CompileError = fmt.Sprintf("expanded pattern length %d exceeds limit %d bytes", len(expanded), maxGrokExpandedBytes)
+		res.Risk = grok.RiskCritical.String()
 		return res
 	}
 
 	gRe, err := grok.CompilePattern2(gp, storage)
 	if err != nil {
 		res.CompileError = err.Error()
-		res.Risk = "high"
+		res.Risk = grok.RiskHigh.String()
 		return res
 	}
 
-	expanded := gp.Denormalized()
+	stats, err := grok.AnalyzePattern(expanded)
+	if err != nil {
+		res.CompileError = err.Error()
+		res.Risk = grok.RiskHigh.String()
+		return res
+	}
+
 	res.Valid = true
 	res.Expanded = expanded
-	res.ExpandedBytes = len(expanded)
+	res.ExpandedBytes = stats.DenormalizedBytes
+	res.NumInst = stats.NumInst
+	res.NumCaptureGroups = stats.NumCaptureGroups
+	res.NamedCaptures = stats.NamedCaptures
+	res.AnchoredStart = stats.AnchoredStart
+	res.AnchoredEnd = stats.AnchoredEnd
+	res.WildcardCount = stats.WildcardCount
+	res.MaxBitStateInputBytes = stats.MaxBitStateInputBytes
+	res.Risk = stats.Risk.String()
+	if len(stats.Warnings) > 0 {
+		res.Warnings = append([]string(nil), stats.Warnings...)
+	}
+	if len(stats.Suggestions) > 0 {
+		res.Suggestions = append([]string(nil), stats.Suggestions...)
+	}
+
 	res.MatchCount = gRe.MatchCount()
 	if names := gRe.MatchNames(); len(names) > 0 {
 		cp := make([]string, len(names))
@@ -140,8 +167,6 @@ func AnalyzeGrok(req GrokCheckRequest) GrokAnalysis {
 		}
 		res.TypedVars = cp
 	}
-
-	analyzeRegexSyntax(req.Pattern, expanded, &res)
 
 	trimSpace := true
 	if req.TrimSpace != nil {
@@ -183,7 +208,7 @@ func runGrokSample(gRe *grok.GrokRegexp, sample string, trimSpace bool) GrokSamp
 		if len(vals) > 0 {
 			fields := make(map[string]any, len(vals))
 			for i, v := range vals {
-				fields[gRe.MatchName(i)] = SanitizeJSONValue(v)
+				fields[gRe.MatchName(i)] = SanitizeValue(v)
 			}
 			sr.Fields = fields
 		}
@@ -207,222 +232,6 @@ func runGrokSample(gRe *grok.GrokRegexp, sample string, trimSpace bool) GrokSamp
 		sr.Fields = fields
 	}
 	return sr
-}
-
-func analyzeRegexSyntax(rawPattern, expanded string, out *GrokAnalysis) {
-	re, err := syntax.Parse(expanded, syntax.Perl)
-	if err != nil {
-		out.Warnings = append(out.Warnings, fmt.Sprintf("regexp/syntax parse warning: %v", err))
-		return
-	}
-
-	out.AnchoredStart = isRegexAnchoredStart(re)
-	out.WildcardCount = countUnboundedWildcards(re)
-
-	simp := re.Simplify()
-	prog, err := syntax.Compile(simp)
-	if err != nil {
-		out.Warnings = append(out.Warnings, fmt.Sprintf("regexp/syntax compile warning: %v", err))
-		return
-	}
-
-	numInst := len(prog.Inst)
-	out.NumInst = numInst
-	if numInst > 0 && numInst <= goRegexpMaxBacktrackProg {
-		out.MaxBitStateInputBytes = goRegexpMaxBacktrackVector / numInst
-	} else {
-		out.MaxBitStateInputBytes = 0
-	}
-
-	var warnings []string
-	var suggestions []string
-
-	if !out.AnchoredStart {
-		warnings = append(warnings, "pattern is not anchored at start (^ or \\A); mismatches scan the entire input string")
-		suggestions = append(suggestions, "prefix with ^ when matching from the beginning of log lines")
-	}
-
-	if numInst > goRegexpMaxBacktrackProg {
-		warnings = append(warnings, fmt.Sprintf("NFA has %d instructions (> %d Go BitState limit); Go regexp falls back to slower PikeVM for ALL inputs", numInst, goRegexpMaxBacktrackProg))
-		suggestions = append(suggestions, "reduce NFA size below 500 instructions by replacing broad macros (e.g. %{IP}/%{IPORHOST}/%{COMBINEDAPACHELOG}) with tighter patterns like %{IPV4} or explicit character classes")
-	} else if numInst >= 300 {
-		warnings = append(warnings, fmt.Sprintf("NFA has %d instructions; Go BitState only applies to inputs <= %d bytes before falling back to PikeVM", numInst, out.MaxBitStateInputBytes))
-		suggestions = append(suggestions, "simplify alternations or macros if parsing long log lines (> 512 bytes)")
-	}
-
-	if out.WildcardCount >= 2 {
-		warnings = append(warnings, fmt.Sprintf("pattern contains %d unbounded wildcard quantifiers (.*, .+, DATA, GREEDYDATA)", out.WildcardCount))
-		suggestions = append(suggestions, "replace greedy/lazy wildcards with explicit delimiters, %{NOTSPACE}, or negated character classes like [^ ]+")
-	} else if out.WildcardCount == 1 && !out.AnchoredStart {
-		warnings = append(warnings, "unanchored pattern combined with an unbounded wildcard increases mismatch scan cost")
-		suggestions = append(suggestions, "anchor with ^ and constrain wildcard tokens where possible")
-	}
-
-	if containsHeavyMacro(rawPattern) {
-		suggestions = append(suggestions, "note: %{IP}, %{IPORHOST}, %{URI}, and %{COMBINEDAPACHELOG} expand full IPv6 alternations; use %{IPV4} if logs are IPv4-only")
-	}
-
-	out.Warnings = warnings
-	out.Suggestions = suggestions
-	out.Risk = classifyGrokRisk(numInst, out.AnchoredStart, out.WildcardCount, out.MaxBitStateInputBytes)
-}
-
-func classifyGrokRisk(numInst int, anchored bool, wildcards int, maxBitState int) string {
-	switch {
-	case numInst >= 1500 || (!anchored && numInst >= 800):
-		return "critical"
-	case numInst > goRegexpMaxBacktrackProg || (!anchored && wildcards >= 2) || (maxBitState > 0 && maxBitState < 256):
-		return "high"
-	case numInst >= 300 || wildcards >= 2 || (!anchored && wildcards >= 1) || !anchored:
-		return "medium"
-	default:
-		return "low"
-	}
-}
-
-func containsHeavyMacro(raw string) bool {
-	heavy := []string{"%{IP:", "%{IP}", "%{IPV6", "%{IPORHOST", "%{COMBINEDAPACHELOG", "%{COMMONAPACHELOG", "%{URI"}
-	for _, h := range heavy {
-		if strings.Contains(raw, h) {
-			return true
-		}
-	}
-	return false
-}
-
-// isRegexAnchoredStart reports whether every match of re must begin at byte 0
-// of the input string (OpBeginText). Multiline ^ (OpBeginLine) returns false
-// because it also matches after any newline inside the string.
-func isRegexAnchoredStart(re *syntax.Regexp) bool {
-	if re == nil {
-		return false
-	}
-	switch re.Op {
-	case syntax.OpBeginText:
-		return true
-	case syntax.OpCapture:
-		if len(re.Sub) > 0 {
-			return isRegexAnchoredStart(re.Sub[0])
-		}
-		return false
-	case syntax.OpConcat:
-		for _, sub := range re.Sub {
-			if sub.Op == syntax.OpEmptyMatch {
-				continue
-			}
-			if isRegexAnchoredStart(sub) {
-				return true
-			}
-			if isOptionalAnchoredStart(sub) {
-				continue
-			}
-			return false
-		}
-		return false
-	case syntax.OpAlternate:
-		if len(re.Sub) == 0 {
-			return false
-		}
-		for _, sub := range re.Sub {
-			if !isRegexAnchoredStart(sub) {
-				return false
-			}
-		}
-		return true
-	case syntax.OpPlus:
-		if len(re.Sub) > 0 {
-			return isRegexAnchoredStart(re.Sub[0])
-		}
-		return false
-	case syntax.OpRepeat:
-		if re.Min >= 1 && len(re.Sub) > 0 {
-			return isRegexAnchoredStart(re.Sub[0])
-		}
-		return false
-	default:
-		return false
-	}
-}
-
-func isOptionalAnchoredStart(re *syntax.Regexp) bool {
-	if re == nil {
-		return false
-	}
-	if re.Op == syntax.OpCapture && len(re.Sub) > 0 {
-		return isOptionalAnchoredStart(re.Sub[0])
-	}
-	switch re.Op {
-	case syntax.OpQuest, syntax.OpStar:
-		return len(re.Sub) > 0 && isRegexAnchoredStart(re.Sub[0])
-	case syntax.OpRepeat:
-		return re.Min == 0 && len(re.Sub) > 0 && isRegexAnchoredStart(re.Sub[0])
-	default:
-		return false
-	}
-}
-
-func countUnboundedWildcards(re *syntax.Regexp) int {
-	if re == nil {
-		return 0
-	}
-	count := 0
-	switch re.Op {
-	case syntax.OpStar, syntax.OpPlus:
-		if len(re.Sub) > 0 && isWildcardAtom(re.Sub[0]) {
-			count++
-		}
-	case syntax.OpRepeat:
-		if re.Max < 0 && len(re.Sub) > 0 && isWildcardAtom(re.Sub[0]) {
-			count++
-		}
-	}
-	for _, sub := range re.Sub {
-		count += countUnboundedWildcards(sub)
-	}
-	return count
-}
-
-func isWildcardAtom(re *syntax.Regexp) bool {
-	if re == nil {
-		return false
-	}
-	switch re.Op {
-	case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
-		return true
-	case syntax.OpCapture:
-		if len(re.Sub) > 0 {
-			return isWildcardAtom(re.Sub[0])
-		}
-	case syntax.OpCharClass:
-		return isWildcardCharClass(re.Rune)
-	}
-	return false
-}
-
-// isWildcardCharClass reports whether a sorted inclusive rune-range class
-// matches all Unicode code points (e.g. [\s\S]) or all code points except
-// '\n'/'\r' (e.g. [^\n], [^\r\n]). Narrower negated classes such as \S
-// (%{NOTSPACE}) or [^ ] return false.
-func isWildcardCharClass(ranges []rune) bool {
-	if len(ranges) < 2 {
-		return false
-	}
-	next := rune(0)
-	for i := 0; i+1 < len(ranges); i += 2 {
-		lo, hi := ranges[i], ranges[i+1]
-		for r := next; r < lo; r++ {
-			if r != '\n' && r != '\r' {
-				return false
-			}
-		}
-		next = hi + 1
-	}
-	for r := next; r <= unicode.MaxRune; r++ {
-		if r != '\n' && r != '\r' {
-			return false
-		}
-	}
-	return true
 }
 
 // ExtractScriptGrokPatterns statically walks stmts respecting lexical
@@ -521,7 +330,15 @@ func (w *grokASTWalker) walkNode(n *ast.Node) {
 		w.walkBlock(ws.Body)
 	case ast.TypeFnDecl:
 		fn := n.FnDecl()
-		w.walkBlock(fn.Body)
+		for _, p := range fn.Params {
+			w.walkNode(p.Default)
+		}
+		prevScopes := w.scopes
+		w.scopes = []map[string]string{{}}
+		if fn.Body != nil {
+			w.walkStmts(fn.Body.Stmts)
+		}
+		w.scopes = prevScopes
 	case ast.TypeReturnStmt:
 		for _, v := range n.ReturnStmt().Values {
 			w.walkNode(v)

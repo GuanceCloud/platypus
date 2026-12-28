@@ -3,7 +3,10 @@
 // This product includes software developed at Guance Cloud (https://www.guance.com/).
 // Copyright 2021-present Guance, Inc.
 
-package mcp
+// Package inspect provides bounded, deterministic static analysis, tracing,
+// disassembly, Grok NFA auditing, and differential oracle execution for
+// Platypus Pipeline v1 and Arbiter v2 scripts.
+package inspect
 
 import (
 	"encoding/json"
@@ -60,7 +63,7 @@ type CheckRequest struct {
 	Name    string `json:"name,omitempty"`
 }
 
-// CheckResult is returned by Engine.Check (platypus_check and POST /api/check).
+// CheckResult is returned by Engine.Check and Playground POST /api/check.
 type CheckResult struct {
 	OK               bool                 `json:"ok"`
 	Profile          string               `json:"profile"`
@@ -196,11 +199,11 @@ type OracleDiffResult struct {
 // Engine executes bounded, deterministic Platypus analysis, tracing, disassembly,
 // Grok NFA auditing, and differential oracle checks.
 type Engine struct {
-	opts ServerOptions
+	opts EngineOptions
 }
 
 // NewEngine creates an Engine with defaults populated from opts.
-func NewEngine(opts ServerOptions) *Engine {
+func NewEngine(opts EngineOptions) *Engine {
 	if opts.DefaultFuel <= 0 {
 		opts.DefaultFuel = DefaultFuel
 	}
@@ -209,15 +212,6 @@ func NewEngine(opts ServerOptions) *Engine {
 	}
 	if opts.DefaultMaxSteps <= 0 {
 		opts.DefaultMaxSteps = DefaultMaxSteps
-	}
-	if opts.MaxLineBytes <= 0 {
-		opts.MaxLineBytes = DefaultMaxLineBytes
-	}
-	if opts.ServerName == "" {
-		opts.ServerName = "platypus-mcp"
-	}
-	if opts.ServerVersion == "" {
-		opts.ServerVersion = "0.1.0"
 	}
 	return &Engine{opts: opts}
 }
@@ -1007,7 +1001,7 @@ func decodeInputJSON(raw json.RawMessage) (map[string]any, error) {
 	if trimmed == "" || trimmed == "null" {
 		return map[string]any{}, nil
 	}
-	// Support string-encoded JSON payloads for ergonomic MCP tool calls.
+	// Support string-encoded JSON payloads for ergonomic CLI and API calls.
 	if strings.HasPrefix(trimmed, "\"") {
 		var s string
 		if err := json.Unmarshal(raw, &s); err != nil {
