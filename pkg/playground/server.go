@@ -197,10 +197,11 @@ func (s *Server) buildHandler() http.Handler {
 }
 
 type bufferedResponseWriter struct {
-	header     http.Header
-	buf        bytes.Buffer
-	statusCode int
-	wroteHdr   bool
+	header       http.Header
+	committedHdr http.Header
+	buf          bytes.Buffer
+	statusCode   int
+	wroteHdr     bool
 }
 
 func newBufferedResponseWriter() *bufferedResponseWriter {
@@ -217,6 +218,7 @@ func (bw *bufferedResponseWriter) WriteHeader(code int) {
 	}
 	bw.statusCode = code
 	bw.wroteHdr = true
+	bw.committedHdr = bw.header.Clone()
 }
 
 func (bw *bufferedResponseWriter) Write(p []byte) (int, error) {
@@ -227,8 +229,12 @@ func (bw *bufferedResponseWriter) Write(p []byte) (int, error) {
 }
 
 func (bw *bufferedResponseWriter) flushTo(w http.ResponseWriter) {
+	srcHdr := bw.committedHdr
+	if !bw.wroteHdr {
+		srcHdr = bw.header
+	}
 	dst := w.Header()
-	for k, vals := range bw.header {
+	for k, vals := range srcHdr {
 		cp := make([]string, len(vals))
 		copy(cp, vals)
 		dst[k] = cp
@@ -255,13 +261,11 @@ func (s *Server) withSafetyMiddleware(next http.Handler) http.Handler {
 		bw := newBufferedResponseWriter()
 		panicked := true
 		defer func() {
-			if rec := recover(); rec != nil {
+			if rec := recover(); rec != nil || panicked {
 				writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("internal playground error: %v", rec))
 				return
 			}
-			if !panicked {
-				bw.flushTo(w)
-			}
+			bw.flushTo(w)
 		}()
 
 		next.ServeHTTP(bw, r)

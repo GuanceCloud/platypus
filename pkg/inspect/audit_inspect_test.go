@@ -453,3 +453,146 @@ func TestAuditRegistryStdoutUTF8SafeAndTruncatedIndicators(t *testing.T) {
 	assert.True(t, tr.Truncated())
 	assert.Len(t, tr.Entries(), maxCapturedTriggers)
 }
+
+func TestAuditSectionCInspectFixes(t *testing.T) {
+	eng := NewEngine(EngineOptions{})
+
+	t.Run("C9_oracle_diff_checks_stdout_and_triggers_truncation", func(t *testing.T) {
+		// 64 vs 65 stdout lines: captured slices are identical (64 lines), but truncation differs!
+		resStdout := eng.OracleDiff(OracleDiffRequest{
+			OldScript: `for i = 0; i < 64; i += 1 { printf("line %d", i) }`,
+			NewScript: `for i = 0; i < 65; i += 1 { printf("line %d", i) }`,
+			Profile:   "arbiter",
+			Wave1:     boolPtr(true),
+			Inputs:    []json.RawMessage{json.RawMessage(`{}`)},
+		})
+		require.True(t, resStdout.OK, "error: %s", resStdout.Error)
+		assert.Equal(t, 0, resStdout.Matches)
+		assert.Equal(t, 1, resStdout.Mismatches)
+		assert.False(t, resStdout.Cases[0].Matched)
+
+		// Both truncated (65 vs 66) cannot prove equality.
+		resStdoutBoth := eng.OracleDiff(OracleDiffRequest{
+			OldScript: `for i = 0; i < 65; i += 1 { printf("line %d", i) }`,
+			NewScript: `for i = 0; i < 66; i += 1 { printf("line %d", i) }`,
+			Profile:   "arbiter",
+			Wave1:     boolPtr(true),
+			Inputs:    []json.RawMessage{json.RawMessage(`{}`)},
+		})
+		require.True(t, resStdoutBoth.OK)
+		assert.False(t, resStdoutBoth.Cases[0].Matched)
+
+		// 64 vs 65 triggers: captured slices have same 64 entries, but truncation differs!
+		resTrig := eng.OracleDiff(OracleDiffRequest{
+			OldScript: `for i = 0; i < 64; i += 1 { trigger(result=i, status="info") }`,
+			NewScript: `for i = 0; i < 65; i += 1 { trigger(result=i, status="info") }`,
+			Profile:   "arbiter",
+			Wave1:     boolPtr(true),
+			Inputs:    []json.RawMessage{json.RawMessage(`{}`)},
+		})
+		require.True(t, resTrig.OK, "error: %s", resTrig.Error)
+		assert.Equal(t, 0, resTrig.Matches)
+		assert.Equal(t, 1, resTrig.Mismatches)
+		assert.False(t, resTrig.Cases[0].Matched)
+	})
+
+	t.Run("C10_oracle_diff_detects_trigger_diffs_beyond_sanitize_limits", func(t *testing.T) {
+		// Two triggers whose related_data lists differ ONLY at index 2049 (> maxSanitizeItems=2048).
+		items := make([]any, 2050)
+		for i := range items {
+			items[i] = int64(i)
+		}
+		rawIn, err := json.Marshal(map[string]any{"items": items})
+		require.NoError(t, err)
+
+		res := eng.OracleDiff(OracleDiffRequest{
+			OldScript: `
+ctx = exec_context()
+xs = ctx["items"]
+trigger(result=1, status="high", related_data={"xs": xs})
+`,
+			NewScript: `
+ctx = exec_context()
+xs = ctx["items"]
+xs[2049] = 999999
+trigger(result=1, status="high", related_data={"xs": xs})
+`,
+			Profile: "arbiter",
+			Wave1:   boolPtr(true),
+			Inputs:  []json.RawMessage{rawIn},
+		})
+		require.True(t, res.OK, "error: %s", res.Error)
+		assert.Equal(t, 0, res.Matches)
+		assert.Equal(t, 1, res.Mismatches)
+		assert.False(t, res.Cases[0].Matched, "trigger diff beyond 2048 items must not be masked by pre-sanitization")
+
+		// Verify TriggerRecorder.Entries() still returns JSON-safe sanitized values for NaN/cycles.
+		tr := &TriggerRecorder{}
+		cyc := map[string]any{"nan": math.NaN()}
+		cyc["self"] = cyc
+		tr.Add(map[string]any{"result": math.NaN(), "related_data": cyc})
+		_, mErr := json.Marshal(tr.Entries())
+		require.NoError(t, mErr)
+		rawEntries := tr.RawEntries()
+		require.Len(t, rawEntries, 1)
+		assert.True(t, math.IsNaN(rawEntries[0]["result"].(float64)))
+	})
+
+	t.Run("C14_symmetric_reflective_map_eq_and_typed_deep_copy", func(t *testing.T) {
+		mStr := map[string]int{"a": 1}
+		mAny := map[any]int{"a": 1}
+		assert.True(t, rawValuesEqual(mStr, mAny))
+		assert.True(t, rawValuesEqual(mAny, mStr), "rawValuesEqual must be symmetric for map[any]int vs map[string]int")
+
+		mNilKey := map[any]int{nil: 1}
+		assert.False(t, rawValuesEqual(mNilKey, mStr))
+		assert.True(t, rawValuesEqual(mNilKey, map[any]int{nil: 1}))
+
+		// Typed nil slices/maps are preserved by DeepCopyValue; DeepCopyMap(nil) stays non-nil empty map.
+		assert.NotNil(t, DeepCopyMap(nil))
+		assert.Empty(t, DeepCopyMap(nil))
+
+		var nilMapInt map[string]int
+		cpNilMapInt, ok := DeepCopyValue(nilMapInt).(map[string]int)
+		require.True(t, ok, "DeepCopyValue must preserve typed nil map[string]int")
+		assert.Nil(t, cpNilMapInt)
+
+		var nilSliceInt []int
+		cpNilSliceInt, ok := DeepCopyValue(nilSliceInt).([]int)
+		require.True(t, ok, "DeepCopyValue must preserve typed nil []int")
+		assert.Nil(t, cpNilSliceInt)
+
+		var nilAnySlice []any
+		cpNilAnySlice, ok := DeepCopyValue(nilAnySlice).([]any)
+		require.True(t, ok)
+		assert.Nil(t, cpNilAnySlice)
+
+		// Distinct named slice types sharing the same backing pointer must NOT collide in memoization.
+		type sliceA []int
+		type sliceB []int
+		base := []int{1, 2, 3}
+		container := map[string]any{
+			"a": sliceA(base),
+			"b": sliceB(base),
+		}
+		cp := DeepCopyMap(container)
+		_, okA := cp["a"].(sliceA)
+		_, okB := cp["b"].(sliceB)
+		assert.True(t, okA, "sliceA type must be preserved")
+		assert.True(t, okB, "sliceB type must be preserved without colliding on backing pointer")
+	})
+
+	t.Run("C15_arbiter_named_emit_records_output_keys", func(t *testing.T) {
+		chk := eng.Check(CheckRequest{
+			Script: `
+emit(key="answer", val=42)
+emit(val=100, key="swapped")
+`,
+			Profile: "arbiter",
+			Wave1:   boolPtr(true),
+		})
+		require.True(t, chk.OK, "diagnostics: %+v", chk.Diagnostics)
+		assert.Contains(t, chk.OutputKeys, "answer")
+		assert.Contains(t, chk.OutputKeys, "swapped")
+	})
+}

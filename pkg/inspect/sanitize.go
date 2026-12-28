@@ -15,6 +15,10 @@ import (
 const (
 	maxSanitizeDepth = 16
 	maxSanitizeItems = 2048
+
+	sanitizeCycleMarker     = "<cycle>"
+	sanitizeTruncatedMarker = "<truncated>"
+	sanitizeTruncatedKey    = "__truncated__"
 )
 
 // FieldChange describes a modified field with its before/after values and types.
@@ -242,12 +246,24 @@ func rawValuesEqualRec(a, b any, seen map[rawEqPair]struct{}) bool {
 			}
 		}
 		iter := ra.MapRange()
+		bKeyType := rb.Type().Key()
 		for iter.Next() {
 			k := iter.Key()
-			if !k.Type().AssignableTo(rb.Type().Key()) {
+			lookupKey := k
+			if k.Kind() == reflect.Interface {
+				if k.IsNil() {
+					if bKeyType.Kind() != reflect.Interface {
+						return false
+					}
+					lookupKey = reflect.Zero(bKeyType)
+				} else {
+					lookupKey = k.Elem()
+				}
+			}
+			if !lookupKey.Type().AssignableTo(bKeyType) {
 				return false
 			}
-			vb := rb.MapIndex(k)
+			vb := rb.MapIndex(lookupKey)
 			if !vb.IsValid() || !rawValuesEqualRec(iter.Value().Interface(), vb.Interface(), seen) {
 				return false
 			}
@@ -292,6 +308,12 @@ type visitKey struct {
 	len  int
 }
 
+type deepCopyKey struct {
+	typ reflect.Type
+	ptr uintptr
+	len int
+}
+
 // SanitizeValue returns a cycle-safe, depth-bounded, NaN/Inf-safe value
 // guaranteed to marshal cleanly with encoding/json.
 func SanitizeValue(v any) any {
@@ -320,28 +342,43 @@ func SanitizeJSONMap(m map[string]any) map[string]any {
 // DeepCopyMap creates an independent deep copy of m without truncating items,
 // limiting container depth, or mutating float values (NaN/Inf). Cycles are
 // preserved structurally via pointer memoization without recursing infinitely.
+// A nil input returns an empty non-nil map[string]any{}.
 func DeepCopyMap(m map[string]any) map[string]any {
 	if m == nil {
 		return map[string]any{}
 	}
-	seen := make(map[visitKey]any, 8)
+	seen := make(map[deepCopyKey]any, 8)
 	res := deepCopyValue(m, seen)
-	if out, ok := res.(map[string]any); ok {
+	if out, ok := res.(map[string]any); ok && out != nil {
 		return out
 	}
 	return map[string]any{}
 }
 
 // DeepCopyValue creates an independent deep copy of v preserving exact runtime
-// types, NaN/Inf values, full container sizes, and cyclic references.
+// types (including typed nil slices/maps), NaN/Inf values, full container sizes,
+// and cyclic references.
 func DeepCopyValue(v any) any {
 	if v == nil {
 		return nil
 	}
-	return deepCopyValue(v, make(map[visitKey]any, 4))
+	return deepCopyValue(v, make(map[deepCopyKey]any, 4))
 }
 
-func deepCopyValue(v any, seen map[visitKey]any) any {
+func setDeepCopiedElem(dst, src reflect.Value, seen map[deepCopyKey]any) {
+	elem := deepCopyValue(src.Interface(), seen)
+	if elem == nil {
+		dst.Set(reflect.Zero(dst.Type()))
+		return
+	}
+	if ev := reflect.ValueOf(elem); ev.Type().AssignableTo(dst.Type()) {
+		dst.Set(ev)
+		return
+	}
+	dst.Set(src)
+}
+
+func deepCopyValue(v any, seen map[deepCopyKey]any) any {
 	if v == nil {
 		return nil
 	}
@@ -351,10 +388,10 @@ func deepCopyValue(v any, seen map[visitKey]any) any {
 		return x
 	case map[string]any:
 		if x == nil {
-			return map[string]any{}
+			return map[string]any(nil)
 		}
-		ptr := reflect.ValueOf(x).Pointer()
-		key := visitKey{kind: reflect.Map, ptr: ptr}
+		rv := reflect.ValueOf(x)
+		key := deepCopyKey{typ: rv.Type(), ptr: rv.Pointer()}
 		if prev, ok := seen[key]; ok {
 			return prev
 		}
@@ -365,11 +402,14 @@ func deepCopyValue(v any, seen map[visitKey]any) any {
 		}
 		return cp
 	case []any:
+		if x == nil {
+			return []any(nil)
+		}
 		if len(x) == 0 {
 			return []any{}
 		}
-		ptr := reflect.ValueOf(x).Pointer()
-		key := visitKey{kind: reflect.Slice, ptr: ptr, len: len(x)}
+		rv := reflect.ValueOf(x)
+		key := deepCopyKey{typ: rv.Type(), ptr: rv.Pointer(), len: len(x)}
 		if prev, ok := seen[key]; ok {
 			return prev
 		}
@@ -381,7 +421,7 @@ func deepCopyValue(v any, seen map[visitKey]any) any {
 		return cp
 	case map[string]string:
 		if x == nil {
-			return map[string]string{}
+			return map[string]string(nil)
 		}
 		cp := make(map[string]string, len(x))
 		for k, val := range x {
@@ -390,7 +430,7 @@ func deepCopyValue(v any, seen map[visitKey]any) any {
 		return cp
 	case []string:
 		if x == nil {
-			return []string{}
+			return []string(nil)
 		}
 		cp := make([]string, len(x))
 		copy(cp, x)
@@ -401,9 +441,9 @@ func deepCopyValue(v any, seen map[visitKey]any) any {
 	switch rv.Kind() {
 	case reflect.Map:
 		if rv.IsNil() {
-			return nil
+			return v
 		}
-		key := visitKey{kind: reflect.Map, ptr: rv.Pointer()}
+		key := deepCopyKey{typ: rv.Type(), ptr: rv.Pointer()}
 		if prev, ok := seen[key]; ok {
 			return prev
 		}
@@ -423,12 +463,12 @@ func deepCopyValue(v any, seen map[visitKey]any) any {
 		return cp.Interface()
 	case reflect.Slice:
 		if rv.IsNil() {
-			return nil
+			return v
 		}
-		var key visitKey
+		var key deepCopyKey
 		hasPtr := rv.Len() > 0
 		if hasPtr {
-			key = visitKey{kind: reflect.Slice, ptr: rv.Pointer(), len: rv.Len()}
+			key = deepCopyKey{typ: rv.Type(), ptr: rv.Pointer(), len: rv.Len()}
 			if prev, ok := seen[key]; ok {
 				return prev
 			}
@@ -438,27 +478,13 @@ func deepCopyValue(v any, seen map[visitKey]any) any {
 			seen[key] = cp.Interface()
 		}
 		for i := 0; i < rv.Len(); i++ {
-			elem := deepCopyValue(rv.Index(i).Interface(), seen)
-			if elem == nil {
-				cp.Index(i).Set(reflect.Zero(rv.Type().Elem()))
-			} else if ev := reflect.ValueOf(elem); ev.Type().AssignableTo(rv.Type().Elem()) {
-				cp.Index(i).Set(ev)
-			} else {
-				cp.Index(i).Set(rv.Index(i))
-			}
+			setDeepCopiedElem(cp.Index(i), rv.Index(i), seen)
 		}
 		return cp.Interface()
 	case reflect.Array:
 		cp := reflect.New(rv.Type()).Elem()
 		for i := 0; i < rv.Len(); i++ {
-			elem := deepCopyValue(rv.Index(i).Interface(), seen)
-			if elem == nil {
-				cp.Index(i).Set(reflect.Zero(rv.Type().Elem()))
-			} else if ev := reflect.ValueOf(elem); ev.Type().AssignableTo(rv.Type().Elem()) {
-				cp.Index(i).Set(ev)
-			} else {
-				cp.Index(i).Set(rv.Index(i))
-			}
+			setDeepCopiedElem(cp.Index(i), rv.Index(i), seen)
 		}
 		return cp.Interface()
 	default:
@@ -467,8 +493,8 @@ func deepCopyValue(v any, seen map[visitKey]any) any {
 }
 
 func setTruncatedMarker(out map[string]any, origHas func(string) bool) {
-	if _, exists := out["__truncated__"]; !exists && !origHas("__truncated__") {
-		out["__truncated__"] = true
+	if _, exists := out[sanitizeTruncatedKey]; !exists && !origHas(sanitizeTruncatedKey) {
+		out[sanitizeTruncatedKey] = true
 		return
 	}
 	for i := 1; ; i++ {
@@ -513,7 +539,7 @@ func sanitizeValue(v any, depth int, visiting map[visitKey]struct{}) any {
 		}
 		key := visitKey{kind: reflect.Map, ptr: rv.Pointer()}
 		if _, seen := visiting[key]; seen {
-			return "<cycle>"
+			return sanitizeCycleMarker
 		}
 		visiting[key] = struct{}{}
 		defer delete(visiting, key)
@@ -561,7 +587,7 @@ func sanitizeValue(v any, depth int, visiting map[visitKey]struct{}) any {
 		if hasPtr {
 			key = visitKey{kind: reflect.Slice, ptr: rv.Pointer(), len: rv.Len()}
 			if _, seen := visiting[key]; seen {
-				return "<cycle>"
+				return sanitizeCycleMarker
 			}
 			visiting[key] = struct{}{}
 			defer delete(visiting, key)
@@ -588,7 +614,7 @@ func sanitizeReflectSeq(rv reflect.Value, depth int, visiting map[visitKey]struc
 		out = append(out, sanitizeValue(rv.Index(i).Interface(), depth+1, visiting))
 	}
 	if truncated {
-		out = append(out, "<truncated>")
+		out = append(out, sanitizeTruncatedMarker)
 	}
 	return out
 }
@@ -642,7 +668,7 @@ func sanitizeSliceString(s []string) []any {
 		out = append(out, s[i])
 	}
 	if truncated {
-		out = append(out, "<truncated>")
+		out = append(out, sanitizeTruncatedMarker)
 	}
 	return out
 }
@@ -667,7 +693,7 @@ func sanitizeMapStringAny(m map[string]any, depth int, visiting map[visitKey]str
 	ptr := reflect.ValueOf(m).Pointer()
 	key := visitKey{kind: reflect.Map, ptr: ptr}
 	if _, seen := visiting[key]; seen {
-		return "<cycle>"
+		return sanitizeCycleMarker
 	}
 	visiting[key] = struct{}{}
 	defer delete(visiting, key)
@@ -684,7 +710,7 @@ func sanitizeSliceAny(s []any, depth int, visiting map[visitKey]struct{}) any {
 	ptr := reflect.ValueOf(s).Pointer()
 	key := visitKey{kind: reflect.Slice, ptr: ptr, len: len(s)}
 	if _, seen := visiting[key]; seen {
-		return "<cycle>"
+		return sanitizeCycleMarker
 	}
 	visiting[key] = struct{}{}
 	defer delete(visiting, key)
@@ -700,7 +726,7 @@ func sanitizeSliceAny(s []any, depth int, visiting map[visitKey]struct{}) any {
 		out = append(out, sanitizeValue(s[i], depth+1, visiting))
 	}
 	if truncated {
-		out = append(out, "<truncated>")
+		out = append(out, sanitizeTruncatedMarker)
 	}
 	return out
 }

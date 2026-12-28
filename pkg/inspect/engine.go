@@ -716,16 +716,20 @@ func (e *Engine) executeVMSandboxed(
 	} else {
 		out.triggers = trigRec.Entries()
 		out.triggersTruncated = trigRec.Truncated()
-		if len(out.triggers) > 0 {
-			trigAny := make([]any, len(out.triggers))
-			for i, tr := range out.triggers {
-				trigAny[i] = tr
-			}
-			arbiterOut["triggers"] = trigAny
-		}
+		attachRawTriggers(arbiterOut, trigRec)
 		out.rawOutput = arbiterOut
 	}
 	return trace, out, execErr
+}
+
+func attachRawTriggers(arbiterOut map[string]any, trigRec *TriggerRecorder) {
+	if rawTrigs := trigRec.RawEntries(); len(rawTrigs) > 0 {
+		trigAny := make([]any, len(rawTrigs))
+		for i, tr := range rawTrigs {
+			trigAny[i] = tr
+		}
+		arbiterOut["triggers"] = trigAny
+	}
 }
 
 func computeFuelUsed(fuelLimit int64, trace *vm.ExecutionTrace, execErr error) int64 {
@@ -1049,13 +1053,7 @@ func executeLegacySandboxed(
 	out.stdoutTruncated = stdoutRec.Truncated()
 	out.triggers = trigRec.Entries()
 	out.triggersTruncated = trigRec.Truncated()
-	if len(out.triggers) > 0 {
-		trigAny := make([]any, len(out.triggers))
-		for i, tr := range out.triggers {
-			trigAny[i] = tr
-		}
-		arbiterOut["triggers"] = trigAny
-	}
+	attachRawTriggers(arbiterOut, trigRec)
 	out.rawOutput = arbiterOut
 	return out, runErr
 }
@@ -1206,6 +1204,19 @@ func buildOracleCaseResult(
 	}
 	if !stringSlicesEqual(left.stdout, right.stdout) {
 		reasons = append(reasons, "stdout mismatch")
+	} else if left.stdoutTruncated || right.stdoutTruncated {
+		if left.stdoutTruncated != right.stdoutTruncated {
+			reasons = append(reasons, fmt.Sprintf("stdout truncation mismatch: %v vs %v", left.stdoutTruncated, right.stdoutTruncated))
+		} else {
+			reasons = append(reasons, "stdout truncated on both sides (equivalence unproven)")
+		}
+	}
+	if left.triggersTruncated || right.triggersTruncated {
+		if left.triggersTruncated != right.triggersTruncated {
+			reasons = append(reasons, fmt.Sprintf("triggers truncation mismatch: %v vs %v", left.triggersTruncated, right.triggersTruncated))
+		} else {
+			reasons = append(reasons, "triggers truncated on both sides (equivalence unproven)")
+		}
 	}
 	if !oracleErrorsMatch(leftErr, rightErr, strictErrMsg) {
 		reasons = append(reasons, "error mismatch")

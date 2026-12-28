@@ -33,6 +33,10 @@ const (
 	defaultDebugMaxValueBytes int   = 4096
 	defaultSafeValueMaxDepth  int   = 16
 	debugSignalPollInterval         = 20 * time.Millisecond
+
+	errWatchNestingDepthFmt = "watch value exceeds maximum nesting depth (%d)"
+	errInvalidFnStartPCFmt  = "invalid function %d StartPC %d (code length %d)"
+	errInvalidFnDefEntryFmt = "invalid function %d DefaultEntryPC %d (code length %d)"
 )
 
 var (
@@ -266,6 +270,7 @@ func normalizeJSONValue(v any) any {
 type condProgKey struct {
 	prog      *Program
 	localsKey string
+	resVar    string
 }
 
 type bpEntry struct {
@@ -279,6 +284,15 @@ type bpEntry struct {
 type inspectReq struct {
 	fn   func(v *VM)
 	done chan struct{}
+}
+
+// pauseState scopes inspect/resume/exit channels to a single debugger pause so a
+// concurrent Resume() or inspect() observing an older pause can never consume a
+// subsequent pause.
+type pauseState struct {
+	inspectCh chan inspectReq
+	resumeCh  chan StepAction
+	exitCh    chan struct{}
 }
 
 // DebugController manages breakpoints, stepping, pause/resume channels, and
@@ -299,8 +313,6 @@ type DebugController struct {
 
 	eventsCh   chan StopEvent
 	condErrsCh chan BreakpointConditionError
-	inspectCh  chan inspectReq
-	resumeCh   chan StepAction
 	stopCh     chan struct{}
 	closeCh    chan struct{}
 	execDoneCh chan struct{}
@@ -308,8 +320,7 @@ type DebugController struct {
 	running     bool
 	stopped     bool
 	closed      bool
-	paused      bool
-	pauseExit   chan struct{}
+	activePause *pauseState
 	execErr     error
 	hasExecDone bool
 
@@ -352,8 +363,6 @@ func NewDebugController(opts DebugOptions) *DebugController {
 		bps:              make(map[int]*bpEntry),
 		eventsCh:         make(chan StopEvent),
 		condErrsCh:       make(chan BreakpointConditionError, 64),
-		inspectCh:        make(chan inspectReq),
-		resumeCh:         make(chan StepAction),
 		stopCh:           make(chan struct{}),
 		closeCh:          make(chan struct{}),
 		execDoneCh:       make(chan struct{}),
@@ -518,17 +527,16 @@ func (d *DebugController) Resume(action StepAction) error {
 		d.mu.Unlock()
 		return ErrDebugSessionClosed
 	}
-	if !d.paused {
-		d.mu.Unlock()
+	ps := d.activePause
+	d.mu.Unlock()
+	if ps == nil {
 		return ErrDebugNotPaused
 	}
-	pauseExit := d.pauseExit
-	d.mu.Unlock()
 
 	select {
-	case d.resumeCh <- action:
+	case ps.resumeCh <- action:
 		return nil
-	case <-pauseExit:
+	case <-ps.exitCh:
 		return ErrDebugNotPaused
 	case <-d.stopCh:
 		return ErrDebugStopped
@@ -581,20 +589,19 @@ func (d *DebugController) inspect(fn func(v *VM)) error {
 		d.mu.Unlock()
 		return ErrDebugSessionClosed
 	}
-	if !d.paused {
-		d.mu.Unlock()
+	ps := d.activePause
+	d.mu.Unlock()
+	if ps == nil {
 		return ErrDebugNotPaused
 	}
-	pauseExit := d.pauseExit
-	d.mu.Unlock()
 
 	req := inspectReq{
 		fn:   fn,
 		done: make(chan struct{}),
 	}
 	select {
-	case d.inspectCh <- req:
-	case <-pauseExit:
+	case ps.inspectCh <- req:
+	case <-ps.exitCh:
 		return ErrDebugNotPaused
 	case <-d.stopCh:
 		return ErrDebugStopped
@@ -604,7 +611,7 @@ func (d *DebugController) inspect(fn func(v *VM)) error {
 	select {
 	case <-req.done:
 		return nil
-	case <-pauseExit:
+	case <-ps.exitCh:
 		return ErrDebugNotPaused
 	case <-d.stopCh:
 		return ErrDebugStopped
@@ -789,28 +796,42 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 	}
 
 	fnStartByPC := make(map[uint32]uint16, len(prog.Functions))
+	// trampolineOwner1[oldPC] holds fnID+1 when oldPC lies inside a function's
+	// trailing default-arg entry trampoline [DefaultEntryPCs[0], fnEnd).
+	trampolineOwner1 := make([]uint32, origLen)
 	for i := range prog.Functions {
 		startPC := prog.Functions[i].StartPC
-		if uint64(startPC) > uint64(origLen) {
-			return nil, fmt.Errorf("invalid function %d StartPC %d (code length %d)", i, startPC, origLen)
+		if uint64(startPC) >= uint64(origLen) {
+			return nil, fmt.Errorf(errInvalidFnStartPCFmt, i, startPC, origLen)
 		}
 		fnStartByPC[startPC] = uint16(i)
-		for _, ep := range prog.Functions[i].DefaultEntryPCs {
-			if uint64(ep) >= uint64(origLen) {
-				return nil, fmt.Errorf("invalid function %d DefaultEntryPC %d (code length %d)", i, ep, origLen)
+		if len(prog.Functions[i].DefaultEntryPCs) > 0 {
+			for _, ep := range prog.Functions[i].DefaultEntryPCs {
+				if uint64(ep) >= uint64(origLen) {
+					return nil, fmt.Errorf(errInvalidFnDefEntryFmt, i, ep, origLen)
+				}
+				jumpTargets[ep] = true
 			}
-			jumpTargets[ep] = true
+			_, fnEnd := funcCodeBounds(prog, i)
+			tStart := prog.Functions[i].DefaultEntryPCs[0]
+			if tStart < fnEnd && uint64(fnEnd) <= uint64(origLen) {
+				for pc := tStart; pc < fnEnd; pc++ {
+					trampolineOwner1[pc] = uint32(i) + 1
+				}
+			}
 		}
 	}
 
 	newCode := make([]Inst, 0, origLen*2)
 	newPos := make([]token.LnColPos, 0, origLen*2)
+	newTrampolineOwner1 := make([]uint32, 0, origLen*2)
 	pcMap := make([]uint32, origLen+1)
 	fnEntryPC := make(map[uint16]uint32, len(prog.Functions))
 
-	emitInst := func(in Inst, pos token.LnColPos) {
+	emitInst := func(in Inst, pos token.LnColPos, trampOwner1 uint32) {
 		newCode = append(newCode, in)
 		newPos = append(newPos, pos)
+		newTrampolineOwner1 = append(newTrampolineOwner1, trampOwner1)
 	}
 
 	prevLine := -1
@@ -820,20 +841,21 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 		if oldPC < len(prog.Positions) {
 			pos = prog.Positions[oldPC]
 		}
+		trampOwner1 := trampolineOwner1[oldPC]
 
 		isFnStart := false
 		if fnID, ok := fnStartByPC[uint32(oldPC)]; ok {
 			isFnStart = true
 			prevLine = -1
 			fnEntryPC[fnID] = uint32(len(newCode))
-			emitInst(EncodeABC(OpDebugHook, fnID, 0, 0, DebugHookCall), pos)
+			emitInst(EncodeABC(OpDebugHook, fnID, 0, 0, DebugHookCall), pos, 0)
 		}
 
 		pcMap[oldPC] = uint32(len(newCode))
 
 		op := inst.Op()
-		if pos.Ln > 0 && op != OpHalt && (isFnStart || jumpTargets[oldPC] || pos.Ln != prevLine) {
-			emitInst(EncodeABC(OpDebugHook, 0, 0, 0, DebugHookLine), pos)
+		if trampOwner1 == 0 && pos.Ln > 0 && op != OpHalt && (isFnStart || jumpTargets[oldPC] || pos.Ln != prevLine) {
+			emitInst(EncodeABC(OpDebugHook, 0, 0, 0, DebugHookLine), pos, 0)
 			prevLine = pos.Ln
 		}
 
@@ -845,9 +867,9 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 			if int(siteID) < len(prog.CallSites) {
 				retBase = prog.CallSites[siteID].RetBase
 			}
-			emitInst(EncodeABC(OpDebugHook, inst.A(), builtinID, siteID, DebugHookBuiltinPre), pos)
-			emitInst(inst, pos)
-			emitInst(EncodeABC(OpDebugHook, retBase, builtinID, siteID, DebugHookBuiltinPost), pos)
+			emitInst(EncodeABC(OpDebugHook, inst.A(), builtinID, siteID, DebugHookBuiltinPre), pos, trampOwner1)
+			emitInst(inst, pos, trampOwner1)
+			emitInst(EncodeABC(OpDebugHook, retBase, builtinID, siteID, DebugHookBuiltinPost), pos, trampOwner1)
 		case OpCallRawBuiltin:
 			builtinID := inst.B()
 			siteID := inst.C()
@@ -855,20 +877,20 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 			if int(siteID) < len(prog.CallSites) {
 				retBase = prog.CallSites[siteID].RetBase
 			}
-			emitInst(EncodeABC(OpDebugHook, NoReg, builtinID, siteID, DebugHookBuiltinPre), pos)
-			emitInst(inst, pos)
-			emitInst(EncodeABC(OpDebugHook, retBase, builtinID, siteID, DebugHookBuiltinPost), pos)
+			emitInst(EncodeABC(OpDebugHook, NoReg, builtinID, siteID, DebugHookBuiltinPre), pos, trampOwner1)
+			emitInst(inst, pos, trampOwner1)
+			emitInst(EncodeABC(OpDebugHook, retBase, builtinID, siteID, DebugHookBuiltinPost), pos, trampOwner1)
 		case OpReturn:
-			emitInst(EncodeABC(OpDebugHook, inst.A(), inst.B(), 0, DebugHookReturn), pos)
-			emitInst(inst, pos)
+			emitInst(EncodeABC(OpDebugHook, inst.A(), inst.B(), 0, DebugHookReturn), pos, trampOwner1)
+			emitInst(inst, pos, trampOwner1)
 		case OpExit:
-			emitInst(EncodeABC(OpDebugHook, 0, 0, 1, DebugHookReturn), pos)
-			emitInst(inst, pos)
+			emitInst(EncodeABC(OpDebugHook, 0, 0, 1, DebugHookReturn), pos, trampOwner1)
+			emitInst(inst, pos, trampOwner1)
 		case OpHalt:
-			emitInst(EncodeABC(OpDebugHook, 0, 0, 0, DebugHookReturn), pos)
-			emitInst(inst, pos)
+			emitInst(EncodeABC(OpDebugHook, 0, 0, 0, DebugHookReturn), pos, trampOwner1)
+			emitInst(inst, pos, trampOwner1)
 		default:
-			emitInst(inst, pos)
+			emitInst(inst, pos, trampOwner1)
 		}
 	}
 	pcMap[origLen] = uint32(len(newCode))
@@ -884,6 +906,14 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 				return nil, fmt.Errorf("invalid jump target %d at pc %d", oldTarget, i)
 			}
 			newTarget := pcMap[oldTarget]
+			if trampOwner1 := newTrampolineOwner1[i]; trampOwner1 > 0 {
+				fnID := uint16(trampOwner1 - 1)
+				if uint32(oldTarget) == prog.Functions[fnID].StartPC {
+					if entryPC, ok := fnEntryPC[fnID]; ok {
+						newTarget = entryPC
+					}
+				}
+			}
 			if newTarget > math.MaxUint16 {
 				return nil, fmt.Errorf("instrumented jump target out of range: %d", newTarget)
 			}
@@ -907,8 +937,8 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 		origStart := fn.StartPC
 		newStart, ok := fnEntryPC[uint16(i)]
 		if !ok {
-			if uint64(origStart) >= uint64(len(pcMap)) {
-				return nil, fmt.Errorf("invalid function %d StartPC %d (code length %d)", i, origStart, origLen)
+			if uint64(origStart) >= uint64(origLen) {
+				return nil, fmt.Errorf(errInvalidFnStartPCFmt, i, origStart, origLen)
 			}
 			newStart = pcMap[origStart]
 		}
@@ -916,8 +946,8 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 		if len(fn.DefaultEntryPCs) > 0 {
 			entries := make([]uint32, len(fn.DefaultEntryPCs))
 			for j, ep := range fn.DefaultEntryPCs {
-				if uint64(ep) >= uint64(len(pcMap)) {
-					return nil, fmt.Errorf("invalid function %d DefaultEntryPC %d (code length %d)", i, ep, origLen)
+				if uint64(ep) >= uint64(origLen) {
+					return nil, fmt.Errorf(errInvalidFnDefEntryFmt, i, ep, origLen)
 				}
 				entries[j] = pcMap[ep]
 			}
@@ -1092,12 +1122,9 @@ func (d *DebugController) markExecDone(err error) {
 	d.mu.Lock()
 	d.running = false
 	d.execErr = err
-	if d.paused {
-		d.paused = false
-		if d.pauseExit != nil {
-			close(d.pauseExit)
-			d.pauseExit = nil
-		}
+	if d.activePause != nil {
+		close(d.activePause.exitCh)
+		d.activePause = nil
 	}
 	if !d.hasExecDone {
 		d.hasExecDone = true
@@ -1328,17 +1355,19 @@ func (d *DebugController) pause(v *VM, ev StopEvent) (StepAction, error) {
 		d.mu.Unlock()
 		return StepStop, ErrDebugStopped
 	}
-	pauseExit := make(chan struct{})
-	d.paused = true
-	d.pauseExit = pauseExit
+	ps := &pauseState{
+		inspectCh: make(chan inspectReq),
+		resumeCh:  make(chan StepAction),
+		exitCh:    make(chan struct{}),
+	}
+	d.activePause = ps
 	d.mu.Unlock()
 
 	clearPaused := func() {
 		d.mu.Lock()
-		if d.paused && d.pauseExit == pauseExit {
-			d.paused = false
-			close(pauseExit)
-			d.pauseExit = nil
+		if d.activePause == ps {
+			d.activePause = nil
+			close(ps.exitCh)
 		}
 		d.mu.Unlock()
 	}
@@ -1364,10 +1393,10 @@ func (d *DebugController) pause(v *VM, ev StopEvent) (StepAction, error) {
 		select {
 		case evCh <- ev:
 			evCh = nil
-		case req := <-d.inspectCh:
+		case req := <-ps.inspectCh:
 			req.fn(v)
 			close(req.done)
-		case action := <-d.resumeCh:
+		case action := <-ps.resumeCh:
 			return action, nil
 		case <-d.stopCh:
 			return StepStop, ErrDebugStopped
@@ -1901,7 +1930,7 @@ func cloneValueBetweenStores(src, dst *ObjectStore, val Value, depth int, seen m
 			}
 		}
 		if depth >= maxContainerDepth {
-			return NilValue(), fmt.Errorf("watch value exceeds maximum nesting depth (%d)", maxContainerDepth)
+			return NilValue(), fmt.Errorf(errWatchNestingDepthFmt, maxContainerDepth)
 		}
 		n, ok := src.ListLen(val)
 		if !ok {
@@ -1933,7 +1962,7 @@ func cloneValueBetweenStores(src, dst *ObjectStore, val Value, depth int, seen m
 			}
 		}
 		if depth >= maxContainerDepth {
-			return NilValue(), fmt.Errorf("watch value exceeds maximum nesting depth (%d)", maxContainerDepth)
+			return NilValue(), fmt.Errorf(errWatchNestingDepthFmt, maxContainerDepth)
 		}
 		n, ok := src.MapLen(val.Ref)
 		if !ok {
@@ -1991,7 +2020,7 @@ func toGoValueChecked(store *ObjectStore, val Value, depth int, seen map[objKey]
 			}
 		}
 		if depth >= maxContainerDepth {
-			return nil, ast.Nil, fmt.Errorf("watch value exceeds maximum nesting depth (%d)", maxContainerDepth)
+			return nil, ast.Nil, fmt.Errorf(errWatchNestingDepthFmt, maxContainerDepth)
 		}
 		n, ok := store.ListLen(val)
 		if !ok {
@@ -2022,7 +2051,7 @@ func toGoValueChecked(store *ObjectStore, val Value, depth int, seen map[objKey]
 			}
 		}
 		if depth >= maxContainerDepth {
-			return nil, ast.Nil, fmt.Errorf("watch value exceeds maximum nesting depth (%d)", maxContainerDepth)
+			return nil, ast.Nil, fmt.Errorf(errWatchNestingDepthFmt, maxContainerDepth)
 		}
 		n, ok := store.MapLen(val.Ref)
 		if !ok {
@@ -2249,7 +2278,7 @@ func cloneGoValueChecked(val any, depth int, seen map[fromAnyKey]any) (any, erro
 			}
 		}
 		if depth >= maxContainerDepth {
-			return nil, fmt.Errorf("watch value exceeds maximum nesting depth (%d)", maxContainerDepth)
+			return nil, fmt.Errorf(errWatchNestingDepthFmt, maxContainerDepth)
 		}
 		cp := make(map[string]any, len(x))
 		if key.ptr != 0 {
@@ -2279,7 +2308,7 @@ func cloneGoValueChecked(val any, depth int, seen map[fromAnyKey]any) (any, erro
 			}
 		}
 		if depth >= maxContainerDepth {
-			return nil, fmt.Errorf("watch value exceeds maximum nesting depth (%d)", maxContainerDepth)
+			return nil, fmt.Errorf(errWatchNestingDepthFmt, maxContainerDepth)
 		}
 		cp := make([]any, len(x))
 		if key.ptr != 0 {
@@ -2301,6 +2330,28 @@ func cloneGoValueChecked(val any, depth int, seen map[fromAnyKey]any) (any, erro
 	}
 }
 
+func pickDebugResultVar(rawLocals map[string]Value, refIdents map[string]struct{}) string {
+	cand := debugEvalResultVar
+	for i := 1; ; i++ {
+		_, inLocals := rawLocals[cand]
+		_, inRefs := refIdents[cand]
+		if !inLocals && !inRefs {
+			return cand
+		}
+		cand = fmt.Sprintf("%s_%d", debugEvalResultVar, i)
+	}
+}
+
+func rewriteDebugResultVar(stmts ast.Stmts, resVar string) ast.Stmts {
+	if resVar == debugEvalResultVar || len(stmts) != 1 || stmts[0] == nil || stmts[0].NodeType != ast.TypeAssignmentExpr {
+		return stmts
+	}
+	orig := stmts[0].AssignmentExpr()
+	cp := *orig
+	cp.LHS = []*ast.Node{ast.WrapIdentifier(&ast.Identifier{Name: resVar})}
+	return ast.Stmts{ast.WrapAssignmentStmt(&cp)}
+}
+
 func evalParsedDebugExpr(
 	v *VM,
 	prog *Program,
@@ -2313,15 +2364,17 @@ func evalParsedDebugExpr(
 	maxBytes int,
 ) (DebugValue, bool, error) {
 	rawLocals := collectFrameLocals(v, prog, vmIdx, curPC)
+	refIdents := collectReferencedIdents(stmts)
+	resVar := pickDebugResultVar(rawLocals, refIdents)
+	evalStmts := rewriteDebugResultVar(stmts, resVar)
 
 	isArbiter := prog != nil && prog.Profile == ProfileArbiterV2
 	var activeNames []string
 	var localsKey string
 	if isArbiter && len(rawLocals) > 0 {
-		refIdents := collectReferencedIdents(stmts)
 		activeNames = make([]string, 0, len(refIdents))
 		for name := range refIdents {
-			if name == debugEvalResultVar {
+			if name == resVar {
 				continue
 			}
 			if _, ok := rawLocals[name]; ok {
@@ -2332,14 +2385,14 @@ func evalParsedDebugExpr(
 		localsKey = strings.Join(activeNames, "\x00")
 	}
 
-	cacheKey := condProgKey{prog: prog, localsKey: localsKey}
+	cacheKey := condProgKey{prog: prog, localsKey: localsKey, resVar: resVar}
 	var subProg *Program
 	if cacheEntry != nil && cacheEntry.condProgCache != nil {
 		subProg = cacheEntry.condProgCache[cacheKey]
 	}
 	if subProg == nil {
 		var err error
-		subProg, err = compileDebugExprProgram(stmts, prog, extraReg, activeNames)
+		subProg, err = compileDebugExprProgram(evalStmts, prog, extraReg, activeNames)
 		if err != nil {
 			return DebugValue{}, false, err
 		}
@@ -2392,7 +2445,7 @@ func evalParsedDebugExpr(
 		return DebugValue{}, false, in.cloneErr
 	}
 
-	resVal, ok := subVM.GetLocal(debugEvalResultVar)
+	resVal, ok := subVM.GetLocal(resVar)
 	if !ok {
 		resVal = NilValue()
 	}

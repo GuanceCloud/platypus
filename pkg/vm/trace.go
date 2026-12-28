@@ -298,11 +298,18 @@ func (r *traceRecorder) flushPendingBuiltinsOnExit(v *VM) {
 	}
 }
 
+func clampNonNegFuel(rem int64) int64 {
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
 func (r *traceRecorder) captureFuel(v *VM) *int64 {
 	if !v.fuelEnabled {
 		return nil
 	}
-	rem := v.fuel
+	rem := clampNonNegFuel(v.fuel)
 	r.lastFuelValid = true
 	r.lastFuel = rem
 	return &rem
@@ -550,10 +557,10 @@ func (r *traceRecorder) recordErrorStep(v *VM, execErr error) {
 
 	var fuelPtr *int64
 	if v.fuelEnabled {
-		rem := v.fuel
+		rem := clampNonNegFuel(v.fuel)
 		fuelPtr = &rem
 	} else if r.lastFuelValid {
-		rem := r.lastFuel
+		rem := clampNonNegFuel(r.lastFuel)
 		fuelPtr = &rem
 	}
 

@@ -9,9 +9,13 @@ import (
 	"context"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/GuanceCloud/platypus/pkg/ast"
+	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
+	"github.com/GuanceCloud/platypus/pkg/errchain"
 	"github.com/GuanceCloud/platypus/pkg/parser"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -531,5 +535,265 @@ func TestAuditTraceFidelityAndDecodeJSONMapTrailing(t *testing.T) {
 
 		_, err = DecodeJSONMap([]byte(`{"x": 1} garbage`))
 		require.Error(t, err)
+	})
+}
+
+func TestAuditSectionCDebugAndTraceFixes(t *testing.T) {
+	t.Run("C7_concurrent_resume_inspect_never_consumes_next_pause", func(t *testing.T) {
+		prog, err := CompileSource("pauses.p", "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\n", CompileOptions{
+			Profile: ProfileArbiterV2,
+			Debug:   true,
+		})
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		for iter := 0; iter < 5; iter++ {
+			dbg := NewDebugController(DebugOptions{Context: ctx, StopOnEntry: true})
+			done := make(chan error, 1)
+			go func() {
+				v := Acquire()
+				defer Release(v)
+				done <- v.ExecuteDebug(prog, ExecOptions{}, dbg)
+			}()
+
+			// Wait for pause 1 (line 1).
+			ev1, ok, err := dbg.WaitStop(ctx)
+			require.NoError(t, err)
+			require.True(t, ok)
+			assert.Equal(t, 1, ev1.Line)
+
+			// Fire 8 concurrent StepOver callers AND 4 concurrent StackFrames callers
+			// concurrently under -race: zero deadlocks, zero races, clean progress.
+			var wg sync.WaitGroup
+			for g := 0; g < 8; g++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					_ = dbg.StepOver()
+				}()
+			}
+			for g := 0; g < 4; g++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					_, _ = dbg.StackFrames()
+				}()
+			}
+			wg.Wait()
+			_ = dbg.Stop()
+			_ = <-done
+			_ = dbg.Close()
+		}
+
+		// Deterministic cross-pause isolation test on a live ExecuteDebug session:
+		// a handle captured during pause 1 (line 1) MUST NEVER consume pause 2 (line 2).
+		dbg := NewDebugController(DebugOptions{Context: ctx, StopOnEntry: true})
+		defer func() { _ = dbg.Close() }()
+		done := make(chan error, 1)
+		go func() {
+			v := Acquire()
+			defer Release(v)
+			done <- v.ExecuteDebug(prog, ExecOptions{}, dbg)
+		}()
+
+		ev1, ok, err := dbg.WaitStop(ctx)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, 1, ev1.Line)
+
+		dbg.mu.Lock()
+		ps1 := dbg.activePause
+		dbg.mu.Unlock()
+		require.NotNil(t, ps1)
+
+		// Advance cleanly to pause 2 (line 2).
+		require.NoError(t, dbg.StepOver())
+		ev2, ok, err := dbg.WaitStop(ctx)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, 2, ev2.Line)
+
+		dbg.mu.Lock()
+		ps2 := dbg.activePause
+		dbg.mu.Unlock()
+		require.NotNil(t, ps2)
+		assert.NotSame(t, ps1, ps2)
+
+		// Attempting to resume or inspect via pause 1's channels while pause 2 is live
+		// MUST immediately observe ps1.exitCh and leave pause 2 untouched at line 2.
+		for attempt := 0; attempt < 20; attempt++ {
+			select {
+			case ps1.resumeCh <- StepContinue:
+				t.Fatal("stale pause 1 resumeCh must never be accepted during pause 2")
+			case <-ps1.exitCh:
+			}
+			select {
+			case ps1.inspectCh <- inspectReq{fn: func(*VM) {}, done: make(chan struct{})}:
+				t.Fatal("stale pause 1 inspectCh must never be accepted during pause 2")
+			case <-ps1.exitCh:
+			}
+		}
+
+		frames, err := dbg.StackFrames()
+		require.NoError(t, err)
+		require.Len(t, frames, 1)
+		assert.Equal(t, 2, frames[0].Line, "pause 2 must still be paused at line 2")
+
+		require.NoError(t, dbg.Continue())
+		require.NoError(t, <-done)
+	})
+
+	t.Run("C8_instrument_for_debug_emits_call_hook_and_no_trampoline_lines_on_default_entry", func(t *testing.T) {
+		legCapture := NewLegacyV1FunctionSpec("leg_capture", nil, func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
+			v, dt, err := runtime.RunStmt(ctx, expr.Param[0])
+			if err != nil {
+				return err
+			}
+			ctx.Regs.ReturnAppend(v, dt)
+			return nil
+		}, EffectPure)
+		reg := NewRegistryBuilder().MustRegister(&legCapture).Build()
+
+		src := `fn add(a, b = 5) {
+    r = a + b
+    return r
+}
+out = leg_capture(add(10))
+`
+		progNoDbg, err := CompileSource("tramp.p", src, CompileOptions{
+			Profile:     ProfilePipelineV1,
+			Registry:    reg,
+			LanguageABI: parser.LanguageABIWave1,
+			Debug:       false,
+		})
+		require.NoError(t, err)
+		instProg, err := InstrumentForDebug(progNoDbg)
+		require.NoError(t, err)
+
+		// Verify zero DebugHookLine instructions inside the instrumented trampoline range.
+		require.Len(t, instProg.Functions, 2)
+		require.NotEmpty(t, instProg.Functions[1].DefaultEntryPCs)
+		tStart := instProg.Functions[1].DefaultEntryPCs[0]
+		_, fnEnd := funcCodeBounds(instProg, 1)
+		for pc := tStart; pc < fnEnd; pc++ {
+			in := instProg.Code[pc]
+			assert.False(t, in.Op() == OpDebugHook && in.Aux() == DebugHookLine,
+				"trampoline pc=%d must not contain DebugHookLine", pc)
+		}
+
+		v := Acquire()
+		defer Release(v)
+		trace, err := v.ExecuteTrace(instProg, ExecOptions{}, TraceOptions{
+			CaptureLocals:   true,
+			CaptureBuiltins: true,
+		})
+		require.NoError(t, err)
+		outVal, ok := v.GetLocal("out")
+		require.True(t, ok)
+		assert.Equal(t, int64(15), outVal.Int())
+
+		addCalls, addRets, addDefHeaderLines := 0, 0, 0
+		for _, st := range trace.Steps {
+			if st.Fn == "add" {
+				switch st.Event {
+				case TraceEventCall:
+					addCalls++
+				case TraceEventReturn:
+					addRets++
+				case TraceEventLine:
+					if st.Line == 1 {
+						addDefHeaderLines++
+					}
+				}
+			}
+		}
+		assert.Equal(t, 1, addCalls, "DefaultEntryPC trampoline must enter DebugHookCall for add()")
+		assert.Equal(t, 1, addRets, "add() must record matching TraceEventReturn")
+		assert.Equal(t, 0, addDefHeaderLines, "trampoline must not emit spurious DebugHookLine steps on fn header")
+	})
+
+	t.Run("C11_instrument_for_debug_rejects_start_pc_equal_to_code_len", func(t *testing.T) {
+		badProg := &Program{
+			Name: "eq_len.p",
+			Code: []Inst{
+				EncodeABC(OpNop, 0, 0, 0, 0),
+				EncodeABC(OpHalt, 0, 0, 0, 0),
+			},
+			Functions: []FunctionProto{
+				{Name: "main", StartPC: 2},
+			},
+		}
+		_, err := InstrumentForDebug(badProg)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "StartPC")
+	})
+
+	t.Run("C12_eval_watch_and_condition_support_user_local_named_dbg_eval_res", func(t *testing.T) {
+		src := "__dbg_eval_res = 99\nx = 1\n"
+		for _, prof := range []EvalProfile{ProfileArbiterV2, ProfilePipelineV1} {
+			prog, err := CompileSource("resvar.p", src, CompileOptions{
+				Profile:     prof,
+				LanguageABI: parser.LanguageABIWave1,
+				Debug:       true,
+			})
+			require.NoError(t, err)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			dbg := NewDebugController(DebugOptions{Context: ctx})
+			_, err = dbg.AddBreakpoint(Breakpoint{
+				Script:    "resvar.p",
+				Line:      2,
+				Condition: "__dbg_eval_res == 99",
+			})
+			require.NoError(t, err)
+
+			done := make(chan error, 1)
+			go func() {
+				v := Acquire()
+				defer Release(v)
+				done <- v.ExecuteDebug(prog, ExecOptions{}, dbg)
+			}()
+
+			ev, ok, err := dbg.WaitStop(ctx)
+			require.NoError(t, err, "profile=%s", prof)
+			require.True(t, ok, "conditional bp referencing __dbg_eval_res must hit (profile=%s)", prof)
+			assert.Equal(t, 2, ev.Line)
+
+			w1, err := dbg.EvalWatch("__dbg_eval_res")
+			require.NoError(t, err, "profile=%s", prof)
+			assert.Equal(t, "99", w1.Value)
+
+			w2, err := dbg.EvalWatch("__dbg_eval_res + 1")
+			require.NoError(t, err, "profile=%s", prof)
+			assert.Equal(t, "100", w2.Value)
+
+			require.NoError(t, dbg.Continue())
+			require.NoError(t, <-done)
+			cancel()
+		}
+	})
+
+	t.Run("C13_trace_error_step_clamps_fuel_remaining_to_zero", func(t *testing.T) {
+		prog, err := CompileSource("fuel_clamp.p", "while true {}\n", CompileOptions{
+			Profile:     ProfileArbiterV2,
+			LanguageABI: parser.LanguageABIWave1,
+			Debug:       true,
+		})
+		require.NoError(t, err)
+
+		v := Acquire()
+		defer Release(v)
+		trace, execErr := v.ExecuteTrace(prog, ExecOptions{Fuel: 5}, TraceOptions{MaxSteps: 100})
+		require.Error(t, execErr)
+		require.NotNil(t, trace)
+		require.NotNil(t, trace.FuelRemaining)
+		assert.Equal(t, int64(0), *trace.FuelRemaining)
+		require.NotEmpty(t, trace.Steps)
+		last := trace.Steps[len(trace.Steps)-1]
+		assert.Equal(t, TraceEventError, last.Event)
+		require.NotNil(t, last.FuelRemaining)
+		assert.Equal(t, int64(0), *last.FuelRemaining, "terminal error step FuelRemaining must be clamped to 0, not -1")
 	})
 }

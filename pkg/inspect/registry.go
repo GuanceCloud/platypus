@@ -154,7 +154,7 @@ type TriggerRecorder struct {
 	truncated bool
 }
 
-// Add appends one sanitized trigger entry up to maxCapturedTriggers.
+// Add appends one deep-copied trigger entry up to maxCapturedTriggers.
 func (t *TriggerRecorder) Add(entry map[string]any) {
 	if t == nil {
 		return
@@ -165,7 +165,7 @@ func (t *TriggerRecorder) Add(entry map[string]any) {
 		t.truncated = true
 		return
 	}
-	t.entries = append(t.entries, SanitizeJSONMap(entry))
+	t.entries = append(t.entries, DeepCopyMap(entry))
 }
 
 // Truncated reports whether any trigger entry was dropped due to the capture cap.
@@ -178,7 +178,7 @@ func (t *TriggerRecorder) Truncated() bool {
 	return t.truncated
 }
 
-// Entries returns a copy of captured triggers.
+// Entries returns JSON-safe sanitized copies of captured triggers.
 func (t *TriggerRecorder) Entries() []map[string]any {
 	if t == nil {
 		return nil
@@ -189,7 +189,27 @@ func (t *TriggerRecorder) Entries() []map[string]any {
 		return nil
 	}
 	cp := make([]map[string]any, len(t.entries))
-	copy(cp, t.entries)
+	for i, e := range t.entries {
+		cp[i] = SanitizeJSONMap(e)
+	}
+	return cp
+}
+
+// RawEntries returns deep copies of captured triggers preserving raw values
+// (NaN/Inf, >2,048 items, >16 nesting) for lossless diffing.
+func (t *TriggerRecorder) RawEntries() []map[string]any {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.entries) == 0 {
+		return nil
+	}
+	cp := make([]map[string]any, len(t.entries))
+	for i, e := range t.entries {
+		cp[i] = DeepCopyMap(e)
+	}
 	return cp
 }
 
@@ -401,8 +421,16 @@ func buildDefaultArbiterV2Registry() *vm.FunctionRegistry {
 				if err != nil {
 					return nil, err
 				}
-				if expr != nil && len(expr.Param) >= 1 && expr.Param[0] != nil && expr.Param[0].NodeType == ast.TypeStringLiteral {
-					ctx.RecordOutputKey(expr.Param[0].StringLiteral().Val)
+				var keyNode *ast.Node
+				if expr != nil {
+					if len(expr.ParamNormalized) >= 1 && expr.ParamNormalized[0] != nil {
+						keyNode = expr.ParamNormalized[0]
+					} else if len(expr.Param) >= 1 {
+						keyNode = expr.Param[0]
+					}
+				}
+				if keyNode != nil && keyNode.NodeType == ast.TypeStringLiteral {
+					ctx.RecordOutputKey(keyNode.StringLiteral().Val)
 				}
 				return constData, nil
 			}
@@ -560,10 +588,10 @@ func defaultArbiterV2FnList() []*runtimev2.Fn {
 				return err
 			}
 			entry := map[string]any{
-				"result":         SanitizeValue(result),
+				"result":         DeepCopyValue(result),
 				"status":         status,
-				"dimension_tags": SanitizeJSONMap(dimTags),
-				"related_data":   SanitizeJSONMap(relData),
+				"dimension_tags": DeepCopyMap(dimTags),
+				"related_data":   DeepCopyMap(relData),
 			}
 			if wsUUID != "" {
 				entry["check_workspace_uuid"] = wsUUID

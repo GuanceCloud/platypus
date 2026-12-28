@@ -144,4 +144,33 @@ func TestAuditHTTPEdgeBugsH3ToH6(t *testing.T) {
 		assert.Equal(t, http.StatusOK, status)
 		assert.Equal(t, payload, string(data))
 	})
+
+	t.Run("C16_buffered_header_snapshot_and_panic_nil_500", func(t *testing.T) {
+		// Mutating headers AFTER WriteHeader must not affect committed headers.
+		h := srv.withSafetyMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Snapshot", "before")
+			w.WriteHeader(http.StatusCreated)
+			w.Header().Set("X-Snapshot", "after")
+			w.Header().Set("X-Late", "should-not-leak")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		req := httptest.NewRequest(http.MethodGet, "/snap", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusCreated, rec.Code)
+		assert.Equal(t, "before", rec.Header().Get("X-Snapshot"))
+		assert.Empty(t, rec.Header().Get("X-Late"))
+
+		// panic(nil) (Go 1.19 behavior where recover() returns nil) must yield HTTP 500 JSON, never empty 200.
+		panicNil := srv.withSafetyMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			panic(nil)
+		}))
+		req2 := httptest.NewRequest(http.MethodGet, "/pnil", nil)
+		rec2 := httptest.NewRecorder()
+		panicNil.ServeHTTP(rec2, req2)
+		assert.Equal(t, http.StatusInternalServerError, rec2.Code)
+		var decoded map[string]any
+		require.NoError(t, json.Unmarshal(rec2.Body.Bytes(), &decoded))
+		assert.Equal(t, false, decoded["ok"])
+	})
 }
