@@ -767,7 +767,7 @@ func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 	origBlocks := make([]*SSABlock, 0, len(f.Blocks))
 	preheadersByHdr := make(map[int32][]*SSABlock)
 	afterPred := make(map[int32][]*SSABlock)
-	var tailSynthetic []*SSABlock
+	tailSynthetic := make([]*SSABlock, 0, len(f.Blocks))
 
 	for _, blk := range f.Blocks {
 		if blk.Dead {
@@ -841,7 +841,7 @@ func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 		if int(siteID) >= baseSiteCount+len(extraSites) {
 			return siteID, true
 		}
-		curRetBase := uint16(NoReg)
+		var curRetBase uint16
 		if rb, ok := stagedRetBase[siteID]; ok {
 			curRetBase = rb
 		} else if int(siteID) < baseSiteCount {
