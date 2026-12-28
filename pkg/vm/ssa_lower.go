@@ -8,6 +8,7 @@ package vm
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"sort"
 	"strings"
 
@@ -62,42 +63,11 @@ func (b *valBitset) clone() valBitset {
 func (b *valBitset) forEach(fn func(int32)) {
 	for wi, word := range b.words {
 		for word != 0 {
-			tz := trailingZeros64(word)
+			tz := bits.TrailingZeros64(word)
 			fn(int32(wi*64 + tz))
 			word &^= uint64(1) << uint(tz)
 		}
 	}
-}
-
-func trailingZeros64(x uint64) int {
-	if x == 0 {
-		return 64
-	}
-	n := 0
-	if x&0xffffffff == 0 {
-		n += 32
-		x >>= 32
-	}
-	if x&0xffff == 0 {
-		n += 16
-		x >>= 16
-	}
-	if x&0xff == 0 {
-		n += 8
-		x >>= 8
-	}
-	if x&0xf == 0 {
-		n += 4
-		x >>= 4
-	}
-	if x&0x3 == 0 {
-		n += 2
-		x >>= 2
-	}
-	if x&0x1 == 0 {
-		n++
-	}
-	return n
 }
 
 type regCopy struct {
@@ -355,7 +325,7 @@ func (f *SSAFunc) computeSSALiveness() ssaLiveness {
 		}
 
 		// Simultaneous Phi definitions interfere with each other and with live-through values.
-		var pDefs []int32
+		pDefs := make([]int32, 0, len(blk.Phis))
 		for _, phi := range blk.Phis {
 			if !phi.Dead && phi.Def >= 0 {
 				pDefs = append(pDefs, phi.Def)
@@ -373,7 +343,7 @@ func (f *SSAFunc) computeSSALiveness() ssaLiveness {
 
 		// Entry block: all entry defs (Params + live InitUnbounds) are simultaneously defined.
 		if bid == f.EntryID {
-			var liveEntry []int32
+			liveEntry := make([]int32, 0, len(f.EntryDefs))
 			for _, ed := range f.EntryDefs {
 				if ed >= 0 && (cur.has(ed) || f.Values[ed].Kind == ssaValParam) {
 					liveEntry = append(liveEntry, ed)
@@ -455,6 +425,9 @@ func (f *SSAFunc) allocateRegisters(liv *ssaLiveness) regAllocResult {
 		})
 		if !conflict {
 			phys[id] = v.OrigReg
+		} else if v.Kind == ssaValInit {
+			// Fresh non-parameter registers already begin execution as KindUnbound,
+			// so a spilled ssaValInit needs no entry copy from OrigReg.
 		} else if isHardwareDef[id] {
 			needsCopyFrom[id] = true
 		} else {
@@ -667,10 +640,6 @@ func (f *SSAFunc) allocContigWindow(count int, minBase uint16, busy map[uint16]b
 
 func (f *SSAFunc) lower() loweredFunc {
 	splitIDs := f.splitCriticalEdges()
-	splitSet := make(map[int32]bool, len(splitIDs))
-	for _, id := range splitIDs {
-		splitSet[id] = true
-	}
 
 	liv := f.computeSSALiveness()
 	alloc := f.allocateRegisters(&liv)
@@ -685,7 +654,7 @@ func (f *SSAFunc) lower() loweredFunc {
 			continue
 		}
 		for pi, pID := range sBlk.Preds {
-			var copies []regCopy
+			copies := make([]regCopy, 0, len(sBlk.Phis))
 			for _, phi := range sBlk.Phis {
 				if phi.Dead || phi.Def < 0 || pi >= len(phi.Args) || phi.Args[pi] < 0 {
 					continue
@@ -731,7 +700,7 @@ func (f *SSAFunc) lower() loweredFunc {
 	// - LICM preheaders placed immediately BEFORE their loop header
 	// - Iter fallthrough pads placed immediately AFTER their predecessor
 	// - Fallthrough split-edge blocks placed immediately AFTER their predecessor; others at end.
-	var origBlocks []*SSABlock
+	origBlocks := make([]*SSABlock, 0, len(f.Blocks))
 	preheadersByHdr := make(map[int32][]*SSABlock)
 	afterPred := make(map[int32][]*SSABlock)
 	var tailSynthetic []*SSABlock
@@ -1419,6 +1388,7 @@ func (f *SSAFunc) emitLoweredBuiltinCall(
 	emitContigArgs func([]int32, *SSAInst, uint16, bool) (uint16, bool),
 	cloneOrUpdateSiteRetBase func(uint16, uint16) (uint16, bool),
 ) bool {
+	defs := collectPrimaryAndExtraDefs(inst)
 	var argBase uint16
 	var forbidStart, forbidEnd uint16
 	if inst.Op == OpCallBuiltin && len(inst.Args) > 0 {
@@ -1429,14 +1399,15 @@ func (f *SSAFunc) emitLoweredBuiltinCall(
 		if !ok {
 			return false
 		}
-		if len(collectPrimaryAndExtraDefs(inst)) > 1 {
+		// Keep dst strictly disjoint from [argBase, argBase+argc) for ALL value-returning
+		// builtin calls so an early write to dst[0] can never corrupt args[i].
+		if len(defs) > 0 {
 			forbidStart = argBase
 			forbidEnd = argBase + uint16(len(inst.Args))
 		}
 	}
 
 	siteID := inst.ImmC
-	defs := collectPrimaryAndExtraDefs(inst)
 	var retBase uint16 = NoReg
 	needPostMoves := false
 	if len(defs) > 0 {
@@ -1623,8 +1594,8 @@ func optimizeProgramSSA(prog *Program, ssaOut *string) bool {
 
 	siteShift := 0
 	sliceShift := 0
-	var allExtraSites []CallSite
-	var allExtraSlices []SliceSpec
+	allExtraSites := make([]CallSite, 0, totalExtraSites)
+	allExtraSlices := make([]SliceSpec, 0, totalExtraSlices)
 	var allSiteUpdates []siteRetBaseUpdate
 
 	for fnIdx := range prog.Functions {

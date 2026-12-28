@@ -508,45 +508,8 @@ func (f *SSAFunc) evalSSAInstLattice(
 			updateVal(inst.Def, ssaLattice{typ: ssaTypeAny})
 		}
 
-	case OpAddInt, OpSubInt, OpMulInt:
-		l, r := argLat(0), argLat(1)
-		if l.typ == ssaTypeBot || r.typ == ssaTypeBot {
-			return
-		}
-		if l.hasConst && r.hasConst && l.val.Kind == KindInt && r.val.Kind == KindInt {
-			var res int64
-			switch inst.Op {
-			case OpAddInt:
-				res = l.val.Int() + r.val.Int()
-			case OpSubInt:
-				res = l.val.Int() - r.val.Int()
-			default:
-				res = l.val.Int() * r.val.Int()
-			}
-			updateVal(inst.Def, ssaLattice{typ: ssaTypeInt, hasConst: true, val: IntValue(res)})
-			return
-		}
-		updateVal(inst.Def, ssaLattice{typ: ssaTypeInt})
-
-	case OpAddFloat, OpSubFloat, OpMulFloat:
-		l, r := argLat(0), argLat(1)
-		if l.typ == ssaTypeBot || r.typ == ssaTypeBot {
-			return
-		}
-		if l.hasConst && r.hasConst && l.val.Kind == KindFloat && r.val.Kind == KindFloat {
-			var res float64
-			switch inst.Op {
-			case OpAddFloat:
-				res = l.val.Float() + r.val.Float()
-			case OpSubFloat:
-				res = l.val.Float() - r.val.Float()
-			default:
-				res = l.val.Float() * r.val.Float()
-			}
-			updateVal(inst.Def, ssaLattice{typ: ssaTypeFloat, hasConst: true, val: FloatValue(res)})
-			return
-		}
-		updateVal(inst.Def, ssaLattice{typ: ssaTypeFloat})
+	case OpAddInt, OpSubInt, OpMulInt, OpAddFloat, OpSubFloat, OpMulFloat:
+		updateVal(inst.Def, evalTypedArithLattice(inst.Op, argLat(0), argLat(1)))
 
 	case OpAdd, OpSub, OpMul, OpDiv, OpMod:
 		updateVal(inst.Def, evalBinaryArithLattice(inst.Op, argLat(0), argLat(1)))
@@ -708,6 +671,35 @@ func (f *SSAFunc) evalSSAInstLattice(
 	}
 }
 
+func evalTypedArithLattice(op OpCode, l, r ssaLattice) ssaLattice {
+	if l.typ == ssaTypeBot || r.typ == ssaTypeBot {
+		return ssaLattice{typ: ssaTypeBot}
+	}
+	resType := ssaTypeInt
+	expKind := KindInt
+	astOp := ast.ADD
+	switch op {
+	case OpAddInt:
+		astOp = ast.ADD
+	case OpSubInt:
+		astOp = ast.SUB
+	case OpMulInt:
+		astOp = ast.MUL
+	case OpAddFloat:
+		resType, expKind, astOp = ssaTypeFloat, KindFloat, ast.ADD
+	case OpSubFloat:
+		resType, expKind, astOp = ssaTypeFloat, KindFloat, ast.SUB
+	case OpMulFloat:
+		resType, expKind, astOp = ssaTypeFloat, KindFloat, ast.MUL
+	}
+	if l.hasConst && r.hasConst && l.val.Kind == expKind && r.val.Kind == expKind {
+		if v, _, ok := evalConstArith(astOp, l.val, r.val); ok {
+			return ssaLattice{typ: resType, hasConst: true, val: v}
+		}
+	}
+	return ssaLattice{typ: resType}
+}
+
 func evalBinaryArithLattice(op OpCode, l, r ssaLattice) ssaLattice {
 	if l.typ == ssaTypeBot || r.typ == ssaTypeBot {
 		return ssaLattice{typ: ssaTypeBot}
@@ -755,36 +747,23 @@ func evalBranchKnown(op OpCode, in ssaLattice) (takeJump bool, known bool) {
 	return false, false
 }
 
+var opToAstOpTable = map[OpCode]ast.Op{
+	OpAdd: ast.ADD, OpSub: ast.SUB, OpMul: ast.MUL, OpDiv: ast.DIV, OpMod: ast.MOD,
+	OpEq: ast.EQEQ, OpNeq: ast.NEQ, OpLt: ast.LT, OpLte: ast.LTE, OpGt: ast.GT, OpGte: ast.GTE,
+}
+
 func opcodeToAstArith(op OpCode) ast.Op {
-	switch op {
-	case OpAdd:
-		return ast.ADD
-	case OpSub:
-		return ast.SUB
-	case OpMul:
-		return ast.MUL
-	case OpDiv:
-		return ast.DIV
-	default:
-		return ast.MOD
+	if a, ok := opToAstOpTable[op]; ok {
+		return a
 	}
+	return ast.MOD
 }
 
 func opcodeToAstCmp(op OpCode) ast.Op {
-	switch op {
-	case OpEq:
-		return ast.EQEQ
-	case OpNeq:
-		return ast.NEQ
-	case OpLt:
-		return ast.LT
-	case OpLte:
-		return ast.LTE
-	case OpGt:
-		return ast.GT
-	default:
-		return ast.GTE
+	if a, ok := opToAstOpTable[op]; ok {
+		return a
 	}
+	return ast.GTE
 }
 
 // inferTypesReadOnly populates inferred static types on f.Values for
@@ -1095,7 +1074,7 @@ func (f *SSAFunc) runCSE() int {
 		if blk.Dead {
 			return
 		}
-		var inserted []cseKey
+		inserted := make([]cseKey, 0, len(blk.Insts))
 
 		for _, inst := range blk.Insts {
 			if inst.Dead {
@@ -1194,7 +1173,7 @@ func (f *SSAFunc) findNaturalLoops() []naturalLoop {
 	return loops
 }
 
-func (f *SSAFunc) ensureLoopPreheader(header int32, loopBlocks map[int32]bool, outsidePreds []int32) int32 {
+func (f *SSAFunc) ensureLoopPreheader(header int32, outsidePreds []int32) int32 {
 	// Reuse existing dedicated preheader if there is a single outside predecessor
 	// whose only successor is header (and it doesn't end with an iterator def pad).
 	if len(outsidePreds) == 1 {
@@ -1240,9 +1219,10 @@ func (f *SSAFunc) ensureLoopPreheader(header int32, loopBlocks map[int32]bool, o
 	}
 
 	// Rebuild header.Preds and update header.Phis (splitting outside preds into PH).
-	var newHdrPreds []int32
-	var insideIdx []int
-	var outsideIdx []int
+	nPreds := len(hdrBlk.Preds)
+	newHdrPreds := make([]int32, 0, nPreds+1)
+	insideIdx := make([]int, 0, nPreds)
+	outsideIdx := make([]int, 0, len(outsidePreds))
 	for pi, p := range hdrBlk.Preds {
 		if outsideSet[p] {
 			outsideIdx = append(outsideIdx, pi)
@@ -1308,7 +1288,7 @@ func (f *SSAFunc) runLICM() int {
 		if loop.header == f.EntryID || f.Blocks[loop.header].Dead {
 			continue
 		}
-		var outsidePreds []int32
+		outsidePreds := make([]int32, 0, len(f.Blocks[loop.header].Preds))
 		for _, p := range f.Blocks[loop.header].Preds {
 			if !f.Blocks[p].Dead && !loop.blocks[p] {
 				outsidePreds = append(outsidePreds, p)
@@ -1319,7 +1299,7 @@ func (f *SSAFunc) runLICM() int {
 		}
 
 		// Collect loop blocks in RPO order so invariant chains hoist cleanly.
-		var loopRPO []int32
+		loopRPO := make([]int32, 0, len(loop.blocks))
 		for _, bid := range f.RPOOrder {
 			if loop.blocks[bid] && !f.Blocks[bid].Dead {
 				loopRPO = append(loopRPO, bid)
@@ -1362,7 +1342,7 @@ func (f *SSAFunc) runLICM() int {
 
 					if phID < 0 {
 						prevBlockCount := len(f.Blocks)
-						phID = f.ensureLoopPreheader(loop.header, loop.blocks, outsidePreds)
+						phID = f.ensureLoopPreheader(loop.header, outsidePreds)
 						if len(f.Blocks) > prevBlockCount {
 							// Record the newly created preheader inside any strictly enclosing outer loops.
 							for oj := li + 1; oj < len(loops); oj++ {
@@ -1599,6 +1579,55 @@ func (f *SSAFunc) runDCE() int {
 
 // ---- Pass 5: Conservative Type Specialization ----
 
+func specializeArithOp(op OpCode, t0, t1 ssaType) (OpCode, bool) {
+	if t0 == ssaTypeInt && t1 == ssaTypeInt {
+		switch op {
+		case OpAdd:
+			return OpAddInt, true
+		case OpSub:
+			return OpSubInt, true
+		case OpMul:
+			return OpMulInt, true
+		}
+	} else if t0 == ssaTypeFloat && t1 == ssaTypeFloat {
+		switch op {
+		case OpAdd:
+			return OpAddFloat, true
+		case OpSub:
+			return OpSubFloat, true
+		case OpMul:
+			return OpMulFloat, true
+		}
+	}
+	return op, false
+}
+
+func specializeCmpIntOp(op OpCode, t0, t1 ssaType, compatEq bool) (OpCode, bool) {
+	if t0 != ssaTypeInt || t1 != ssaTypeInt {
+		return op, false
+	}
+	switch op {
+	case OpCmpLtJumpFalse:
+		return OpCmpLtIntJumpFalse, true
+	case OpCmpLteJumpFalse:
+		return OpCmpLteIntJumpFalse, true
+	case OpCmpGtJumpFalse:
+		return OpCmpGtIntJumpFalse, true
+	case OpCmpGteJumpFalse:
+		return OpCmpGteIntJumpFalse, true
+	case OpCmpEqJumpFalse:
+		// CompatFloatIntEq compares large int64s as float64; keep generic OpCmpEqJumpFalse when true.
+		if !compatEq {
+			return OpCmpEqIntJumpFalse, true
+		}
+	case OpCmpNeqJumpFalse:
+		if !compatEq {
+			return OpCmpNeqIntJumpFalse, true
+		}
+	}
+	return op, false
+}
+
 func (f *SSAFunc) runTypeSpecialize() int {
 	specialized := 0
 	compatEq := f.Prog.CompatFloatIntEq
@@ -1616,68 +1645,16 @@ func (f *SSAFunc) runTypeSpecialize() int {
 			continue
 		}
 		for _, inst := range blk.Insts {
-			if inst.Dead || inst.Kind != ssaInstNormal {
+			if inst.Dead || inst.Kind != ssaInstNormal || len(inst.Args) < 2 {
 				continue
 			}
-			switch inst.Op {
-			case OpAdd:
-				t0, t1 := argTyp(inst, 0), argTyp(inst, 1)
-				if t0 == ssaTypeInt && t1 == ssaTypeInt {
-					inst.Op = OpAddInt
-					specialized++
-				} else if t0 == ssaTypeFloat && t1 == ssaTypeFloat {
-					inst.Op = OpAddFloat
-					specialized++
-				}
-			case OpSub:
-				t0, t1 := argTyp(inst, 0), argTyp(inst, 1)
-				if t0 == ssaTypeInt && t1 == ssaTypeInt {
-					inst.Op = OpSubInt
-					specialized++
-				} else if t0 == ssaTypeFloat && t1 == ssaTypeFloat {
-					inst.Op = OpSubFloat
-					specialized++
-				}
-			case OpMul:
-				t0, t1 := argTyp(inst, 0), argTyp(inst, 1)
-				if t0 == ssaTypeInt && t1 == ssaTypeInt {
-					inst.Op = OpMulInt
-					specialized++
-				} else if t0 == ssaTypeFloat && t1 == ssaTypeFloat {
-					inst.Op = OpMulFloat
-					specialized++
-				}
-			case OpCmpLtJumpFalse:
-				if argTyp(inst, 0) == ssaTypeInt && argTyp(inst, 1) == ssaTypeInt {
-					inst.Op = OpCmpLtIntJumpFalse
-					specialized++
-				}
-			case OpCmpLteJumpFalse:
-				if argTyp(inst, 0) == ssaTypeInt && argTyp(inst, 1) == ssaTypeInt {
-					inst.Op = OpCmpLteIntJumpFalse
-					specialized++
-				}
-			case OpCmpGtJumpFalse:
-				if argTyp(inst, 0) == ssaTypeInt && argTyp(inst, 1) == ssaTypeInt {
-					inst.Op = OpCmpGtIntJumpFalse
-					specialized++
-				}
-			case OpCmpGteJumpFalse:
-				if argTyp(inst, 0) == ssaTypeInt && argTyp(inst, 1) == ssaTypeInt {
-					inst.Op = OpCmpGteIntJumpFalse
-					specialized++
-				}
-			case OpCmpEqJumpFalse:
-				// CompatFloatIntEq compares large int64s as float64; keep generic OpCmpEqJumpFalse when true.
-				if !compatEq && argTyp(inst, 0) == ssaTypeInt && argTyp(inst, 1) == ssaTypeInt {
-					inst.Op = OpCmpEqIntJumpFalse
-					specialized++
-				}
-			case OpCmpNeqJumpFalse:
-				if !compatEq && argTyp(inst, 0) == ssaTypeInt && argTyp(inst, 1) == ssaTypeInt {
-					inst.Op = OpCmpNeqIntJumpFalse
-					specialized++
-				}
+			t0, t1 := argTyp(inst, 0), argTyp(inst, 1)
+			if next, ok := specializeArithOp(inst.Op, t0, t1); ok {
+				inst.Op = next
+				specialized++
+			} else if next, ok := specializeCmpIntOp(inst.Op, t0, t1, compatEq); ok {
+				inst.Op = next
+				specialized++
 			}
 		}
 	}

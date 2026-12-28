@@ -36,52 +36,45 @@ const (
 	ssaTypeAny
 )
 
+var ssaTypeNames = [...]string{
+	ssaTypeBot:     "bot",
+	ssaTypeUnbound: "unbound",
+	ssaTypeNil:     "nil",
+	ssaTypeBool:    "bool",
+	ssaTypeInt:     "int",
+	ssaTypeFloat:   "float",
+	ssaTypeString:  "str",
+	ssaTypeList:    "list",
+	ssaTypeMap:     "map",
+	ssaTypeAny:     "any",
+}
+
 func (t ssaType) String() string {
-	switch t {
-	case ssaTypeBot:
-		return "bot"
-	case ssaTypeUnbound:
-		return "unbound"
-	case ssaTypeNil:
-		return "nil"
-	case ssaTypeBool:
-		return "bool"
-	case ssaTypeInt:
-		return "int"
-	case ssaTypeFloat:
-		return "float"
-	case ssaTypeString:
-		return "str"
-	case ssaTypeList:
-		return "list"
-	case ssaTypeMap:
-		return "map"
-	default:
-		return "any"
+	if int(t) < len(ssaTypeNames) {
+		return ssaTypeNames[t]
 	}
+	return "any"
+}
+
+var kindSSATypeTable = [...]ssaType{
+	KindUnbound:  ssaTypeUnbound,
+	KindInvalid:  ssaTypeAny,
+	KindVoid:     ssaTypeAny,
+	KindNil:      ssaTypeNil,
+	KindBool:     ssaTypeBool,
+	KindInt:      ssaTypeInt,
+	KindFloat:    ssaTypeFloat,
+	KindString:   ssaTypeString,
+	KindList:     ssaTypeList,
+	KindMap:      ssaTypeMap,
+	KindExternal: ssaTypeAny,
 }
 
 func kindToSSAType(k Kind) ssaType {
-	switch k {
-	case KindUnbound:
-		return ssaTypeUnbound
-	case KindNil:
-		return ssaTypeNil
-	case KindBool:
-		return ssaTypeBool
-	case KindInt:
-		return ssaTypeInt
-	case KindFloat:
-		return ssaTypeFloat
-	case KindString:
-		return ssaTypeString
-	case KindList:
-		return ssaTypeList
-	case KindMap:
-		return ssaTypeMap
-	default:
-		return ssaTypeAny
+	if int(k) < len(kindSSATypeTable) {
+		return kindSSATypeTable[k]
 	}
+	return ssaTypeAny
 }
 
 func ssaTypeIsNumeric(t ssaType) bool {
@@ -99,19 +92,6 @@ func ssaTypeIsScalar(t ssaType) bool {
 
 func ssaTypeIsConcreteNonUnbound(t ssaType) bool {
 	return t != ssaTypeBot && t != ssaTypeUnbound && t != ssaTypeAny
-}
-
-func ssaTypeMeet(a, b ssaType) ssaType {
-	if a == ssaTypeBot {
-		return b
-	}
-	if b == ssaTypeBot {
-		return a
-	}
-	if a == b {
-		return a
-	}
-	return ssaTypeAny
 }
 
 type ssaValKind uint8
@@ -375,7 +355,7 @@ func (f *SSAFunc) buildCFG() {
 		pcToBlock[i] = -1
 	}
 
-	var starts []int
+	starts := make([]int, 0, fnLen/4+1)
 	for rel := 0; rel < fnLen; rel++ {
 		if isLeader[rel] {
 			starts = append(starts, rel)
@@ -526,7 +506,7 @@ func (f *SSAFunc) pruneUnreachableBlocks() bool {
 		return false
 	}
 	visited := make([]bool, n)
-	var postOrder []int32
+	postOrder := make([]int32, 0, n)
 	var dfs func(id int32)
 	dfs = func(id int32) {
 		visited[id] = true
@@ -858,7 +838,7 @@ func (f *SSAFunc) insertPhis() {
 }
 
 func (f *SSAFunc) activeLocalSlotsAt(pc uint32) []uint16 {
-	var slots []uint16
+	slots := make([]uint16, 0, len(f.Proto.Locals))
 	seen := make(map[uint16]struct{}, 8)
 	for i := range f.Proto.Locals {
 		desc := &f.Proto.Locals[i]

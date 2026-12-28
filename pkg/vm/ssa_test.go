@@ -322,6 +322,67 @@ emit("b", b)
 		assert.Equal(t, int64(10), recOpt.vals["a"])
 		assert.Equal(t, int64(20), recOpt.vals["b"])
 	})
+
+	t.Run("single_return_builtin_dst_never_aliases_args", func(t *testing.T) {
+		reg := NewRegistryBuilder().
+			MustRegister(&FunctionSpec{
+				Name:    "early_dst_write",
+				MinArgs: 2,
+				MaxArgs: 2,
+				Effects: EffectPure,
+				Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+					if len(dst) > 0 {
+						// Write dst[0] BEFORE reading args[0..1]: if dst[0] aliased args[0],
+						// args[0] would be corrupted to -99999!
+						dst[0].SetInt(-99999)
+					}
+					sum := args[0].Int() + args[1].Int()
+					if len(dst) > 0 {
+						dst[0].SetInt(sum)
+					}
+					return 1, nil
+				},
+			}).
+			Build()
+
+		src := `
+fn f(a int, b int) -> int {
+    return early_dst_write(a + 1, b + 2) + early_dst_write(a * 3, b * 4)
+}
+out = f(10, 20)
+`
+		progOpt, err := CompileSource("single_ret_alias_opt.p", src, CompileOptions{
+			Profile:     ProfileArbiterV2,
+			Registry:    reg,
+			LanguageABI: parser.LanguageABIWave1,
+		})
+		require.NoError(t, err)
+		assertProgramInvariants(t, progOpt)
+
+		progNoOpt, err := CompileSource("single_ret_alias_noopt.p", src, CompileOptions{
+			Profile:              ProfileArbiterV2,
+			Registry:             reg,
+			LanguageABI:          parser.LanguageABIWave1,
+			DisableOptimizations: true,
+		})
+		require.NoError(t, err)
+
+		vOpt := Acquire()
+		defer Release(vOpt)
+		require.NoError(t, vOpt.Execute(progOpt, ExecOptions{}))
+		gOpt, ok := vOpt.LocalValue("out")
+		require.True(t, ok)
+
+		vNo := Acquire()
+		defer Release(vNo)
+		require.NoError(t, vNo.Execute(progNoOpt, ExecOptions{}))
+		gNo, ok := vNo.LocalValue("out")
+		require.True(t, ok)
+
+		// (11 + 22) + (30 + 80) = 33 + 110 = 143
+		assert.Equal(t, int64(143), gNo.Int())
+		assert.Equal(t, gNo.Int(), gOpt.Int())
+	})
 }
 
 // ---- 3. Conservative Flow-Sensitive Type Propagation & Specialization ----
