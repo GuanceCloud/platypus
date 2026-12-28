@@ -174,8 +174,14 @@
 
           <!-- Tab 3: Bytecode & Optimizer -->
           <div class="tab-panel" id="panel-bytecode" role="tabpanel">
-            <div id="bytecode-summary" class="bytecode-summary"></div>
-            <div class="bytecode-split">
+            <div class="bytecode-toolbar">
+              <div id="bytecode-summary" class="bytecode-summary"></div>
+              <div class="segmented" role="group" aria-label="Optimizer View">
+                <button type="button" class="seg-btn is-active" data-bc-view="diff" id="bc-view-diff">Bytecode Diff</button>
+                <button type="button" class="seg-btn" data-bc-view="ssa" id="bc-view-ssa">SSA IR</button>
+              </div>
+            </div>
+            <div id="bytecode-diff-wrap" class="bytecode-split">
               <div class="bytecode-col">
                 <div class="section-heading">Unoptimized (no_opt)</div>
                 <pre id="bytecode-noopt" class="code-block bytecode-pre"></pre>
@@ -184,6 +190,10 @@
                 <div class="section-heading">Optimized (opt)</div>
                 <pre id="bytecode-opt" class="code-block bytecode-pre"></pre>
               </div>
+            </div>
+            <div id="bytecode-ssa-wrap" class="bytecode-ssa-wrap is-hidden">
+              <div class="section-heading">CFG &amp; SSA Middle-End IR</div>
+              <pre id="bytecode-ssa" class="code-block bytecode-pre"></pre>
             </div>
           </div>
 

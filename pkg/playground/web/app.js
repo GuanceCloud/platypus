@@ -67,6 +67,10 @@
     bytecodeSummary: document.getElementById("bytecode-summary"),
     bytecodeNoOpt: document.getElementById("bytecode-noopt"),
     bytecodeOpt: document.getElementById("bytecode-opt"),
+    bytecodeSSA: document.getElementById("bytecode-ssa"),
+    bytecodeDiffWrap: document.getElementById("bytecode-diff-wrap"),
+    bytecodeSSAWrap: document.getElementById("bytecode-ssa-wrap"),
+    bcViewBtns: document.querySelectorAll("[data-bc-view]"),
     diagListContainer: document.getElementById("diag-list-container"),
     diagMetaContainer: document.getElementById("diag-meta-container"),
     diagGrokContainer: document.getElementById("diag-grok-container"),
@@ -383,7 +387,7 @@
       renderMetrics(data);
       renderOutputAndDiff(data);
       renderTrace(data);
-      renderBytecode(data.disasm);
+      renderBytecode(data.disasm, data.ssa_ir);
       renderDiagnosticsAndAnalysis(data);
 
       const diagCount = state.diagnostics.length;
@@ -705,12 +709,28 @@
     els.traceInspector.replaceChildren(frag);
   }
 
-  function renderBytecode(disasm) {
+  function setBytecodeView(view) {
+    const showSSA = view === "ssa";
+    els.bcViewBtns.forEach(function (btn) {
+      btn.classList.toggle("is-active", btn.getAttribute("data-bc-view") === (showSSA ? "ssa" : "diff"));
+    });
+    if (els.bytecodeDiffWrap) {
+      els.bytecodeDiffWrap.classList.toggle("is-hidden", showSSA);
+    }
+    if (els.bytecodeSSAWrap) {
+      els.bytecodeSSAWrap.classList.toggle("is-hidden", !showSSA);
+    }
+  }
+
+  function renderBytecode(disasm, ssaIR) {
     if (!disasm || !disasm.ok) {
       els.badges.bytecode.textContent = "";
-      els.bytecodeSummary.replaceChildren(el("div", "empty-state", "Compile a valid script to compare unoptimized vs optimized VM bytecode."));
+      els.bytecodeSummary.replaceChildren(el("div", "empty-state", "Compile a valid script to compare unoptimized vs optimized VM bytecode and inspect SSA IR."));
       els.bytecodeNoOpt.textContent = "";
       els.bytecodeOpt.textContent = "";
+      if (els.bytecodeSSA) {
+        els.bytecodeSSA.textContent = "";
+      }
       return;
     }
 
@@ -730,6 +750,9 @@
 
     els.bytecodeNoOpt.textContent = disasm.no_opt || "";
     els.bytecodeOpt.textContent = disasm.opt || "";
+    if (els.bytecodeSSA) {
+      els.bytecodeSSA.textContent = ssaIR || disasm.ssa_ir || "";
+    }
   }
 
   function renderDiagnosticsAndAnalysis(data) {
@@ -850,6 +873,12 @@
   els.tabBtns.forEach(function (btn) {
     btn.addEventListener("click", function () {
       switchTab(btn.getAttribute("data-tab"));
+    });
+  });
+
+  els.bcViewBtns.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      setBytecodeView(btn.getAttribute("data-bc-view"));
     });
   });
 

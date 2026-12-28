@@ -80,6 +80,10 @@ func TestEmbeddedAssetsZeroCDNAndXSSSafe(t *testing.T) {
 		for _, bad := range forbiddenURLs {
 			assert.NotContains(t, strings.ToLower(text), bad, "external asset reference %q found in %s", bad, a.path)
 		}
+		if a.path == "/" {
+			assert.Contains(t, text, `id="bc-view-ssa"`)
+			assert.Contains(t, text, `id="bytecode-ssa"`)
+		}
 		if a.path == "/app.js" {
 			assert.NotContains(t, text, "innerHTML", "app.js must never use innerHTML")
 			assert.NotContains(t, text, "outerHTML", "app.js must never use outerHTML")
@@ -173,6 +177,8 @@ func TestPresetsEndToEndCheckAndRun(t *testing.T) {
 			assert.True(t, run.Disasm.OK)
 			assert.NotEmpty(t, run.Disasm.NoOpt)
 			assert.NotEmpty(t, run.Disasm.Opt)
+			assert.Contains(t, run.SSAIR, "SSA Program:")
+			assert.Equal(t, run.SSAIR, run.Disasm.SSAIR)
 
 			if p.ID == "access-log-pipeline" || p.ID == "grok-map-list" {
 				require.NotEmpty(t, chk.GrokAnalyses, "preset %s should report Grok NFA analysis", p.ID)

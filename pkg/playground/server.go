@@ -282,6 +282,7 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.IncludeDisasm = true
+	req.IncludeSSA = true
 	res := s.engine.RunTrace(req)
 	writeJSON(w, http.StatusOK, res)
 }

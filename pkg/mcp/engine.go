@@ -76,11 +76,12 @@ type CheckResult struct {
 
 // DisasmRequest configures Engine.Disasm.
 type DisasmRequest struct {
-	Script  string `json:"script"`
-	Profile string `json:"profile,omitempty"`
-	Wave1   *bool  `json:"wave1,omitempty"`
-	Debug   bool   `json:"debug,omitempty"`
-	Name    string `json:"name,omitempty"`
+	Script     string `json:"script"`
+	Profile    string `json:"profile,omitempty"`
+	Wave1      *bool  `json:"wave1,omitempty"`
+	Debug      bool   `json:"debug,omitempty"`
+	IncludeSSA bool   `json:"include_ssa,omitempty"`
+	Name       string `json:"name,omitempty"`
 }
 
 // DisasmResult compares unoptimized vs optimized bytecode disassembly.
@@ -91,6 +92,7 @@ type DisasmResult struct {
 	MinLanguageABI    int          `json:"min_language_abi"`
 	NoOpt             string       `json:"no_opt,omitempty"`
 	Opt               string       `json:"opt,omitempty"`
+	SSAIR             string       `json:"ssa_ir,omitempty"`
 	NoOptInstructions int          `json:"no_opt_instructions"`
 	OptInstructions   int          `json:"opt_instructions"`
 	SavedInstructions int          `json:"saved_instructions"`
@@ -108,6 +110,7 @@ type RunTraceRequest struct {
 	MaxSteps       int             `json:"max_steps,omitempty"`
 	SnapshotLocals bool            `json:"snapshot_locals,omitempty"`
 	IncludeDisasm  bool            `json:"include_disasm,omitempty"`
+	IncludeSSA     bool            `json:"include_ssa,omitempty"`
 	Name           string          `json:"name,omitempty"`
 }
 
@@ -132,6 +135,7 @@ type RunTraceResult struct {
 	FuelUsed       int64                `json:"fuel_used"`
 	Trace          *vm.ExecutionTrace   `json:"trace,omitempty"`
 	Disasm         *DisasmResult        `json:"disasm,omitempty"`
+	SSAIR          string               `json:"ssa_ir,omitempty"`
 	GrokAnalyses   []ScriptGrokAnalysis `json:"grok_analyses,omitempty"`
 	Diagnostics    []Diagnostic         `json:"diagnostics,omitempty"`
 	Error          string               `json:"error,omitempty"`
@@ -422,13 +426,20 @@ func (e *Engine) Disasm(req DisasmRequest) DisasmResult {
 		res.Diagnostics = []Diagnostic{diagnosticFromError(err, "compiler")}
 		return res
 	}
-	optProg, err := vm.CompileSource(name, req.Script, vm.CompileOptions{
+	optOpts := vm.CompileOptions{
 		Profile:              prof,
 		Registry:             reg,
 		LanguageABI:          abi,
 		DisableOptimizations: false,
 		Debug:                req.Debug,
-	})
+	}
+	var optProg *vm.Program
+	var ssaIR string
+	if req.IncludeSSA {
+		optProg, ssaIR, err = vm.CompileSSA(name, req.Script, optOpts)
+	} else {
+		optProg, err = vm.CompileSource(name, req.Script, optOpts)
+	}
 	if err != nil {
 		res.Diagnostics = []Diagnostic{diagnosticFromError(err, "compiler")}
 		return res
@@ -446,6 +457,9 @@ func (e *Engine) Disasm(req DisasmRequest) DisasmResult {
 	res.MinLanguageABI = optProg.MinLanguageABI
 	res.NoOpt = noOptProg.Disassemble()
 	res.Opt = optProg.Disassemble()
+	if req.IncludeSSA {
+		res.SSAIR = ssaIR
+	}
 	res.NoOptInstructions = noOptCount
 	res.OptInstructions = optCount
 	res.SavedInstructions = saved
@@ -510,14 +524,20 @@ func (e *Engine) RunTrace(req RunTraceRequest) RunTraceResult {
 	res.OutputKeys = copyStrings(prog.OutputKeys)
 	res.Effects = prog.Effects.String()
 
-	if req.IncludeDisasm {
+	if req.IncludeDisasm || req.IncludeSSA {
 		dis := e.Disasm(DisasmRequest{
-			Script:  req.Script,
-			Profile: req.Profile,
-			Wave1:   req.Wave1,
-			Name:    name,
+			Script:     req.Script,
+			Profile:    req.Profile,
+			Wave1:      req.Wave1,
+			IncludeSSA: req.IncludeSSA,
+			Name:       name,
 		})
-		res.Disasm = &dis
+		if req.IncludeDisasm {
+			res.Disasm = &dis
+		}
+		if req.IncludeSSA {
+			res.SSAIR = dis.SSAIR
+		}
 	}
 
 	origSnapshot := DeepCopyMap(inputMap)

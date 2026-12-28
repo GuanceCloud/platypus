@@ -80,6 +80,37 @@ use("child.p")
 	assert.Contains(t, disOut2.String(), "Profile: ArbiterV2")
 	assert.Contains(t, disOut2.String(), "CALL_BUILTIN")
 
+	// 2b. disasm --ssa on single arbiter script and workspace bundle
+	ssaPath := filepath.Join(dir, "ssa_demo.p")
+	require.NoError(t, os.WriteFile(ssaPath, []byte(`fn sum_n(n int) -> int {
+    s = 0
+    i = 0
+    while i < n {
+        s = s + i
+        i += 1
+    }
+    return s
+}
+out = sum_n(10)
+`), 0o600))
+	disSSACmd := newDisasmCmd()
+	var disSSAOut bytes.Buffer
+	disSSACmd.SetOut(&disSSAOut)
+	disSSACmd.SetArgs([]string{"--profile", "arbiter", "--ssa", ssaPath})
+	require.NoError(t, disSSACmd.Execute())
+	assert.Contains(t, disSSAOut.String(), "SSA Program: ssa_demo.p")
+	assert.Contains(t, disSSAOut.String(), "PHI(")
+	assert.Contains(t, disSSAOut.String(), ":int")
+	assert.Contains(t, disSSAOut.String(), "SCCP+TypeProp")
+	assert.Contains(t, disSSAOut.String(), "ADD_INT")
+
+	disSSAWsCmd := newDisasmCmd()
+	var disSSAWsOut bytes.Buffer
+	disSSAWsCmd.SetOut(&disSSAWsOut)
+	disSSAWsCmd.SetArgs([]string{"-w", dir, "-s", "main.p", "--ssa"})
+	require.NoError(t, disSSAWsCmd.Execute())
+	assert.Contains(t, disSSAWsOut.String(), "SSA Program: main.p")
+
 	// 3. trace with JSON input and workspace bundle
 	trCmd := newTraceCmd()
 	var trOut bytes.Buffer
