@@ -1712,10 +1712,11 @@ func buildPureEvalRegistry(hostProg *Program, extra *FunctionRegistry) *Function
 // PureLenBuiltinSpec returns a pure, side-effect-free Tier-1 FunctionSpec for len(x).
 func PureLenBuiltinSpec() *FunctionSpec {
 	return &FunctionSpec{
-		Name:    "len",
-		MinArgs: 1,
-		MaxArgs: 1,
-		Effects: EffectPure,
+		Name:            "len",
+		MinArgs:         1,
+		MaxArgs:         1,
+		Effects:         EffectPure,
+		NoLocalMutation: true,
 		Invoke: func(v *VM, site *CallSite, args []Value, dst []Value) (int, error) {
 			var n int64
 			switch args[0].Kind {

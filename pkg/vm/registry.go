@@ -67,15 +67,44 @@ type FunctionSpec struct {
 	MinArgs   uint8
 	MaxArgs   uint8 // 0xff = variadic
 	Effects   EffectFlags
-	ArgModes  []ArgEvalMode
-	Check     func(ctx *CompileContext, expr *ast.CallExpr) (constData any, err error)
-	Invoke    BuiltinFunc
-	RawInvoke RawBuiltinFunc
+	// NoLocalMutation declares that Invoke never mutates VM lexical locals via
+	// VM.SetLocal (directly or transitively). Defaults to false so unknown,
+	// custom, raw, and legacy builtins conservatively preserve SSA local-clobber
+	// barriers. Honored only for direct OpCallBuiltin calls when Invoke != nil
+	// and RawInvoke == nil.
+	NoLocalMutation bool
+	ArgModes        []ArgEvalMode
+	Check           func(ctx *CompileContext, expr *ast.CallExpr) (constData any, err error)
+	Invoke          BuiltinFunc
+	RawInvoke       RawBuiltinFunc
 
 	legacyKind    uint8
 	legacyV1Call  runtime.FuncCall
 	legacyV2Call  runtimev2.FnCall
 	legacyV2Check runtimev2.FnCall
+}
+
+// skipsLocalClobber reports whether a direct OpCallBuiltin to f is guaranteed
+// not to mutate VM lexical locals via VM.SetLocal.
+// Note: Unpromoted legacy specs created by NewLegacyV1FunctionSpec /
+// NewLegacyV2FunctionSpec / NewLegacyV2FnSpec have Invoke == nil and
+// RawInvoke != nil, so they are always rejected. Promoted Tier-1 specs that
+// clear RawInvoke and set Invoke (while retaining legacyV2Call solely for
+// nested calls inside an enclosing OpCallRawBuiltin) invoke only f.Invoke on
+// direct OpCallBuiltin calls, while enclosing OpCallRawBuiltin calls always
+// preserve full local-clobber barriers.
+func (f *FunctionSpec) skipsLocalClobber() bool {
+	return f != nil &&
+		f.NoLocalMutation &&
+		f.Invoke != nil &&
+		f.RawInvoke == nil
+}
+
+func builtinSkipsLocalClobber(prog *Program, op OpCode, builtinID uint16) bool {
+	if op != OpCallBuiltin || prog == nil || int(builtinID) >= len(prog.Builtins) {
+		return false
+	}
+	return prog.Builtins[builtinID].skipsLocalClobber()
 }
 
 const VariadicArgs uint8 = 0xff

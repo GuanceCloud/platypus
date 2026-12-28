@@ -11,6 +11,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GuanceCloud/platypus/pkg/ast"
+	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
+	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
+	"github.com/GuanceCloud/platypus/pkg/errchain"
 	"github.com/GuanceCloud/platypus/pkg/parser"
 	"github.com/GuanceCloud/platypus/pkg/token"
 	"github.com/stretchr/testify/assert"
@@ -2072,4 +2076,644 @@ func countOpInFn(prog *Program, fnIdx int, op OpCode) int {
 		}
 	}
 	return n
+}
+
+// ---- 10. Opt-in FunctionSpec.NoLocalMutation SSA Barrier Refinement ----
+
+func mockCIDRSpec(noLocalMutation bool) *FunctionSpec {
+	return &FunctionSpec{
+		Name:            "mock_cidr",
+		MinArgs:         2,
+		MaxArgs:         2,
+		Effects:         EffectPure,
+		NoLocalMutation: noLocalMutation,
+		Invoke: func(_ *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+			matched := args[0].Kind == KindString && args[1].Kind == KindString &&
+				strings.HasPrefix(args[0].Str, args[1].Str)
+			if len(dst) > 0 {
+				dst[0].SetBool(matched)
+			}
+			return 1, nil
+		},
+	}
+}
+
+const noLocalMutScoreSrc = `
+fn score_ips(ip str, prefix str, a int, b int, n int) -> int {
+    sum = 0
+    i = 0
+    while i < n {
+        ok = mock_cidr(ip, prefix)
+        inv = a * b + 1
+        if ok {
+            sum = sum + inv + i
+        }
+        i = i + 1
+    }
+    return sum
+}
+out = score_ips("10.0.0.1", "10.0.", 7, 11, 20)
+`
+
+func TestSSANoLocalMutationBarrierRefinement(t *testing.T) {
+	t.Run("while_loop_with_NoLocalMutation_unlocks_typed_phis_LICM_and_check_elim", func(t *testing.T) {
+		compileAndRun := func(noLocalMut bool, disableOpt bool) (*Program, string, int64) {
+			reg := NewRegistryBuilder().MustRegister(mockCIDRSpec(noLocalMut)).Build()
+			prog, ssaText, err := CompileSSA("no_local_mut_loop.p", noLocalMutScoreSrc, CompileOptions{
+				Profile:              ProfileArbiterV2,
+				LanguageABI:          parser.LanguageABIWave1,
+				Registry:             reg,
+				DisableOptimizations: disableOpt,
+			})
+			require.NoError(t, err)
+			if !disableOpt {
+				assertProgramInvariants(t, prog)
+			}
+			v := Acquire()
+			defer Release(v)
+			require.NoError(t, v.Execute(prog, ExecOptions{}))
+			got, ok := v.LocalValue("out")
+			require.True(t, ok)
+			return prog, ssaText, got.Int()
+		}
+
+		_, _, want := compileAndRun(false, true)
+		// inv = 7*11 + 1 = 78; sum = 20*78 + (0+..+19) = 1560 + 190 = 1750
+		assert.Equal(t, int64(1750), want)
+
+		// Default NoLocalMutation: false keeps conservative clobber barrier.
+		progOff, ssaOff, gotOff := compileAndRun(false, false)
+		assert.Equal(t, want, gotOff)
+		assert.Contains(t, ssaOff, "; clob=[")
+		assert.Equal(t, 0, countOpInFn(progOff, 1, OpCmpLtIntJumpFalse))
+		assert.Equal(t, 0, countOpInFn(progOff, 1, OpAddInt))
+		assert.Equal(t, 0, countOpInFn(progOff, 1, OpMulInt))
+		assert.Equal(t, 6, countOpInFn(progOff, 1, OpCheckType), "return CHECK_TYPE must remain when barrier is active")
+
+		// Opt-in NoLocalMutation: true skips local ClobDefs and unlocks full SSA opt.
+		progOn, ssaOn, gotOn := compileAndRun(true, false)
+		assert.Equal(t, want, gotOn)
+		fn1Idx := strings.Index(ssaOn, `ssa fn #1 "score_ips"`)
+		require.GreaterOrEqual(t, fn1Idx, 0)
+		fn1SSA := ssaOn[fn1Idx:]
+		assert.NotContains(t, fn1SSA, "; clob=[")
+		assert.Contains(t, fn1SSA, ":int = PHI(")
+		assert.Contains(t, fn1SSA, "LICM(")
+		assert.Greater(t, countOpInFn(progOn, 1, OpCmpLtIntJumpFalse), 0, "expected CMP_LT_INT_JF")
+		assert.Greater(t, countOpInFn(progOn, 1, OpAddInt), 0, "expected ADD_INT")
+		assert.Greater(t, countOpInFn(progOn, 1, OpMulInt), 0, "expected MUL_INT")
+		assert.Equal(t, 5, countOpInFn(progOn, 1, OpCheckType), "return CHECK_TYPE must be eliminated (only 5 param checks remain)")
+	})
+
+	t.Run("default_NoLocalMutation_false_preserves_SetLocal_barrier_in_loop", func(t *testing.T) {
+		reg := NewRegistryBuilder().
+			MustRegister(&FunctionSpec{
+				Name:    "bump_or_hijack",
+				MinArgs: 1,
+				MaxArgs: 1,
+				Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+					if args[0].Int() == 2 {
+						v.SetLocal("x", StringValue("mut"))
+						v.SetLocal("i", IntValue(10))
+					}
+					if len(dst) > 0 {
+						dst[0].SetInt(args[0].Int())
+					}
+					return 1, nil
+				},
+			}).
+			Build()
+
+		src := `
+x = 1
+i = 0
+last = 0
+while i < 10 {
+    last = bump_or_hijack(i)
+    i = i + 1
+}
+res = x + "!"
+`
+		progOpt, ssaText, err := CompileSSA("default_setlocal.p", src, CompileOptions{
+			Profile:     ProfileArbiterV2,
+			LanguageABI: parser.LanguageABIWave1,
+			Registry:    reg,
+		})
+		require.NoError(t, err)
+		assertProgramInvariants(t, progOpt)
+		assert.Contains(t, ssaText, "; clob=[")
+		assert.Equal(t, 0, countOp(progOpt, OpAddInt))
+
+		progNo, err := CompileSource("default_setlocal_no.p", src, CompileOptions{
+			Profile:              ProfileArbiterV2,
+			LanguageABI:          parser.LanguageABIWave1,
+			Registry:             reg,
+			DisableOptimizations: true,
+		})
+		require.NoError(t, err)
+
+		vOpt, vNo := Acquire(), Acquire()
+		defer Release(vOpt)
+		defer Release(vNo)
+		require.NoError(t, vOpt.Execute(progOpt, ExecOptions{}))
+		require.NoError(t, vNo.Execute(progNo, ExecOptions{}))
+
+		for _, name := range []string{"last", "i", "res"} {
+			gOpt, _ := vOpt.LocalValue(name)
+			gNo, _ := vNo.LocalValue(name)
+			assert.Equal(t, gNo, gOpt, name)
+		}
+		resV, _ := vOpt.LocalValue("res")
+		assert.Equal(t, "mut!", resV.Str)
+	})
+
+	t.Run("raw_and_legacy_specs_always_preserve_clobber_barrier_even_if_flag_set", func(t *testing.T) {
+		rawSpec := &FunctionSpec{
+			Name:            "raw_mut",
+			NoLocalMutation: true,
+			RawInvoke: func(v *VM, _ *CallSite) (int, error) {
+				v.SetLocal("x", StringValue("raw"))
+				return 0, nil
+			},
+		}
+		v1Spec := NewLegacyV1FunctionSpec("leg_v1_mut", nil, func(ctx *runtime.Task, _ *ast.CallExpr) *errchain.PlError {
+			_ = ctx.SetVarb("x", "v1", ast.String)
+			return nil
+		}, 0)
+		v1Spec.NoLocalMutation = true
+
+		v2Spec := NewLegacyV2FunctionSpec("leg_v2_mut", nil, func(ctx *runtimev2.Task, _ *ast.CallExpr) *errchain.PlError {
+			ctx.SetVarb("x", runtimev2.V{V: "v2", T: ast.String})
+			return nil
+		}, 0)
+		v2Spec.NoLocalMutation = true
+
+		bothSpec := &FunctionSpec{
+			Name:            "both_invoke_and_raw",
+			NoLocalMutation: true,
+			Invoke: func(_ *VM, _ *CallSite, _ []Value, _ []Value) (int, error) {
+				return 0, nil
+			},
+			RawInvoke: func(_ *VM, _ *CallSite) (int, error) {
+				return 0, nil
+			},
+		}
+		nilInvokeSpec := &FunctionSpec{
+			Name:            "nil_invoke",
+			NoLocalMutation: true,
+		}
+
+		// Unit check skipsLocalClobber guard on every disallowed combination.
+		assert.False(t, (*FunctionSpec)(nil).skipsLocalClobber())
+		assert.False(t, rawSpec.skipsLocalClobber())
+		assert.False(t, v1Spec.skipsLocalClobber())
+		assert.False(t, v2Spec.skipsLocalClobber())
+		assert.False(t, bothSpec.skipsLocalClobber())
+		assert.False(t, nilInvokeSpec.skipsLocalClobber())
+		assert.False(t, builtinSkipsLocalClobber(&Program{Builtins: []*FunctionSpec{mockCIDRSpec(true)}}, OpCallRawBuiltin, 0))
+		assert.True(t, builtinSkipsLocalClobber(&Program{Builtins: []*FunctionSpec{mockCIDRSpec(true)}}, OpCallBuiltin, 0))
+
+		// Promoted Tier-1 spec built from NewLegacyV2FunctionSpec with RawInvoke cleared
+		// and Invoke set (Arbiter v2 pattern) must allow OpCallBuiltin barrier elision
+		// while still preserving barriers when invoked via OpCallRawBuiltin.
+		promotedV2 := NewLegacyV2FunctionSpec("promoted_v2", nil, func(ctx *runtimev2.Task, _ *ast.CallExpr) *errchain.PlError {
+			ctx.SetVarb("x", runtimev2.V{V: "nested_legacy", T: ast.String})
+			ctx.Regs.ReturnAppend(runtimev2.V{V: true, T: ast.Bool})
+			return nil
+		}, EffectPure)
+		promotedV2.RawInvoke = nil
+		promotedV2.Invoke = mockCIDRSpec(true).Invoke
+		promotedV2.NoLocalMutation = true
+		assert.True(t, promotedV2.skipsLocalClobber())
+		assert.True(t, builtinSkipsLocalClobber(&Program{Builtins: []*FunctionSpec{&promotedV2}}, OpCallBuiltin, 0))
+		assert.False(t, builtinSkipsLocalClobber(&Program{Builtins: []*FunctionSpec{&promotedV2}}, OpCallRawBuiltin, 0))
+
+		outerV2 := NewLegacyV2FunctionSpec("outer_v2", nil, func(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
+			if len(expr.Param) > 0 {
+				if err := runtimev2.RunExpr(ctx, expr.Param[0]); err != nil {
+					return err
+				}
+			}
+			return nil
+		}, 0)
+		regPromoted := NewRegistryBuilder().MustRegister(&promotedV2).MustRegister(&outerV2).Build()
+		progNested, ssaNested, err := CompileSSA("promoted_nested.p", `x = 1; outer_v2(promoted_v2("a", "a")); out = x + "!"`, CompileOptions{
+			Profile:  ProfileArbiterV2,
+			Registry: regPromoted,
+		})
+		require.NoError(t, err)
+		assertProgramInvariants(t, progNested)
+		assert.Contains(t, ssaNested, "; clob=[")
+		vNested := Acquire()
+		defer Release(vNested)
+		require.NoError(t, vNested.Execute(progNested, ExecOptions{}))
+		gotNested, ok := vNested.LocalValue("out")
+		require.True(t, ok)
+		assert.Equal(t, "nested_legacy!", gotNested.Str)
+
+		// End-to-end runtime soundness for RawInvoke, LegacyV1, and LegacyV2 with NoLocalMutation=true.
+		regV1 := NewRegistryBuilder().MustRegister(rawSpec).MustRegister(&v1Spec).Build()
+		for _, tc := range []struct {
+			name    string
+			profile EvalProfile
+			reg     *FunctionRegistry
+			src     string
+			want    string
+		}{
+			{name: "raw", profile: ProfilePipelineV1, reg: regV1, src: `x = 1; raw_mut(); out = x + "!"`, want: "raw!"},
+			{name: "legacy_v1", profile: ProfilePipelineV1, reg: regV1, src: `x = 1; leg_v1_mut(); out = x + "!"`, want: "v1!"},
+			{name: "legacy_v2", profile: ProfileArbiterV2, reg: NewRegistryBuilder().MustRegister(&v2Spec).Build(), src: `x = 1; leg_v2_mut(); out = x + "!"`, want: "v2!"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				prog, ssaText, err := CompileSSA(tc.name+".p", tc.src, CompileOptions{
+					Profile:  tc.profile,
+					Registry: tc.reg,
+				})
+				require.NoError(t, err)
+				assertProgramInvariants(t, prog)
+				assert.Contains(t, ssaText, "; clob=[")
+
+				v := Acquire()
+				defer Release(v)
+				require.NoError(t, v.Execute(prog, ExecOptions{}))
+				got, ok := v.LocalValue("out")
+				require.True(t, ok)
+				assert.Equal(t, tc.want, got.Str)
+			})
+		}
+	})
+
+	t.Run("NoLocalMutation_preserves_container_barriers_side_effects_and_GetLocal", func(t *testing.T) {
+		var sideLog []int64
+		reg := NewRegistryBuilder().
+			MustRegister(&FunctionSpec{
+				Name:            "map_set",
+				MinArgs:         3,
+				MaxArgs:         3,
+				NoLocalMutation: true,
+				Invoke: func(v *VM, _ *CallSite, args []Value, _ []Value) (int, error) {
+					v.Objects.MapSet(args[0].Ref, args[1].Str, args[2])
+					return 0, nil
+				},
+			}).
+			MustRegister(&FunctionSpec{
+				Name:            "map_del",
+				MinArgs:         2,
+				MaxArgs:         2,
+				NoLocalMutation: true,
+				Invoke: func(v *VM, _ *CallSite, args []Value, _ []Value) (int, error) {
+					v.Objects.MapDelete(args[0].Ref, args[1].Str)
+					return 0, nil
+				},
+			}).
+			MustRegister(&FunctionSpec{
+				Name:            "list_set",
+				MinArgs:         3,
+				MaxArgs:         3,
+				NoLocalMutation: true,
+				Invoke: func(v *VM, _ *CallSite, args []Value, _ []Value) (int, error) {
+					return 0, v.Objects.listSetElem(args[0].Ref, args[1].Int(), args[2])
+				},
+			}).
+			MustRegister(&FunctionSpec{
+				Name:            "log_step",
+				MinArgs:         1,
+				MaxArgs:         1,
+				Effects:         EffectTrigger,
+				NoLocalMutation: true,
+				Invoke: func(_ *VM, _ *CallSite, args []Value, _ []Value) (int, error) {
+					sideLog = append(sideLog, args[0].Int())
+					return 0, nil
+				},
+			}).
+			MustRegister(&FunctionSpec{
+				Name:            "peek_local",
+				MinArgs:         1,
+				MaxArgs:         1,
+				NoLocalMutation: true,
+				Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+					val, ok := v.GetLocal(args[0].Str)
+					if !ok {
+						val = NilValue()
+					}
+					if len(dst) > 0 {
+						dst[0] = val
+					}
+					return 1, nil
+				},
+			}).
+			MustRegister(&FunctionSpec{
+				Name:            "set_input",
+				MinArgs:         2,
+				MaxArgs:         2,
+				Effects:         EffectWritePoint,
+				NoLocalMutation: true,
+				Invoke: func(v *VM, _ *CallSite, args []Value, _ []Value) (int, error) {
+					if oi, ok := v.Input().(*oracleInput); ok && oi != nil {
+						oi.data[args[0].Str] = args[1].Str
+					}
+					return 0, nil
+				},
+			}).
+			Build()
+
+		src := `
+m = {"k": 1}
+m2 = {"k": 1}
+arr = [10, 20]
+v1 = m["k"]
+eq1 = (m == m2)
+map_set(m, "k", 99)
+v2 = m["k"]
+eq2 = (m == m2)
+b1 = !m
+map_del(m, "k")
+b2 = !m
+map_set(m, "k", 10)
+
+sum = 0
+i = 0
+n = n_in
+if n < 0 {
+    n = 0
+}
+while i < n {
+    cur = m["k"]
+    el = arr[0]
+    sum = sum + cur + el
+    map_set(m, "k", cur + 1)
+    list_set(arr, 0, el + 2)
+    log_step(i)
+    i = i + 1
+}
+
+secret = 123
+seen_secret = peek_local("secret")
+
+in_before = status
+set_input("status", "after")
+in_after = status
+`
+		runMode := func(disableOpt bool) (map[string]Value, []int64, *Program) {
+			sideLog = nil
+			prog, err := CompileSource("cont_barrier.p", src, CompileOptions{
+				Profile:              ProfilePipelineV1,
+				LanguageABI:          parser.LanguageABIWave1,
+				Registry:             reg,
+				DisableOptimizations: disableOpt,
+			})
+			require.NoError(t, err)
+			if !disableOpt {
+				assertProgramInvariants(t, prog)
+			}
+			v := Acquire()
+			defer Release(v)
+			inp := &oracleInput{data: map[string]any{"status": "before", "n_in": int64(4)}}
+			require.NoError(t, v.Execute(prog, ExecOptions{Input: inp}))
+			out := make(map[string]Value, 12)
+			for _, name := range []string{"v1", "v2", "eq1", "eq2", "b1", "b2", "sum", "seen_secret", "in_before", "in_after"} {
+				val, _ := v.LocalValue(name)
+				out[name] = val
+			}
+			return out, append([]int64(nil), sideLog...), prog
+		}
+
+		wantVals, wantLog, _ := runMode(true)
+		gotVals, gotLog, progOpt := runMode(false)
+
+		assert.Equal(t, wantVals, gotVals)
+		assert.Equal(t, []int64{0, 1, 2, 3}, wantLog)
+		assert.Equal(t, wantLog, gotLog)
+		assert.Equal(t, int64(1), gotVals["v1"].Int())
+		assert.Equal(t, int64(99), gotVals["v2"].Int())
+		assert.True(t, gotVals["eq1"].Bool())
+		assert.False(t, gotVals["eq2"].Bool())
+		assert.False(t, gotVals["b1"].Bool())
+		assert.True(t, gotVals["b2"].Bool())
+		// cur: 10+11+12+13=46; arr[0]: 10+12+14+16=52 -> 98
+		assert.Equal(t, int64(98), gotVals["sum"].Int())
+		assert.Equal(t, int64(123), gotVals["seen_secret"].Int())
+		assert.Equal(t, "before", gotVals["in_before"].Str)
+		assert.Equal(t, "after", gotVals["in_after"].Str)
+		// Loop index still got typed ADD_INT/CMP despite container-mutating NoLocalMutation calls.
+		assert.Greater(t, countOp(progOpt, OpAddIntImm)+countOp(progOpt, OpAddInt), 0)
+		assert.NotContains(t, progOpt.DisassembleSSA(), "; clob=[")
+	})
+
+	t.Run("NoLocalMutation_preserves_liveOutOp_writable_args_and_ret_aliasing", func(t *testing.T) {
+		runCase := func(disableOpt bool) ([]int64, map[string]int64) {
+			var seen []int64
+			reg := NewRegistryBuilder().
+				MustRegister(&FunctionSpec{
+					Name:            "clobber_args",
+					MinArgs:         2,
+					MaxArgs:         2,
+					NoLocalMutation: true,
+					Invoke: func(_ *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+						a0, a1 := args[0].Int(), args[1].Int()
+						seen = append(seen, a0, a1)
+						// Write dst BEFORE re-reading args to prove dst never aliases args,
+						// then mutate args in place to verify liveOutOp copy protection.
+						if len(dst) > 0 {
+							dst[0].SetInt(-7777)
+						}
+						r0, r1 := args[0].Int(), args[1].Int()
+						if r0 != a0 || r1 != a1 {
+							return 0, fmt.Errorf("dst write clobbered args: got (%d,%d), want (%d,%d)", r0, r1, a0, a1)
+						}
+						args[0].SetInt(9999)
+						args[1].SetInt(8888)
+						if len(dst) > 0 {
+							dst[0].SetInt(r0 + r1)
+						}
+						return 1, nil
+					},
+				}).
+				MustRegister(&FunctionSpec{
+					Name:            "swap_pair",
+					MinArgs:         2,
+					MaxArgs:         2,
+					NoLocalMutation: true,
+					Invoke: func(_ *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+						a0, a1 := args[0].Int(), args[1].Int()
+						args[0].SetInt(-1)
+						args[1].SetInt(-2)
+						if len(dst) >= 2 {
+							dst[0].SetInt(a1)
+							dst[1].SetInt(a0)
+						}
+						return 2, nil
+					},
+				}).
+				Build()
+
+			src := `
+fn run_loop(a int, b int, k int, n int) -> int {
+    sum = 0
+    i = 0
+    while i < n {
+        r = clobber_args(a * b + 1, k)
+        sum = sum + r + i
+        i = i + 1
+    }
+    return sum + k
+}
+total = run_loop(3, 4, 10, 4)
+x = 100
+old_x = x
+x = clobber_args(x, 5)
+p = 11
+q = 22
+old_p = p
+p, q = swap_pair(p, q)
+`
+			prog, ssaText, err := CompileSSA("writable_args_nolocal.p", src, CompileOptions{
+				Profile:              ProfileArbiterV2,
+				LanguageABI:          parser.LanguageABIWave1,
+				Registry:             reg,
+				DisableOptimizations: disableOpt,
+			})
+			require.NoError(t, err)
+			if !disableOpt {
+				assertProgramInvariants(t, prog)
+				assert.Contains(t, ssaText, "LICM(")
+				assert.Greater(t, countOpInFn(prog, 1, OpCmpLtIntJumpFalse), 0)
+				assert.Greater(t, countOpInFn(prog, 1, OpMulInt), 0)
+			}
+			v := Acquire()
+			defer Release(v)
+			require.NoError(t, v.Execute(prog, ExecOptions{}))
+			res := make(map[string]int64, 6)
+			for _, name := range []string{"total", "x", "old_x", "p", "q", "old_p"} {
+				val, _ := v.LocalValue(name)
+				res[name] = val.Int()
+			}
+			return seen, res
+		}
+
+		wantSeen, wantRes := runCase(true)
+		gotSeen, gotRes := runCase(false)
+		assert.Equal(t, wantSeen, gotSeen)
+		assert.Equal(t, wantRes, gotRes)
+		// 4*(13+10) + (0+1+2+3) + k(10) = 92 + 6 + 10 = 108
+		assert.Equal(t, int64(108), gotRes["total"])
+		assert.Equal(t, int64(105), gotRes["x"])
+		assert.Equal(t, int64(100), gotRes["old_x"])
+		assert.Equal(t, int64(22), gotRes["p"])
+		assert.Equal(t, int64(11), gotRes["q"])
+		assert.Equal(t, int64(11), gotRes["old_p"])
+	})
+
+	t.Run("NoLocalMutation_capped_args_and_dst_slices_block_append_spill", func(t *testing.T) {
+		reg := NewRegistryBuilder().
+			MustRegister(&FunctionSpec{
+				Name:            "append_probe",
+				MinArgs:         0,
+				MaxArgs:         0,
+				NoLocalMutation: true,
+				Invoke: func(_ *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+					if cap(args) != len(args) {
+						return 0, fmt.Errorf("args cap %d != len %d", cap(args), len(args))
+					}
+					if cap(dst) != len(dst) {
+						return 0, fmt.Errorf("dst cap %d != len %d", cap(dst), len(dst))
+					}
+					// Attempt to spill into adjacent VM registers via append on both slices.
+					_ = append(args, StringValue("corrupted_arg_spill"), IntValue(-999))
+					if len(dst) > 0 {
+						dst[0].SetInt(7)
+						_ = append(dst, StringValue("corrupted_dst_spill"), IntValue(-888))
+					}
+					return 1, nil
+				},
+			}).
+			Build()
+
+		src := `
+r0 = 10
+r1 = 20
+r2 = 30
+i = 0
+sum = 0
+while i < 4 {
+    r1 = append_probe()
+    sum = sum + r0 + r1 + r2 + i
+    i = i + 1
+}
+`
+		progOpt, err := CompileSource("slice_cap_opt.p", src, CompileOptions{
+			Profile:     ProfileArbiterV2,
+			LanguageABI: parser.LanguageABIWave1,
+			Registry:    reg,
+		})
+		require.NoError(t, err)
+		assertProgramInvariants(t, progOpt)
+
+		progNo, err := CompileSource("slice_cap_noopt.p", src, CompileOptions{
+			Profile:              ProfileArbiterV2,
+			LanguageABI:          parser.LanguageABIWave1,
+			Registry:             reg,
+			DisableOptimizations: true,
+		})
+		require.NoError(t, err)
+
+		vOpt, vNo := Acquire(), Acquire()
+		defer Release(vOpt)
+		defer Release(vNo)
+		require.NoError(t, vOpt.Execute(progOpt, ExecOptions{}))
+		require.NoError(t, vNo.Execute(progNo, ExecOptions{}))
+		for _, name := range []string{"r0", "r1", "r2", "sum"} {
+			gOpt, okOpt := vOpt.LocalValue(name)
+			gNo, okNo := vNo.LocalValue(name)
+			require.Equal(t, okNo, okOpt, name)
+			assert.Equal(t, gNo, gOpt, name)
+		}
+		// 4*(10+7+30) + (0+1+2+3) = 188 + 6 = 194
+		sumV, _ := vOpt.LocalValue("sum")
+		assert.Equal(t, int64(194), sumV.Int())
+	})
+}
+
+const benchSSANoLocalMutationLoopSrc = `
+fn score_loop(ip str, prefix str, a int, b int, c int, d int, n int) -> int {
+    sum = 0
+    i = 0
+    while i < n {
+        ok = mock_cidr(ip, prefix)
+        inv = (a * b + c * d) * (a + b) - (c - d) * (a * 3 + b * 2)
+        if ok {
+            sum = sum + inv + i * 3 - 1
+        }
+        i = i + 1
+    }
+    return sum
+}
+out = score_loop("10.0.0.1", "10.0.", 7, 11, 13, 17, 200)
+`
+
+func benchmarkSSANoLocalMutation(b *testing.B, noLocalMutation bool) {
+	reg := NewRegistryBuilder().MustRegister(mockCIDRSpec(noLocalMutation)).Build()
+	prog, err := CompileSource("ssa_nolocalmut_bench.p", benchSSANoLocalMutationLoopSrc, CompileOptions{
+		Profile:     ProfileArbiterV2,
+		LanguageABI: parser.LanguageABIWave1,
+		Registry:    reg,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	v := Acquire()
+	defer Release(v)
+	b.ReportAllocs()
+	b.ResetTimer()
+	if err := v.ExecuteBatch(prog, ExecOptions{}, b.N, nil); err != nil {
+		b.Fatal(err)
+	}
+}
+
+func BenchmarkSSA_NoLocalMutationLoop_BarrierOn(b *testing.B) {
+	benchmarkSSANoLocalMutation(b, false)
+}
+
+func BenchmarkSSA_NoLocalMutationLoop_BarrierOff(b *testing.B) {
+	benchmarkSSANoLocalMutation(b, true)
 }
