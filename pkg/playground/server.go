@@ -20,7 +20,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/GuanceCloud/platypus/pkg/mcp"
+	"github.com/GuanceCloud/platypus/pkg/inspect"
 )
 
 const (
@@ -38,7 +38,7 @@ type Options struct {
 	Addr             string
 	AllowNonLoopback bool
 	MaxBodyBytes     int64
-	ServerOptions    mcp.ServerOptions
+	EngineOptions    inspect.EngineOptions
 	Presets          []Preset
 }
 
@@ -77,7 +77,7 @@ func isLoopbackHost(host string) bool {
 // Server serves the embedded Web Playground UI and bounded JSON API endpoints.
 type Server struct {
 	opts    Options
-	engine  *mcp.Engine
+	engine  *inspect.Engine
 	presets []Preset
 	webFS   fs.FS
 	handler http.Handler
@@ -106,7 +106,7 @@ func NewServer(opts Options) (*Server, error) {
 
 	s := &Server{
 		opts:    opts,
-		engine:  mcp.NewEngine(opts.ServerOptions),
+		engine:  inspect.NewEngine(opts.EngineOptions),
 		presets: presets,
 		webFS:   subFS,
 	}
@@ -257,7 +257,7 @@ func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, status, err.Error())
 		return
 	}
-	var req mcp.CheckRequest
+	var req inspect.CheckRequest
 	if err := json.Unmarshal(body, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON request: %v", err))
 		return
@@ -276,7 +276,7 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, status, err.Error())
 		return
 	}
-	var req mcp.RunTraceRequest
+	var req inspect.RunTraceRequest
 	if err := json.Unmarshal(body, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON request: %v", err))
 		return

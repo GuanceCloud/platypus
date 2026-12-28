@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/GuanceCloud/platypus/pkg/mcp"
+	"github.com/GuanceCloud/platypus/pkg/inspect"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -124,7 +124,7 @@ func TestPresetsEndToEndCheckAndRun(t *testing.T) {
 		p := p
 		t.Run(p.ID, func(t *testing.T) {
 			wave1 := p.Wave1
-			chkBody, err := json.Marshal(mcp.CheckRequest{
+			chkBody, err := json.Marshal(inspect.CheckRequest{
 				Script:  p.Script,
 				Profile: p.Profile,
 				Wave1:   &wave1,
@@ -134,7 +134,7 @@ func TestPresetsEndToEndCheckAndRun(t *testing.T) {
 			cResp, err := http.Post(ts.URL+"/api/check", "application/json", bytes.NewReader(chkBody))
 			require.NoError(t, err)
 			require.Equal(t, http.StatusOK, cResp.StatusCode)
-			var chk mcp.CheckResult
+			var chk inspect.CheckResult
 			require.NoError(t, json.NewDecoder(cResp.Body).Decode(&chk))
 			_ = cResp.Body.Close()
 
@@ -152,7 +152,7 @@ func TestPresetsEndToEndCheckAndRun(t *testing.T) {
 
 			inBytes, err := json.Marshal(p.Input)
 			require.NoError(t, err)
-			runBody, err := json.Marshal(mcp.RunTraceRequest{
+			runBody, err := json.Marshal(inspect.RunTraceRequest{
 				Script:  p.Script,
 				Input:   inBytes,
 				Profile: p.Profile,
@@ -163,7 +163,7 @@ func TestPresetsEndToEndCheckAndRun(t *testing.T) {
 			rResp, err := http.Post(ts.URL+"/api/run", "application/json", bytes.NewReader(runBody))
 			require.NoError(t, err)
 			require.Equal(t, http.StatusOK, rResp.StatusCode)
-			var run mcp.RunTraceResult
+			var run inspect.RunTraceResult
 			require.NoError(t, json.NewDecoder(rResp.Body).Decode(&run))
 			_ = rResp.Body.Close()
 
@@ -221,15 +221,15 @@ func TestPlaygroundBodyLimitAndDoSBounds(t *testing.T) {
 	respInf, err := http.Post(ts.URL+"/api/run", "application/json", strings.NewReader(infBody))
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, respInf.StatusCode)
-	var infRes mcp.RunTraceResult
+	var infRes inspect.RunTraceResult
 	require.NoError(t, json.NewDecoder(respInf.Body).Decode(&infRes))
 	_ = respInf.Body.Close()
 	assert.False(t, infRes.OK)
 	assert.Contains(t, infRes.Error, "fuel exhausted")
-	assert.Equal(t, mcp.DefaultFuel, infRes.FuelLimit)
-	assert.Equal(t, mcp.DefaultFuel, infRes.FuelUsed)
+	assert.Equal(t, inspect.DefaultFuel, infRes.FuelLimit)
+	assert.Equal(t, inspect.DefaultFuel, infRes.FuelUsed)
 	require.NotNil(t, infRes.Trace)
-	assert.LessOrEqual(t, len(infRes.Trace.Steps), mcp.DefaultMaxSteps)
+	assert.LessOrEqual(t, len(infRes.Trace.Steps), inspect.DefaultMaxSteps)
 
 	// 4. Cyclic container script over HTTP returns valid JSON
 	cycBody := `{"script":"m = {}; m[\"self\"] = m; emit(\"c\", m)","input":{},"profile":"arbiter","wave1":true}`
@@ -237,7 +237,7 @@ func TestPlaygroundBodyLimitAndDoSBounds(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = respCyc.Body.Close() }()
 	require.Equal(t, http.StatusOK, respCyc.StatusCode)
-	var cycRes mcp.RunTraceResult
+	var cycRes inspect.RunTraceResult
 	require.NoError(t, json.NewDecoder(respCyc.Body).Decode(&cycRes))
 	assert.True(t, cycRes.OK)
 	assert.Equal(t, "<cycle>", cycRes.Output["c"].(map[string]any)["self"])
@@ -252,7 +252,7 @@ func TestPlaygroundBodyLimitAndDoSBounds(t *testing.T) {
 	xssRaw, err := io.ReadAll(respXSS.Body)
 	require.NoError(t, err)
 	assert.NotContains(t, string(xssRaw), "<script>")
-	var xssRes mcp.RunTraceResult
+	var xssRes inspect.RunTraceResult
 	require.NoError(t, json.Unmarshal(xssRaw, &xssRes))
 	assert.Equal(t, "<script>alert(1)</script>", xssRes.Output["xss"])
 }
@@ -292,7 +292,7 @@ func TestListenAndServeAndConcurrency(t *testing.T) {
 			}
 			defer func() { _ = resp.Body.Close() }()
 			assert.Equal(t, http.StatusOK, resp.StatusCode)
-			var out mcp.RunTraceResult
+			var out inspect.RunTraceResult
 			if assert.NoError(t, json.NewDecoder(resp.Body).Decode(&out)) {
 				assert.True(t, out.OK)
 				assert.Equal(t, float64(10), out.Output["out"])

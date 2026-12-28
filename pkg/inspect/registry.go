@@ -3,7 +3,7 @@
 // This product includes software developed at Guance Cloud (https://www.guance.com/).
 // Copyright 2021-present Guance, Inc.
 
-package mcp
+package inspect
 
 import (
 	"encoding/json"
@@ -24,23 +24,23 @@ import (
 
 const (
 	// PrivateStdoutKey stores *StdoutRecorder in Pipeline v1 ExecOptions.Private.
-	PrivateStdoutKey = "platypus_mcp_stdout"
+	PrivateStdoutKey = "platypus_inspect_stdout"
 
 	// PrivateV2InputKey stores the JSON input map in Arbiter v2 ExecOptions.PrivateV2.
-	PrivateV2InputKey runtimev2.TaskP = "platypus_mcp_v2_input"
+	PrivateV2InputKey runtimev2.TaskP = "platypus_inspect_v2_input"
 	// PrivateV2OutputKey stores the output map in Arbiter v2 ExecOptions.PrivateV2.
-	PrivateV2OutputKey runtimev2.TaskP = "platypus_mcp_v2_output"
+	PrivateV2OutputKey runtimev2.TaskP = "platypus_inspect_v2_output"
 	// PrivateV2TriggersKey stores *TriggerRecorder in Arbiter v2 ExecOptions.PrivateV2.
-	PrivateV2TriggersKey runtimev2.TaskP = "platypus_mcp_v2_triggers"
+	PrivateV2TriggersKey runtimev2.TaskP = "platypus_inspect_v2_triggers"
 	// PrivateV2StdoutKey stores *StdoutRecorder in Arbiter v2 ExecOptions.PrivateV2.
-	PrivateV2StdoutKey runtimev2.TaskP = "platypus_mcp_v2_stdout"
+	PrivateV2StdoutKey runtimev2.TaskP = "platypus_inspect_v2_stdout"
 
 	maxCapturedStdoutLines = 64
 	maxCapturedStdoutBytes = 16 << 10
 	maxCapturedTriggers    = 64
 )
 
-// BuiltinDoc describes a Platypus builtin function for AI discovery and documentation.
+// BuiltinDoc describes a Platypus builtin function for CLI, Playground, and tool discovery.
 type BuiltinDoc struct {
 	Name        string `json:"name"`
 	Profile     string `json:"profile"`
@@ -50,16 +50,16 @@ type BuiltinDoc struct {
 	Category    string `json:"category,omitempty"`
 }
 
-// ServerOptions configures an MCP Server and its underlying sandboxed Engine.
+// EngineOptions configures a sandboxed inspection Engine.
 // Downstream hosts (such as GuanceCloud/pipeline-go) can inject full Pipeline/Arbiter
-// registries and BuiltinDocs without modifying pkg/mcp.
-type ServerOptions struct {
+// registries and BuiltinDocs without modifying pkg/inspect.
+type EngineOptions struct {
 	// Registry overrides the VM registry for all profiles when RegistryForProfile is nil.
 	Registry *vm.FunctionRegistry
 	// RegistryForProfile resolves a VM FunctionRegistry for a given EvalProfile.
 	// When nil and Registry is nil, DefaultRegistryForProfile is used.
 	RegistryForProfile func(vm.EvalProfile) *vm.FunctionRegistry
-	// BuiltinDocs provides documentation metadata for platypus_list_builtins.
+	// BuiltinDocs provides documentation metadata for Engine.ListBuiltins.
 	// When nil, DefaultBuiltinDocs() is used.
 	BuiltinDocs []BuiltinDoc
 	// LegacyV1Call / LegacyV1Check optionally override Pipeline v1 legacy oracle maps.
@@ -73,12 +73,6 @@ type ServerOptions struct {
 	MaxStringBytes int
 	// DefaultMaxSteps bounds ExecutionTrace steps (<=0 defaults to DefaultMaxSteps).
 	DefaultMaxSteps int
-	// MaxLineBytes bounds incoming JSON-RPC line length (<=0 defaults to DefaultMaxLineBytes).
-	MaxLineBytes int
-	// ServerName advertised in MCP initialize response.
-	ServerName string
-	// ServerVersion advertised in MCP initialize response.
-	ServerVersion string
 }
 
 // StdoutRecorder captures bounded sandboxed printf output without touching os.Stdout.
@@ -378,7 +372,7 @@ func defaultArbiterV2FnList() []*runtimev2.Fn {
 			if raw, ok := ctx.PValue(PrivateV2InputKey); ok {
 				if m, okM := raw.(map[string]any); okM {
 					if v, exists := m[key]; exists {
-						nv, dt := ast.DectDataType(SanitizeJSONValue(v))
+						nv, dt := ast.DectDataType(SanitizeValue(v))
 						ctx.Regs.ReturnAppend(runtimev2.V{V: nv, T: dt})
 						return nil
 					}
@@ -407,7 +401,7 @@ func defaultArbiterV2FnList() []*runtimev2.Fn {
 			}
 			if raw, ok := ctx.PValue(PrivateV2OutputKey); ok {
 				if outMap, okM := raw.(map[string]any); okM {
-					outMap[key] = SanitizeJSONValue(val)
+					outMap[key] = SanitizeValue(val)
 				}
 			}
 			return nil
@@ -445,7 +439,7 @@ func defaultArbiterV2FnList() []*runtimev2.Fn {
 				return err
 			}
 			entry := map[string]any{
-				"result":         SanitizeJSONValue(result),
+				"result":         SanitizeValue(result),
 				"status":         status,
 				"dimension_tags": SanitizeJSONMap(dimTags),
 				"related_data":   SanitizeJSONMap(relData),
@@ -654,7 +648,7 @@ func defaultArbiterV2FnList() []*runtimev2.Fn {
 			if err != nil {
 				return err
 			}
-			raw, mErr := json.Marshal(SanitizeJSONValue(v))
+			raw, mErr := json.Marshal(SanitizeValue(v))
 			if mErr != nil {
 				return runtimev2.NewRunError(ctx, mErr.Error(), expr.NamePos)
 			}
@@ -745,7 +739,7 @@ func normalizeDecodedNumber(v any) any {
 }
 
 // DefaultBuiltinDocs returns curated metadata for standalone Pipeline v1 and
-// Arbiter v2 builtins. Downstream hosts may supply their own slice via ServerOptions.
+// Arbiter v2 builtins. Downstream hosts may supply their own slice via EngineOptions.
 func DefaultBuiltinDocs() []BuiltinDoc {
 	docs := []BuiltinDoc{
 		{Name: "add_key", Profile: "pipeline", Signature: "add_key(key, value?)", Description: "Add or update a field on the output point.", Effects: "read_point|write_point", Category: "point"},

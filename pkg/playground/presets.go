@@ -5,7 +5,7 @@
 
 package playground
 
-import "github.com/GuanceCloud/platypus/pkg/mcp"
+import "github.com/GuanceCloud/platypus/pkg/inspect"
 
 // Preset defines a curated, self-contained runnable example in the Web Playground.
 type Preset struct {
@@ -231,7 +231,7 @@ res = missing_key ?? "fallback"
 
 	out := make([]Preset, len(raw))
 	for i, p := range raw {
-		p.Input = mcp.DeepCopyMap(p.Input)
+		p.Input = inspect.DeepCopyMap(p.Input)
 		out[i] = p
 	}
 	return out

@@ -12,10 +12,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
-	"github.com/GuanceCloud/platypus/pkg/inimpl/guancecloud/funcs"
+	"github.com/GuanceCloud/platypus/pkg/inspect"
 	"github.com/GuanceCloud/platypus/pkg/parser"
 	"github.com/GuanceCloud/platypus/pkg/vm"
 	"github.com/GuanceCloud/platypus/pkg/vm/dap"
@@ -28,25 +27,13 @@ func addVMCommands(root *cobra.Command) {
 	root.AddCommand(newDAPCmd())
 }
 
-func buildCLIRegistry(profile vm.EvalProfile) *vm.FunctionRegistry {
-	b := vm.NewRegistryBuilder()
-	if profile == vm.ProfilePipelineV1 {
-		names := make([]string, 0, len(funcs.FuncsMap))
-		for name := range funcs.FuncsMap {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			callFn := funcs.FuncsMap[name]
-			checkFn := funcs.FuncsCheckMap[name]
-			spec := vm.NewLegacyV1FunctionSpec(name, checkFn, callFn, vm.EffectReadPoint|vm.EffectWritePoint)
-			b.MustRegister(&spec)
-		}
-		return b.Build()
+func writeCLIJSON(w io.Writer, v any, pretty bool) error {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	if pretty {
+		enc.SetIndent("", "  ")
 	}
-
-	b.MustRegister(vm.PureLenBuiltinSpec())
-	return b.Build()
+	return enc.Encode(v)
 }
 
 func loadAndCompileCLIProgram(
@@ -66,7 +53,7 @@ func loadAndCompileCLIProgram(
 	}
 	compileOpts := vm.CompileOptions{
 		Profile:     profile,
-		Registry:    buildCLIRegistry(profile),
+		Registry:    inspect.DefaultRegistryForProfile(profile),
 		LanguageABI: abi,
 		Debug:       debugHooks,
 	}
@@ -173,7 +160,7 @@ func newDisasmCmd() *cobra.Command {
 				}
 				_, ssaText, compErr := vm.CompileSSA(filepath.Base(cleanPath), string(data), vm.CompileOptions{
 					Profile:     prof,
-					Registry:    buildCLIRegistry(prof),
+					Registry:    inspect.DefaultRegistryForProfile(prof),
 					LanguageABI: abi,
 					Debug:       debugMode,
 				})
@@ -261,12 +248,7 @@ func newTraceCmd() *cobra.Command {
 			defer vm.Release(v)
 			trace, execErr := v.ExecuteTrace(prog, execOpts, traceOpts)
 
-			enc := json.NewEncoder(cmd.OutOrStdout())
-			enc.SetEscapeHTML(false)
-			if pretty {
-				enc.SetIndent("", "  ")
-			}
-			if encErr := enc.Encode(trace); encErr != nil {
+			if encErr := writeCLIJSON(cmd.OutOrStdout(), trace, pretty); encErr != nil {
 				return encErr
 			}
 			return execErr
@@ -309,7 +291,7 @@ func newDAPCmd() *cobra.Command {
 				abi = parser.LanguageABILegacy
 			}
 			srv := dap.NewServer(cmd.InOrStdin(), cmd.OutOrStdout(), dap.ServerConfig{
-				RegistryForProfile: buildCLIRegistry,
+				RegistryForProfile: inspect.DefaultRegistryForProfile,
 				DefaultProfile:     prof,
 				LanguageABI:        abi,
 			})
