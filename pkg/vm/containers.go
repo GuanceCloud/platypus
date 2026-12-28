@@ -951,13 +951,20 @@ func (s *ObjectStore) reboxHostElemReuse(existing Value, raw any) Value {
 	return s.boxHostElem(raw)
 }
 
-func (s *ObjectStore) needsHostLink(val Value) bool {
+func (s *ObjectStore) needsHostWrite(val Value, curHost any) bool {
 	if val.Kind == KindMap {
 		if val.Ref == 0 || int(val.Ref) > len(s.mapSlots) {
 			return false
 		}
 		slot := &s.mapSlots[val.Ref-1]
-		return slot.kind != mapKindHost && slot.host == nil
+		if slot.kind != mapKindHost && slot.host == nil {
+			return true
+		}
+		curMap, ok := curHost.(map[string]any)
+		if !ok || slot.host == nil {
+			return true
+		}
+		return reflect.ValueOf(slot.host).Pointer() != reflect.ValueOf(curMap).Pointer()
 	}
 	if val.Kind == KindList {
 		if val.Flags&ValueFlagConstList != 0 {
@@ -967,7 +974,17 @@ func (s *ObjectStore) needsHostLink(val Value) bool {
 			return false
 		}
 		slot := &s.listSlots[val.Ref-1]
-		return slot.flags&(listFlagHost|listFlagHostSync) == 0
+		if slot.flags&(listFlagHost|listFlagHostSync) == 0 || slot.host == nil {
+			return true
+		}
+		curList, ok := curHost.([]any)
+		if !ok {
+			return true
+		}
+		if len(slot.host) == 0 && cap(slot.host) == 0 && len(curList) == 0 && cap(curList) == 0 {
+			return false
+		}
+		return !sameSliceHeader(slot.host, curList)
 	}
 	return false
 }
@@ -1539,7 +1556,7 @@ func (s *ObjectStore) linkUnlinkedMapHostChildren(idx uint32) error {
 	if slot.kind == mapKindFlat {
 		entries := slot.entries
 		for i := range entries {
-			if !s.needsHostLink(entries[i].val) {
+			if !s.needsHostWrite(entries[i].val, host[entries[i].key]) {
 				continue
 			}
 			goVal, err := s.toAnyForHostWrite(entries[i].val, 0, nil)
@@ -1551,7 +1568,7 @@ func (s *ObjectStore) linkUnlinkedMapHostChildren(idx uint32) error {
 		return nil
 	}
 	for k, elem := range s.Maps[idx] {
-		if !s.needsHostLink(elem) {
+		if !s.needsHostWrite(elem, host[k]) {
 			continue
 		}
 		goVal, err := s.toAnyForHostWrite(elem, 0, nil)
@@ -1658,7 +1675,7 @@ func (s *ObjectStore) linkUnlinkedListHostChildren(idx uint32) error {
 		limit = len(host)
 	}
 	for i := 0; i < limit; i++ {
-		if !s.needsHostLink(vmList[i]) {
+		if !s.needsHostWrite(vmList[i], host[i]) {
 			continue
 		}
 		goVal, err := s.toAnyForHostWrite(vmList[i], 0, nil)

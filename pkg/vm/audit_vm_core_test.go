@@ -1946,4 +1946,229 @@ y = leg_reassign(grow(alias))
 		assert.Equal(t, []any{int64(999)}, hl)
 		assert.Equal(t, map[string]any{"k": int64(888), "added": int64(777)}, hm)
 	})
+
+	t.Run("D6_reusing_bridge_sync_state_after_failed_to_any_tracked_evicts_stale_cache", func(t *testing.T) {
+		var store ObjectStore
+
+		// Pre-existing container synced cleanly in an earlier call on the same sync state.
+		existingList := ListRefValue(store.PutList([]Value{IntValue(10)}))
+
+		// Materialized host-synced list & map whose VM slots diverge from host.
+		hl := []any{int64(1)}
+		hlVal := store.BoxHostList(hl)
+		vmL, ok := store.GetList(hlVal.Ref)
+		require.True(t, ok)
+		vmL[0] = IntValue(999)
+
+		hm := map[string]any{"k": int64(2), "keep": int64(3)}
+		hmVal := store.BoxHostMap(hm)
+		vmM, ok := store.GetMap(hmVal.Ref)
+		require.True(t, ok)
+		vmM["k"] = IntValue(888)
+		delete(vmM, "keep")
+		vmM["added"] = IntValue(777)
+
+		var ss bridgeSyncState
+		prevGo, _, err := ss.toAnyTracked(&store, existingList, 0)
+		require.NoError(t, err)
+		prevPtr := reflect.ValueOf(prevGo.([]any)).Pointer()
+
+		// Failed call referencing both the pre-existing entry and newly traversed host containers.
+		badParent := ListRefValue(store.PutList([]Value{existingList, hlVal, hmVal, ListRefValue(9999)}))
+		_, _, err = ss.toAnyTracked(&store, badParent, 0)
+		require.ErrorIs(t, err, ErrInvalidContainerRef)
+		assert.Equal(t, []any{int64(1)}, hl, "failed call must not mutate host list")
+		assert.Equal(t, map[string]any{"k": int64(2), "keep": int64(3)}, hm, "failed call must not mutate host map")
+
+		// Reusing the SAME bridgeSyncState must keep pre-existing identity while
+		// re-staging and committing the evicted host-synced containers.
+		okParent := ListRefValue(store.PutList([]Value{existingList, hlVal, hmVal}))
+		resAny, _, err := ss.toAnyTracked(&store, okParent, 0)
+		require.NoError(t, err)
+		resSlice := resAny.([]any)
+		assert.Equal(t, prevPtr, reflect.ValueOf(resSlice[0].([]any)).Pointer(), "pre-existing entry must remain tracked")
+		assert.Equal(t, []any{int64(999)}, hl, "evicted host list must be re-staged and committed on retry")
+		assert.Equal(t, map[string]any{"k": int64(888), "added": int64(777)}, hm, "evicted host map must be re-staged and committed on retry")
+	})
+
+	t.Run("D2_shared_unlinked_vm_child_aliases_all_stay_host_linked", func(t *testing.T) {
+		touchMapSpec := &FunctionSpec{
+			Name:    "touch_getmap",
+			MinArgs: 1,
+			MaxArgs: 1,
+			Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+				m, ok := v.Objects.GetMap(args[0].Ref)
+				if !ok {
+					return 0, errors.New("not a map")
+				}
+				dst[0].SetInt(int64(len(m)))
+				return 1, nil
+			},
+		}
+		touchListSpec := &FunctionSpec{
+			Name:    "touch_getlist",
+			MinArgs: 1,
+			MaxArgs: 1,
+			Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+				sl, ok := v.Objects.GetList(args[0].Ref)
+				if !ok {
+					return 0, errors.New("not a list")
+				}
+				dst[0].SetInt(int64(len(sl)))
+				return 1, nil
+			},
+		}
+		legAttachBothMap := NewLegacyV1FunctionSpec("leg_attach_map_both", nil, func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
+			mVal, _, err := runtime.RunStmt(ctx, expr.Param[0])
+			if err != nil {
+				return err
+			}
+			childVal, _, err := runtime.RunStmt(ctx, expr.Param[1])
+			if err != nil {
+				return err
+			}
+			m := mVal.(map[string]any)
+			m["v"] = childVal
+			m["w"] = childVal
+			return nil
+		}, EffectPure)
+		legAttachBothList := NewLegacyV1FunctionSpec("leg_attach_list_both", nil, func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
+			lVal, _, err := runtime.RunStmt(ctx, expr.Param[0])
+			if err != nil {
+				return err
+			}
+			childVal, _, err := runtime.RunStmt(ctx, expr.Param[1])
+			if err != nil {
+				return err
+			}
+			sl := lVal.([]any)
+			sl[0] = childVal
+			sl[1] = childVal
+			return nil
+		}, EffectPure)
+
+		reg := NewRegistryBuilder().
+			MustRegister(touchMapSpec).
+			MustRegister(touchListSpec).
+			MustRegister(&legAttachBothMap).
+			MustRegister(&legAttachBothList).
+			Build()
+
+		prog, err := CompileSource("d2_shared_aliases.p", `
+lm = hm
+ll = hl
+n1 = touch_getmap(lm)
+n2 = touch_getlist(ll)
+vl = [10]
+vm = {"x": 20}
+leg_attach_map_both(lm, vl)
+leg_attach_list_both(ll, vm)
+vl[0] = 555
+vm["x"] = 666
+`, CompileOptions{Profile: ProfilePipelineV1, Registry: reg})
+		require.NoError(t, err)
+
+		for trial := 0; trial < 30; trial++ {
+			hm := map[string]any{"seed": int64(1)}
+			hl := []any{int64(0), int64(0)}
+			v := Acquire()
+			err := v.Execute(prog, ExecOptions{
+				Input: &hostMapInput{data: map[string]any{"hm": hm, "hl": hl}},
+			})
+			Release(v)
+			require.NoError(t, err, "trial %d", trial)
+			require.Equal(t, int64(555), hm["v"].([]any)[0], "trial %d: hm[v] not updated", trial)
+			require.Equal(t, int64(555), hm["w"].([]any)[0], "trial %d: hm[w] alias lost link", trial)
+			require.Equal(t, int64(666), hl[0].(map[string]any)["x"], "trial %d: hl[0] not updated", trial)
+			require.Equal(t, int64(666), hl[1].(map[string]any)["x"], "trial %d: hl[1] alias lost link", trial)
+		}
+	})
+
+	t.Run("D3_multibuf_mixed_set_call_result_and_write_call_results", func(t *testing.T) {
+		legSumAllV2 := NewLegacyV2FunctionSpec("leg_sum_rets", nil, func(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
+			if err := runtimev2.RunExpr(ctx, expr.Param[0]); err != nil {
+				return err
+			}
+			var total int64
+			for _, rv := range ctx.Regs.Val {
+				if n, ok := rv.V.(int64); ok {
+					total += n
+				}
+			}
+			cnt := int64(len(ctx.Regs.Val))
+			ctx.Regs.Reset()
+			ctx.Regs.ReturnAppend(runtimev2.V{V: cnt, T: ast.Int}, runtimev2.V{V: total, T: ast.Int})
+			return nil
+		}, EffectPure)
+
+		reg := NewRegistryBuilder().
+			MustRegister(&legSumAllV2).
+			MustRegister(&FunctionSpec{
+				Name:    "set_then_write",
+				MinArgs: 0,
+				MaxArgs: 0,
+				Invoke: func(v *VM, site *CallSite, _ []Value, _ []Value) (int, error) {
+					v.SetCallResult(site, 1, IntValue(99))
+					v.WriteCallResults(site, []Value{IntValue(42)})
+					return 2, nil
+				},
+			}).
+			MustRegister(&FunctionSpec{
+				Name:    "write_then_set",
+				MinArgs: 0,
+				MaxArgs: 0,
+				Invoke: func(v *VM, site *CallSite, _ []Value, _ []Value) (int, error) {
+					v.WriteCallResults(site, []Value{IntValue(42)})
+					v.SetCallResult(site, 1, IntValue(99))
+					return 2, nil
+				},
+			}).
+			MustRegister(&FunctionSpec{
+				Name:    "write_grow_and_set",
+				MinArgs: 0,
+				MaxArgs: 0,
+				Invoke: func(v *VM, site *CallSite, _ []Value, _ []Value) (int, error) {
+					v.SetCallResult(site, 20, IntValue(21))
+					vals := make([]Value, 20)
+					for i := range vals {
+						vals[i] = IntValue(int64(i + 1))
+					}
+					v.WriteCallResults(site, vals)
+					return 21, nil
+				},
+			}).
+			Build()
+
+		prog, err := CompileSource("d3_mixed_set_write.p", `
+a, b, c = set_then_write(), 7
+d, e, f = write_then_set(), 8
+c1, s1 = leg_sum_rets(set_then_write())
+c2, s2 = leg_sum_rets(write_then_set())
+c3, s3 = leg_sum_rets(write_grow_and_set())
+`, CompileOptions{Profile: ProfileArbiterV2, Registry: reg})
+		require.NoError(t, err)
+
+		v := Acquire()
+		defer Release(v)
+		require.NoError(t, v.Execute(prog, ExecOptions{}))
+
+		for name, want := range map[string]int64{
+			"a":  42,
+			"b":  99,
+			"c":  7,
+			"d":  42,
+			"e":  99,
+			"f":  8,
+			"c1": 2,
+			"s1": 141,
+			"c2": 2,
+			"s2": 141,
+			"c3": 21,
+			"s3": 231,
+		} {
+			got, ok := v.LocalValue(name)
+			require.True(t, ok, "missing local %s", name)
+			assert.Equal(t, want, got.Int(), "local %s mismatch", name)
+		}
+	})
 }

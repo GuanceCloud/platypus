@@ -208,7 +208,6 @@ type VM struct {
 	activeBuiltinSite      *CallSite
 	activeBuiltinDst       []Value
 	activeBuiltinWroteMask uint64 // bit i marks direct slot i written via SetCallResult/WriteCallResults (i < 64)
-	activeBuiltinWroteAll  bool   // true when MultiBufRetCount wrote to v.multiBuf via SetCallResult/WriteCallResults
 	activeBuiltinWroteHi   map[int]struct{}
 
 	Objects ObjectStore
@@ -671,31 +670,47 @@ func mergeUnwrittenBuiltinDst(target, orig []Value, n int, wroteMask uint64, wro
 	}
 }
 
+func (v *VM) ensureActiveBuiltinDst(needed int) {
+	if needed <= len(v.activeBuiltinDst) {
+		return
+	}
+	newCap := len(v.activeBuiltinDst) * 2
+	if newCap < needed {
+		newCap = needed
+	}
+	next := make([]Value, newCap)
+	copy(next, v.activeBuiltinDst)
+	v.activeBuiltinDst = next
+}
+
+func (v *VM) markActiveBuiltinRange(limit int) {
+	if limit <= 0 {
+		return
+	}
+	if limit >= 64 {
+		v.activeBuiltinWroteMask = ^uint64(0)
+		for i := 64; i < limit; i++ {
+			v.markActiveBuiltinSlot(i)
+		}
+		return
+	}
+	v.activeBuiltinWroteMask |= (uint64(1) << uint(limit)) - 1
+}
+
 // SetCallResult writes val into result slot idx for a RawBuiltinFunc call site.
 func (v *VM) SetCallResult(site *CallSite, idx int, val Value) bool {
 	if site == nil || idx < 0 || len(v.frames) == 0 {
 		return false
 	}
 	if site.RetCount == MultiBufRetCount {
-		if site == v.activeBuiltinSite && !v.activeBuiltinWroteAll {
-			if idx >= len(v.activeBuiltinDst) {
-				newCap := len(v.activeBuiltinDst) * 2
-				if newCap <= idx {
-					newCap = idx + 1
-				}
-				next := make([]Value, newCap)
-				copy(next, v.activeBuiltinDst)
-				v.activeBuiltinDst = next
-			}
+		if site == v.activeBuiltinSite {
+			v.ensureActiveBuiltinDst(idx + 1)
 			v.activeBuiltinDst[idx] = val
 			v.markActiveBuiltinSlot(idx)
 			return true
 		}
 		v.multiBuf = append(v.multiBuf, val)
 		v.hasColdState = true
-		if site == v.activeBuiltinSite {
-			v.activeBuiltinWroteAll = true
-		}
 		return true
 	}
 	if site.RetBase == NoReg || idx >= int(site.RetCount) {
@@ -721,11 +736,14 @@ func (v *VM) WriteCallResults(site *CallSite, vals []Value) int {
 		return 0
 	}
 	if site.RetCount == MultiBufRetCount {
+		if site == v.activeBuiltinSite {
+			v.ensureActiveBuiltinDst(len(vals))
+			copy(v.activeBuiltinDst[:len(vals)], vals)
+			v.markActiveBuiltinRange(len(vals))
+			return len(vals)
+		}
 		v.multiBuf = append(v.multiBuf, vals...)
 		v.hasColdState = true
-		if site == v.activeBuiltinSite {
-			v.activeBuiltinWroteAll = true
-		}
 		return len(vals)
 	}
 	if site.RetBase == NoReg || site.RetCount == 0 {
@@ -746,14 +764,7 @@ func (v *VM) WriteCallResults(site *CallSite, vals []Value) int {
 	}
 	copy(v.regs[base:base+limit], vals[:limit])
 	if site == v.activeBuiltinSite && limit > 0 {
-		if limit >= 64 {
-			v.activeBuiltinWroteMask = ^uint64(0)
-			for i := 64; i < limit; i++ {
-				v.markActiveBuiltinSlot(i)
-			}
-		} else {
-			v.activeBuiltinWroteMask |= (uint64(1) << uint(limit)) - 1
-		}
+		v.markActiveBuiltinRange(limit)
 	}
 	return limit
 }
@@ -1095,7 +1106,6 @@ func (v *VM) Reset() {
 	v.activeBuiltinSite = nil
 	v.activeBuiltinDst = nil
 	v.activeBuiltinWroteMask = 0
-	v.activeBuiltinWroteAll = false
 	v.activeBuiltinWroteHi = nil
 	v.dirty = false
 }
@@ -1453,11 +1463,12 @@ func (v *VM) runLoopRecover(minDepth int) (runErr error) {
 	prevBuiltinSite := v.activeBuiltinSite
 	prevBuiltinDst := v.activeBuiltinDst
 	prevBuiltinWroteMask := v.activeBuiltinWroteMask
-	prevBuiltinWroteAll := v.activeBuiltinWroteAll
 	prevBuiltinWroteHi := v.activeBuiltinWroteHi
 	prevActiveBridge := v.Objects.activeBridge
 	v.inHostCall = false
 	v.hostCallPC = 0
+	v.activeBuiltinSite = nil
+	v.activeBuiltinDst = nil
 	defer func() {
 		wasInHostCall := v.inHostCall
 		panicPC := v.hostCallPC
@@ -1467,7 +1478,6 @@ func (v *VM) runLoopRecover(minDepth int) (runErr error) {
 		v.activeBuiltinSite = prevBuiltinSite
 		v.activeBuiltinDst = prevBuiltinDst
 		v.activeBuiltinWroteMask = prevBuiltinWroteMask
-		v.activeBuiltinWroteAll = prevBuiltinWroteAll
 		v.activeBuiltinWroteHi = prevBuiltinWroteHi
 		v.Objects.activeBridge = prevActiveBridge
 		if r := recover(); r != nil {
@@ -2620,7 +2630,6 @@ reloadFrame:
 			prevSite := v.activeBuiltinSite
 			prevDst := v.activeBuiltinDst
 			prevWroteMask := v.activeBuiltinWroteMask
-			prevWroteAll := v.activeBuiltinWroteAll
 			prevWroteHi := v.activeBuiltinWroteHi
 			trackBuiltinAPI := isMultiBuf || len(dst) > 0
 			if trackBuiltinAPI {
@@ -2629,7 +2638,6 @@ reloadFrame:
 					v.activeBuiltinDst = dst
 				}
 				v.activeBuiltinWroteMask = 0
-				v.activeBuiltinWroteAll = false
 				v.activeBuiltinWroteHi = nil
 			}
 			v.inHostCall = true
@@ -2637,12 +2645,10 @@ reloadFrame:
 			nRet, err := spec.Invoke(v, site, args, dst)
 			v.inHostCall = false
 			var wroteMask uint64
-			var wroteAll bool
 			var wroteHi map[int]struct{}
 			finalDst := dst
 			if trackBuiltinAPI {
 				wroteMask = v.activeBuiltinWroteMask
-				wroteAll = v.activeBuiltinWroteAll
 				wroteHi = v.activeBuiltinWroteHi
 				if isMultiBuf {
 					finalDst = v.activeBuiltinDst
@@ -2650,7 +2656,6 @@ reloadFrame:
 				v.activeBuiltinSite = prevSite
 				v.activeBuiltinDst = prevDst
 				v.activeBuiltinWroteMask = prevWroteMask
-				v.activeBuiltinWroteAll = prevWroteAll
 				v.activeBuiltinWroteHi = prevWroteHi
 			}
 			regs = v.regs
@@ -2688,17 +2693,15 @@ reloadFrame:
 					v.releaseMultiScratch(useScratch)
 					return err
 				}
-				if !wroteAll {
-					if nRet > 0 {
-						copyN := nRet
-						if copyN > len(finalDst) {
-							copyN = len(finalDst)
-						}
-						mergeUnwrittenBuiltinDst(finalDst, dst, copyN, wroteMask, wroteHi)
-						v.multiBuf = append(v.multiBuf, finalDst[:copyN]...)
-					} else {
-						v.multiBuf = append(v.multiBuf, NilValue())
+				if nRet > 0 {
+					copyN := nRet
+					if copyN > len(finalDst) {
+						copyN = len(finalDst)
 					}
+					mergeUnwrittenBuiltinDst(finalDst, dst, copyN, wroteMask, wroteHi)
+					v.multiBuf = append(v.multiBuf, finalDst[:copyN]...)
+				} else {
+					v.multiBuf = append(v.multiBuf, NilValue())
 				}
 				v.releaseMultiScratch(useScratch)
 			} else if err := v.checkCallRetCount(prog.Profile, site, nRet, curPC); err != nil {
