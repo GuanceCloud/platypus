@@ -759,10 +759,14 @@ func TestAuditProgramKeyIndexO1AndConcurrentLinkBundle(t *testing.T) {
 func TestAuditOptimizeMemoryBudgetCapAndInlinedCallDepth(t *testing.T) {
 	t.Run("liveness_and_domCache_skip_massive_functions_within_2MiB", func(t *testing.T) {
 		const nInst = 12000
-		const maxRegs = 12000 // unconstrained liveness would need ~72 MiB (> 2 MiB)
+		const maxRegs = 12000 // multi-block liveness exceeding 2 MiB budget must skip
 		code := make([]Inst, nInst)
 		for i := 0; i < nInst-1; i++ {
-			code[i] = EncodeABx(OpLoadIntImm, uint16(i%maxRegs), uint32(i), 0)
+			if i%2 == 1 {
+				code[i] = EncodeABC(OpJumpIfFalse, uint16(i%maxRegs), 0, uint16(i+1), 0)
+			} else {
+				code[i] = EncodeABx(OpLoadIntImm, uint16(i%maxRegs), uint32(i), 0)
+			}
 		}
 		code[nInst-1] = EncodeABC(OpHalt, 0, 0, 0, 0)
 		prog := &Program{
@@ -777,8 +781,9 @@ func TestAuditOptimizeMemoryBudgetCapAndInlinedCallDepth(t *testing.T) {
 			}},
 		}
 
-		liveOut, ok := computeFuncLiveness(prog, 0)
-		assert.False(t, ok, "massive function exceeding 2 MiB budget must skip computeFuncLiveness")
+		targets := computeJumpTargets(prog)
+		_, liveOut, _, ok := computeFuncBlockLiveness(prog, 0, targets)
+		assert.False(t, ok, "massive multi-block function exceeding 2 MiB budget must skip computeFuncBlockLiveness")
 		assert.Nil(t, liveOut)
 
 		// Even with allowGlobalDom=true, domCache stays capped at <= 2 MiB and completes quickly.
