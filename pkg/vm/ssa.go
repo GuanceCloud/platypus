@@ -305,7 +305,20 @@ func buildSSAFunc(prog *Program, fnIdx int) *SSAFunc {
 	for pc := fnStart; pc < fnEnd; pc++ {
 		raw := prog.Code[pc]
 		switch raw.Op() {
-		case OpCallBuiltin, OpCallRawBuiltin:
+		case OpCallBuiltin:
+			if builtinSkipsLocalClobber(prog, OpCallBuiltin, raw.B()) {
+				retEst := 2
+				if int(raw.C()) < len(prog.CallSites) {
+					rc := prog.CallSites[raw.C()].RetCount
+					if rc != MultiBufRetCount && int(rc) > retEst {
+						retEst = int(rc)
+					}
+				}
+				estValues += retEst
+			} else {
+				estValues += activeLocalsCap + 2
+			}
+		case OpCallRawBuiltin:
 			estValues += activeLocalsCap + 2
 		case OpCallFn:
 			estValues += numRegs + 2
@@ -1257,13 +1270,19 @@ func (f *SSAFunc) renameBuiltinBarrier(b int32, inst *SSAInst, topVal func(uint1
 		inst.ImplicitUses = append(inst.ImplicitUses, topVal(slot))
 	}
 
-	retSlots := make(map[uint16]struct{})
+	skipClob := builtinSkipsLocalClobber(f.Prog, inst.Op, inst.ImmB)
+	var retSlots map[uint16]struct{}
 	if int(inst.ImmC) < len(f.Prog.CallSites) {
 		site := &f.Prog.CallSites[inst.ImmC]
 		if site.RetBase != NoReg && site.RetCount != MultiBufRetCount {
+			if !skipClob && site.RetCount > 0 {
+				retSlots = make(map[uint16]struct{}, site.RetCount)
+			}
 			for i := 0; i < int(site.RetCount); i++ {
 				r := site.RetBase + uint16(i)
-				retSlots[r] = struct{}{}
+				if retSlots != nil {
+					retSlots[r] = struct{}{}
+				}
 				id := f.newValue(ssaValInst, b, r, ssaTypeAny, f.isPinnedSlot(r))
 				if int(r) < len(stacks) {
 					stacks[r] = append(stacks[r], id)
@@ -1275,6 +1294,10 @@ func (f *SSAFunc) renameBuiltinBarrier(b int32, inst *SSAInst, topVal func(uint1
 				}
 			}
 		}
+	}
+
+	if skipClob {
+		return
 	}
 
 	// Host builtins may mutate any active named local via v.SetLocal(...).

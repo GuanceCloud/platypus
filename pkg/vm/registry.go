@@ -67,15 +67,41 @@ type FunctionSpec struct {
 	MinArgs   uint8
 	MaxArgs   uint8 // 0xff = variadic
 	Effects   EffectFlags
-	ArgModes  []ArgEvalMode
-	Check     func(ctx *CompileContext, expr *ast.CallExpr) (constData any, err error)
-	Invoke    BuiltinFunc
-	RawInvoke RawBuiltinFunc
+	// NoLocalMutation declares that Invoke never mutates VM lexical locals via
+	// VM.SetLocal (directly or transitively). Defaults to false so unknown,
+	// custom, raw, and legacy builtins conservatively preserve SSA local-clobber
+	// barriers. Honored only for OpCallBuiltin when Invoke != nil, RawInvoke == nil,
+	// and no legacy bridge fields are set.
+	NoLocalMutation bool
+	ArgModes        []ArgEvalMode
+	Check           func(ctx *CompileContext, expr *ast.CallExpr) (constData any, err error)
+	Invoke          BuiltinFunc
+	RawInvoke       RawBuiltinFunc
 
 	legacyKind    uint8
 	legacyV1Call  runtime.FuncCall
 	legacyV2Call  runtimev2.FnCall
 	legacyV2Check runtimev2.FnCall
+}
+
+// skipsLocalClobber reports whether a direct OpCallBuiltin to f is guaranteed
+// not to mutate VM lexical locals via VM.SetLocal.
+func (f *FunctionSpec) skipsLocalClobber() bool {
+	return f != nil &&
+		f.NoLocalMutation &&
+		f.Invoke != nil &&
+		f.RawInvoke == nil &&
+		f.legacyKind == 0 &&
+		f.legacyV1Call == nil &&
+		f.legacyV2Call == nil &&
+		f.legacyV2Check == nil
+}
+
+func builtinSkipsLocalClobber(prog *Program, op OpCode, builtinID uint16) bool {
+	if op != OpCallBuiltin || prog == nil || int(builtinID) >= len(prog.Builtins) {
+		return false
+	}
+	return prog.Builtins[builtinID].skipsLocalClobber()
 }
 
 const VariadicArgs uint8 = 0xff

@@ -1209,7 +1209,7 @@ func instReadsWrites(
 		for i := 0; i < argc; i++ {
 			emitRead(argBase + uint16(i))
 		}
-		markActiveLocals(true, true)
+		markActiveLocals(true, !builtinSkipsLocalClobber(prog, OpCallBuiltin, inst.B()))
 		if int(inst.C()) < len(prog.CallSites) {
 			site := &prog.CallSites[inst.C()]
 			if site.RetBase != NoReg && site.RetCount != MultiBufRetCount {
