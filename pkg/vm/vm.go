@@ -2357,9 +2357,12 @@ reloadFrame:
 		case OpCallBuiltin:
 			argBase := base + uint32(inst.A())
 			argc := uint32(inst.Aux())
+			argEnd := argBase + argc
 			spec := prog.Builtins[inst.B()]
 			site := &prog.CallSites[inst.C()]
-			args := regs[argBase : argBase+argc]
+			// Cap slice capacity so append(args, ...) inside a builtin cannot
+			// spill into adjacent caller registers in v.regs.
+			args := regs[argBase:argEnd:argEnd]
 			v.frames[frameIdx].PC = curPC
 			var dst []Value
 			isMultiBuf := site.RetCount == MultiBufRetCount
@@ -2377,7 +2380,8 @@ reloadFrame:
 				}
 			} else if site.RetBase != NoReg && site.RetCount > 0 {
 				rb := base + uint32(site.RetBase)
-				dst = regs[rb : rb+uint32(site.RetCount)]
+				rbEnd := rb + uint32(site.RetCount)
+				dst = regs[rb:rbEnd:rbEnd]
 			}
 			v.inHostCall = true
 			v.hostCallPC = curPC

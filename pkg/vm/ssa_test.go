@@ -2474,14 +2474,19 @@ in_after = status
 					Invoke: func(_ *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
 						a0, a1 := args[0].Int(), args[1].Int()
 						seen = append(seen, a0, a1)
-						// Write dst BEFORE re-reading args and mutate args in place!
+						// Write dst BEFORE re-reading args to prove dst never aliases args,
+						// then mutate args in place to verify liveOutOp copy protection.
 						if len(dst) > 0 {
 							dst[0].SetInt(-7777)
+						}
+						r0, r1 := args[0].Int(), args[1].Int()
+						if r0 != a0 || r1 != a1 {
+							return 0, fmt.Errorf("dst write clobbered args: got (%d,%d), want (%d,%d)", r0, r1, a0, a1)
 						}
 						args[0].SetInt(9999)
 						args[1].SetInt(8888)
 						if len(dst) > 0 {
-							dst[0].SetInt(a0 + a1)
+							dst[0].SetInt(r0 + r1)
 						}
 						return 1, nil
 					},
@@ -2559,6 +2564,75 @@ p, q = swap_pair(p, q)
 		assert.Equal(t, int64(22), gotRes["p"])
 		assert.Equal(t, int64(11), gotRes["q"])
 		assert.Equal(t, int64(11), gotRes["old_p"])
+	})
+
+	t.Run("NoLocalMutation_capped_args_and_dst_slices_block_append_spill", func(t *testing.T) {
+		reg := NewRegistryBuilder().
+			MustRegister(&FunctionSpec{
+				Name:            "append_probe",
+				MinArgs:         0,
+				MaxArgs:         0,
+				NoLocalMutation: true,
+				Invoke: func(_ *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+					if cap(args) != len(args) {
+						return 0, fmt.Errorf("args cap %d != len %d", cap(args), len(args))
+					}
+					if cap(dst) != len(dst) {
+						return 0, fmt.Errorf("dst cap %d != len %d", cap(dst), len(dst))
+					}
+					// Attempt to spill into adjacent VM registers via append on both slices.
+					_ = append(args, StringValue("corrupted_arg_spill"), IntValue(-999))
+					if len(dst) > 0 {
+						dst[0].SetInt(7)
+						_ = append(dst, StringValue("corrupted_dst_spill"), IntValue(-888))
+					}
+					return 1, nil
+				},
+			}).
+			Build()
+
+		src := `
+r0 = 10
+r1 = 20
+r2 = 30
+i = 0
+sum = 0
+while i < 4 {
+    r1 = append_probe()
+    sum = sum + r0 + r1 + r2 + i
+    i = i + 1
+}
+`
+		progOpt, err := CompileSource("slice_cap_opt.p", src, CompileOptions{
+			Profile:     ProfileArbiterV2,
+			LanguageABI: parser.LanguageABIWave1,
+			Registry:    reg,
+		})
+		require.NoError(t, err)
+		assertProgramInvariants(t, progOpt)
+
+		progNo, err := CompileSource("slice_cap_noopt.p", src, CompileOptions{
+			Profile:              ProfileArbiterV2,
+			LanguageABI:          parser.LanguageABIWave1,
+			Registry:             reg,
+			DisableOptimizations: true,
+		})
+		require.NoError(t, err)
+
+		vOpt, vNo := Acquire(), Acquire()
+		defer Release(vOpt)
+		defer Release(vNo)
+		require.NoError(t, vOpt.Execute(progOpt, ExecOptions{}))
+		require.NoError(t, vNo.Execute(progNo, ExecOptions{}))
+		for _, name := range []string{"r0", "r1", "r2", "sum"} {
+			gOpt, okOpt := vOpt.LocalValue(name)
+			gNo, okNo := vNo.LocalValue(name)
+			require.Equal(t, okNo, okOpt, name)
+			assert.Equal(t, gNo, gOpt, name)
+		}
+		// 4*(10+7+30) + (0+1+2+3) = 188 + 6 = 194
+		sumV, _ := vOpt.LocalValue("sum")
+		assert.Equal(t, int64(194), sumV.Int())
 	})
 }
 
