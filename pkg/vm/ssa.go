@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/GuanceCloud/platypus/pkg/token"
 )
@@ -19,6 +21,75 @@ const (
 	maxSSAValues int    = 4096 // caps dense interference matrix at <= 2 MiB
 	maxSSABlocks int    = 1024
 )
+
+type ssaStatus uint8
+
+const (
+	ssaOK ssaStatus = iota
+	ssaSkipEmpty
+	ssaSkipBudget
+	ssaSkipUnsupported
+	ssaInternalError
+)
+
+func (s ssaStatus) String() string {
+	switch s {
+	case ssaOK:
+		return "ok"
+	case ssaSkipEmpty:
+		return "empty function"
+	case ssaSkipBudget:
+		return "exceeds SSA budget"
+	case ssaSkipUnsupported:
+		return "unsupported bytecode pattern"
+	case ssaInternalError:
+		return "internal error"
+	default:
+		return "unknown"
+	}
+}
+
+// Internal test hooks so CI/tests catch unexpected SSA invariant failures
+// loudly rather than silently masking them behind unoptimized fallback.
+var (
+	ssaStrictModeFlag int32
+	ssaHookMu         sync.RWMutex
+	ssaInternalHook   func(progName string, fnIdx int, fnName, reason string)
+)
+
+func setSSAStrictMode(enabled bool) {
+	if enabled {
+		atomic.StoreInt32(&ssaStrictModeFlag, 1)
+	} else {
+		atomic.StoreInt32(&ssaStrictModeFlag, 0)
+	}
+}
+
+func setSSAInternalErrorHook(fn func(progName string, fnIdx int, fnName, reason string)) {
+	ssaHookMu.Lock()
+	ssaInternalHook = fn
+	ssaHookMu.Unlock()
+}
+
+func reportSSAInternalError(prog *Program, fnIdx int, reason string) {
+	progName := ""
+	fnName := ""
+	if prog != nil {
+		progName = prog.Name
+		if fnIdx >= 0 && fnIdx < len(prog.Functions) {
+			fnName = prog.Functions[fnIdx].Name
+		}
+	}
+	ssaHookMu.RLock()
+	hook := ssaInternalHook
+	ssaHookMu.RUnlock()
+	if hook != nil {
+		hook(progName, fnIdx, fnName, reason)
+	}
+	if atomic.LoadInt32(&ssaStrictModeFlag) != 0 {
+		panic(fmt.Sprintf("ssa internal error in %s fn #%d (%s): %s", progName, fnIdx, fnName, reason))
+	}
+}
 
 // ssaType is the conservative static type lattice element for an SSA value.
 // Lattice ordering: ssaTypeBot < concrete types < ssaTypeAny.
@@ -286,47 +357,28 @@ func (f *SSAFunc) dominates(a, b int32) bool {
 
 // buildSSAFunc lifts prog.Functions[fnIdx] bytecode into pruned SSA form.
 func buildSSAFunc(prog *Program, fnIdx int) *SSAFunc {
-	fnStart, fnEnd := funcCodeBounds(prog, fnIdx)
+	f, _, _ := buildSSAFuncWithStatus(prog, fnIdx)
+	return f
+}
+
+func buildSSAFuncWithStatus(prog *Program, fnIdx int) (*SSAFunc, ssaStatus, string) {
+	fnStart, fnEnd := funcBodyBounds(prog, fnIdx)
 	if fnStart >= fnEnd {
-		return nil
+		return nil, ssaSkipEmpty, ssaSkipEmpty.String()
 	}
 	proto := &prog.Functions[fnIdx]
 	isTop := fnIdx == 0
+	fnLen := int(fnEnd - fnStart)
 	numRegs := int(proto.MaxRegs)
 	if numRegs < int(proto.NumParams) {
 		numRegs = int(proto.NumParams)
 	}
-	// Ensure numRegs covers any register referenced in bytecode or locals,
-	// and estimate SSA value budget up front to prevent compile-time OOM DoS
-	// on pathological N-local × N-call functions.
-	origNumRegs := numRegs
-	estValues := numRegs + int(fnEnd-fnStart)
-	activeLocalsCap := len(proto.Locals)
+
+	// Pass 1: compute true numRegs across bytecode/locals and build an O(fnLen)
+	// sweep-line of active lexical locals per PC so closed block-locals do not
+	// falsely inflate SSA value budget estimates.
 	for pc := fnStart; pc < fnEnd; pc++ {
-		raw := prog.Code[pc]
-		switch raw.Op() {
-		case OpCallBuiltin:
-			if builtinSkipsLocalClobber(prog, OpCallBuiltin, raw.B()) {
-				retEst := 2
-				if int(raw.C()) < len(prog.CallSites) {
-					rc := prog.CallSites[raw.C()].RetCount
-					if rc != MultiBufRetCount && int(rc) > retEst {
-						retEst = int(rc)
-					}
-				}
-				estValues += retEst
-			} else {
-				estValues += activeLocalsCap + 2
-			}
-		case OpCallRawBuiltin:
-			estValues += activeLocalsCap + 2
-		case OpCallFn:
-			estValues += numRegs + 2
-		}
-		if estValues > maxSSAValues {
-			return nil
-		}
-		instReadsWrites(prog, proto, pc, raw, isTop,
+		instReadsWrites(prog, proto, pc, prog.Code[pc], isTop,
 			func(r uint16) {
 				if int(r)+1 > numRegs {
 					numRegs = int(r) + 1
@@ -347,11 +399,74 @@ func buildSSAFunc(prog *Program, fnIdx int) *SSAFunc {
 	if isTop && len(proto.LocalNames) > numRegs {
 		numRegs = len(proto.LocalNames)
 	}
-	if numRegs > origNumRegs {
-		estValues += numRegs - origNumRegs
+
+	activeDelta := make([]int, fnLen+1)
+	for i := range proto.Locals {
+		d := &proto.Locals[i]
+		if d.EndPC <= fnStart || d.StartPC >= fnEnd || d.StartPC >= d.EndPC {
+			continue
+		}
+		s := 0
+		if d.StartPC > fnStart {
+			s = int(d.StartPC - fnStart)
+		}
+		e := fnLen
+		if d.EndPC < fnEnd {
+			e = int(d.EndPC - fnStart)
+		}
+		activeDelta[s]++
+		activeDelta[e]--
 	}
+
+	// Pass 2: estimate SSA value count using actual active locals at each call site
+	// and actual [argBase, numRegs) clobber span for OpCallFn.
+	estValues := numRegs + fnLen
 	if estValues > maxSSAValues {
-		return nil
+		return nil, ssaSkipBudget, ssaSkipBudget.String()
+	}
+	curActiveLocals := 0
+	for rel := 0; rel < fnLen; rel++ {
+		curActiveLocals += activeDelta[rel]
+		raw := prog.Code[fnStart+uint32(rel)]
+		switch raw.Op() {
+		case OpCallBuiltin:
+			retEst := 1
+			if int(raw.C()) < len(prog.CallSites) {
+				rc := prog.CallSites[raw.C()].RetCount
+				if rc != MultiBufRetCount && int(rc) > retEst {
+					retEst = int(rc)
+				}
+			}
+			if builtinSkipsLocalClobber(prog, OpCallBuiltin, raw.B()) {
+				estValues += retEst
+			} else {
+				estValues += curActiveLocals + retEst
+			}
+		case OpCallRawBuiltin:
+			retEst := 1
+			if int(raw.C()) < len(prog.CallSites) {
+				rc := prog.CallSites[raw.C()].RetCount
+				if rc != MultiBufRetCount && int(rc) > retEst {
+					retEst = int(rc)
+				}
+			}
+			estValues += curActiveLocals + retEst
+		case OpCallFn:
+			wipe := numRegs - int(raw.A())
+			if wipe < 0 {
+				wipe = 0
+			}
+			retEst := 1
+			if !(raw.C() == NoReg && raw.Aux() == MultiBufRetCount) {
+				if rc := int(raw.Aux() & 0x0f); rc > retEst {
+					retEst = rc
+				}
+			}
+			estValues += wipe + retEst
+		}
+		if estValues > maxSSAValues {
+			return nil, ssaSkipBudget, ssaSkipBudget.String()
+		}
 	}
 
 	pinned := make([]bool, numRegs)
@@ -409,23 +524,23 @@ func buildSSAFunc(prog *Program, fnIdx int) *SSAFunc {
 
 	f.buildCFG()
 	if len(f.Blocks) > maxSSABlocks {
-		return nil
+		return nil, ssaSkipBudget, "exceeds SSA block budget"
 	}
 	f.insertIterFallthroughDefs()
 	if len(f.Blocks) > maxSSABlocks {
-		return nil
+		return nil, ssaSkipBudget, "exceeds SSA block budget"
 	}
 	f.pruneUnreachableBlocks()
 	f.computeDominators()
 	f.insertPhis()
 	if f.budgetExceeded {
-		return nil
+		return nil, ssaSkipBudget, ssaSkipBudget.String()
 	}
 	f.renameSSA()
 	if f.budgetExceeded || len(f.Values) > maxSSAValues || len(f.Blocks) > maxSSABlocks {
-		return nil
+		return nil, ssaSkipBudget, ssaSkipBudget.String()
 	}
-	return f
+	return f, ssaOK, ""
 }
 
 func (f *SSAFunc) buildCFG() {
@@ -1523,9 +1638,12 @@ func (p *Program) DisassembleSSA() string {
 		_, _ = fmt.Fprintf(&sb, "  Passes: [%s]\n", strings.Join(p.ssaPasses, ", "))
 	}
 	for fnIdx := range p.Functions {
-		f := buildSSAFunc(p, fnIdx)
+		f, status, reason := buildSSAFuncWithStatus(p, fnIdx)
 		if f == nil {
-			_, _ = fmt.Fprintf(&sb, "ssa fn #%d %q  (skipped: exceeds SSA budget)\n", fnIdx, p.Functions[fnIdx].Name)
+			if reason == "" {
+				reason = status.String()
+			}
+			_, _ = fmt.Fprintf(&sb, "ssa fn #%d %q  (skipped: %s)\n", fnIdx, p.Functions[fnIdx].Name, reason)
 			continue
 		}
 		f.inferTypesReadOnly()

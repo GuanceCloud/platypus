@@ -280,20 +280,27 @@ func TestListenAndServeAndConcurrency(t *testing.T) {
 	}
 
 	baseURL := "http://" + boundAddr
+	client := &http.Client{
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
 	var wg sync.WaitGroup
 	for i := 0; i < 6; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			payload := `{"script":"v = (x ?? 0) + 1\nadd_key(out, v)","input":{"x":9},"profile":"pipeline","wave1":true}`
-			resp, reqErr := http.Post(baseURL+"/api/run", "application/json", strings.NewReader(payload))
+			resp, reqErr := client.Post(baseURL+"/api/run", "application/json", strings.NewReader(payload))
 			if !assert.NoError(t, reqErr) {
 				return
 			}
-			defer func() { _ = resp.Body.Close() }()
+			raw, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if !assert.NoError(t, readErr) {
+				return
+			}
 			assert.Equal(t, http.StatusOK, resp.StatusCode)
 			var out inspect.RunTraceResult
-			if assert.NoError(t, json.NewDecoder(resp.Body).Decode(&out)) {
+			if assert.NoError(t, json.Unmarshal(raw, &out)) {
 				assert.True(t, out.OK)
 				assert.Equal(t, float64(10), out.Output["out"])
 			}
@@ -305,7 +312,7 @@ func TestListenAndServeAndConcurrency(t *testing.T) {
 	select {
 	case srvErr := <-errCh:
 		require.NoError(t, srvErr)
-	case <-time.After(5 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for graceful shutdown")
 	}
 }

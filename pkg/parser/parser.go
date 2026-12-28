@@ -51,8 +51,8 @@ type parser struct {
 	yyParser yyParserImpl
 
 	parseResult ast.Stmts
-	lastClosing plToken.Pos
 	errs        ParseErrors
+	lastErr     string
 
 	inject    ItemType
 	injecting bool
@@ -113,6 +113,8 @@ func (p *parser) recover(errp *error) {
 	} else if e != nil {
 		if x, ok := e.(error); ok {
 			*errp = x
+		} else {
+			*errp = fmt.Errorf("parser panic: %v", e)
 		}
 	}
 }
@@ -194,6 +196,9 @@ func (p *parser) newListLiteralStart(pos plToken.Pos) *ast.Node {
 }
 
 func (p *parser) newListLiteralAppendExpr(initExpr *ast.Node, elem *ast.Node) *ast.Node {
+	if initExpr == nil {
+		return nil
+	}
 	if initExpr.NodeType != ast.TypeListLiteral {
 		p.addParseErrf(p.yyParser.lval.item.PositionRange(),
 			"%s object is not ListLiteral", initExpr.NodeType)
@@ -205,6 +210,9 @@ func (p *parser) newListLiteralAppendExpr(initExpr *ast.Node, elem *ast.Node) *a
 }
 
 func (p *parser) newListLiteralEnd(initExpr *ast.Node, pos plToken.Pos) *ast.Node {
+	if initExpr == nil {
+		return nil
+	}
 	if initExpr.NodeType != ast.TypeListLiteral {
 		p.addParseErrf(p.yyParser.lval.item.PositionRange(),
 			"%s object is not ListLiteral", initExpr.NodeType)
@@ -222,6 +230,9 @@ func (p *parser) newMapLiteralStart(pos plToken.Pos) *ast.Node {
 }
 
 func (p *parser) newMapLiteralAppendExpr(initExpr *ast.Node, keyNode *ast.Node, valueNode *ast.Node) *ast.Node {
+	if initExpr == nil {
+		return nil
+	}
 	if initExpr.NodeType != ast.TypeMapLiteral {
 		p.addParseErrf(p.yyParser.lval.item.PositionRange(),
 			"%s object is not MapLiteral", initExpr.NodeType)
@@ -234,6 +245,9 @@ func (p *parser) newMapLiteralAppendExpr(initExpr *ast.Node, keyNode *ast.Node, 
 }
 
 func (p *parser) newMapLiteralEnd(initExpr *ast.Node, pos plToken.Pos) *ast.Node {
+	if initExpr == nil {
+		return nil
+	}
 	if initExpr.NodeType != ast.TypeMapLiteral {
 		p.addParseErrf(p.yyParser.lval.item.PositionRange(),
 			"%s object is not MapLiteral", initExpr.NodeType)
@@ -295,6 +309,9 @@ func (p *parser) newForStmt(forTk Item, initExpr *ast.Node, condExpr *ast.Node, 
 }
 
 func (p *parser) newForInStmt(inExpr *ast.Node, body *ast.BlockStmt, forTk Item) *ast.Node {
+	if inExpr == nil {
+		return nil
+	}
 	var expr *ast.InExpr
 
 	switch inExpr.NodeType { //nolint:exhaustive
@@ -302,6 +319,10 @@ func (p *parser) newForInStmt(inExpr *ast.Node, body *ast.BlockStmt, forTk Item)
 		expr = inExpr.InExpr()
 	default:
 		p.addParseErrf(p.yyParser.lval.item.PositionRange(), "%s object is not identifier", inExpr.NodeType)
+		return nil
+	}
+
+	if expr.LHS == nil || expr.RHS == nil {
 		return nil
 	}
 
@@ -374,6 +395,9 @@ func (p *parser) newIfElem(ifTk Item, condition *ast.Node, block *ast.BlockStmt)
 }
 
 func (p *parser) newUnaryExpr(op Item, r *ast.Node) *ast.Node {
+	if r == nil {
+		return nil
+	}
 	switch op.Typ {
 	case ADD, SUB:
 		// 负数
@@ -428,6 +452,9 @@ func (p *parser) newConditionalExpr(l, r *ast.Node, op Item) *ast.Node {
 }
 
 func (p *parser) newArithmeticExpr(l, r *ast.Node, op Item) *ast.Node {
+	if l == nil || r == nil {
+		return nil
+	}
 	switch op.Typ {
 	case DIV, MOD: // div 0 or mod 0
 		switch r.NodeType { //nolint:exhaustive
@@ -456,6 +483,9 @@ func (p *parser) newArithmeticExpr(l, r *ast.Node, op Item) *ast.Node {
 }
 
 func (p *parser) newAttrExpr(obj, attr *ast.Node) *ast.Node {
+	if obj == nil || attr == nil {
+		return nil
+	}
 	return ast.WrapAttrExpr(&ast.AttrExpr{
 		Obj:   obj,
 		Attr:  attr,
@@ -498,6 +528,9 @@ func (p *parser) newIndexExpr(obj *ast.Node, lBracket Item, index *ast.Node, rBr
 }
 
 func (p *parser) newCallExpr(fn *ast.Node, args []*ast.Node, lParen, rParen Item) *ast.Node {
+	if fn == nil {
+		return nil
+	}
 	var fname string
 
 	switch fn.NodeType { //nolint:exhaustive
@@ -593,13 +626,15 @@ func (p *parser) Lex(lval *yySymType) int {
 	case EOF:
 		lval.item.Typ = EOF
 		p.InjectItem(0)
-	case RIGHT_PAREN:
-		p.lastClosing = lval.item.Pos + plToken.Pos(len(lval.item.Val))
 	}
 	return int(typ)
 }
 
-func (p *parser) Error(e string) {}
+func (p *parser) Error(e string) {
+	if p.lastErr == "" && e != "" {
+		p.lastErr = e
+	}
+}
 
 func newParser(input string) *parser {
 	p, ok := parserPool.Get().(*parser)
@@ -630,7 +665,13 @@ func ParsePipeline(name, input string) (res ast.Stmts, err error) {
 	defer p.recover(&err)
 
 	p.InjectItem(START_STMTS)
-	p.yyParser.Parse(p)
+	if rc := p.yyParser.Parse(p); rc != 0 && len(p.errs) == 0 {
+		msg := p.lastErr
+		if msg == "" {
+			msg = "syntax error"
+		}
+		p.addParseErr(p.yyParser.lval.item.PositionRange(), errors.New(msg))
+	}
 
 	if len(p.errs) != 0 {
 		err = conv2PlError(name, p.errs, &p.posCache)

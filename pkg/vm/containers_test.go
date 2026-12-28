@@ -24,6 +24,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// testPutListArena is a test-only helper copying src into a freshly allocated
+// arena-backed list slot.
+func testPutListArena(s *ObjectStore, src []Value) uint32 {
+	ref, dst := s.allocListArena(len(src))
+	copy(dst, src)
+	return ref
+}
+
 func TestListArenaIsolationResetAndExternalSafety(t *testing.T) {
 	t.Run("three_index_slice_prevents_adjacent_corruption_on_append", func(t *testing.T) {
 		var store ObjectStore
@@ -104,8 +112,8 @@ func TestListArenaIsolationResetAndExternalSafety(t *testing.T) {
 
 		// Arena list retrieved via exported GetList or ListSlice detaches from arena
 		// so retaining it across Reset never sees zeroed/overwritten data.
-		arenaRef1 := store.putListArena([]Value{StringValue("a1"), IntValue(11)})
-		arenaRef2 := store.putListArena([]Value{StringValue("a2"), IntValue(22)})
+		arenaRef1 := testPutListArena(&store, []Value{StringValue("a1"), IntValue(11)})
+		arenaRef2 := testPutListArena(&store, []Value{StringValue("a2"), IntValue(22)})
 
 		ext1, ok := store.GetList(arenaRef1)
 		require.True(t, ok)
@@ -297,9 +305,14 @@ func TestSmallMapFlatTablePromotionAndGetMapSafety(t *testing.T) {
 		m2["self"] = MapRefValue(c2)
 		assert.True(t, store.Equal(MapRefValue(c1), MapRefValue(c2), false))
 
-		// NaN self-equality in list must remain false.
-		nanRef := store.putListArena([]Value{FloatValue(math.NaN())})
-		assert.False(t, store.Equal(ListRefValue(nanRef), ListRefValue(nanRef), false))
+		// Container equality matches Go reflect.DeepEqual on NaN: identical handle
+		// short-circuits to true, while distinct lists containing NaN remain false.
+		nanRef1 := testPutListArena(&store, []Value{FloatValue(math.NaN())})
+		nanRef2 := testPutListArena(&store, []Value{FloatValue(math.NaN())})
+		assert.True(t, store.Equal(ListRefValue(nanRef1), ListRefValue(nanRef1), false))
+		assert.True(t, store.StrictEqual(ListRefValue(nanRef1), ListRefValue(nanRef1)))
+		assert.False(t, store.Equal(ListRefValue(nanRef1), ListRefValue(nanRef2), false))
+		assert.False(t, store.StrictEqual(ListRefValue(nanRef1), ListRefValue(nanRef2)))
 	})
 }
 

@@ -209,9 +209,16 @@ func compileSourceInternal(name, src string, opts CompileOptions, ssaOut *string
 }
 
 type userFnInfo struct {
-	id      uint16
-	decl    *ast.FnDecl
-	minArgs int
+	id         uint16
+	decl       *ast.FnDecl
+	minArgs    int
+	paramNames []string
+	paramIndex map[string]int
+}
+
+type defaultParamKey struct {
+	fnID     uint16
+	paramIdx int
 }
 
 // CompileAST compiles an existing Platypus AST directly into an immutable Program.
@@ -263,25 +270,26 @@ func compileASTInternal(name string, stmts ast.Stmts, opts CompileOptions, ssaOu
 					}
 				}
 			}
-			seenParams := make(map[string]struct{}, len(decl.Params))
+			paramNames := make([]string, len(decl.Params))
+			paramIndex := make(map[string]int, len(decl.Params))
 			minArgs := 0
-			for _, param := range decl.Params {
-				pName := param.Name
-				if c.prog.Profile == ProfilePipelineV1 && pName == "_" {
-					pName = "message"
-				}
-				if _, dup := seenParams[pName]; dup {
+			for idx, param := range decl.Params {
+				paramNames[idx] = param.Name
+				pName := c.normalizeVarName(param.Name)
+				if _, dup := paramIndex[pName]; dup {
 					return nil, c.compileErr(param.NamePos, "duplicate parameter name: %s", param.Name)
 				}
-				seenParams[pName] = struct{}{}
+				paramIndex[pName] = idx
 				if param.Default == nil {
 					minArgs++
 				}
 			}
 			info := &userFnInfo{
-				id:      uint16(len(fnOrder) + 1), // FnID 0 is top-level entry
-				decl:    decl,
-				minArgs: minArgs,
+				id:         uint16(len(fnOrder) + 1), // FnID 0 is top-level entry
+				decl:       decl,
+				minArgs:    minArgs,
+				paramNames: paramNames,
+				paramIndex: paramIndex,
 			}
 			c.userFns[decl.Name] = info
 			fnOrder = append(fnOrder, info)
@@ -331,8 +339,11 @@ func compileASTInternal(name string, stmts ast.Stmts, opts CompileOptions, ssaOu
 		*ssaOut = c.prog.DisassembleSSA()
 	}
 
-	if len(c.prog.Code) > math.MaxUint16+1 {
+	if len(c.prog.Code) > maxCodeLen {
 		return nil, c.compileErr(token.InvalidLnColPos, "bytecode length limit exceeded: %d", len(c.prog.Code))
+	}
+	if len(c.keyIndex) > 0 {
+		c.prog.keyIndex = c.keyIndex
 	}
 
 	if len(c.inputSet) > 0 {
@@ -459,15 +470,65 @@ func (c *compiler) compileFnDecl(info *userFnInfo) (FunctionProto, error) {
 	c.closeTopScope()
 	c.curFn = nil
 
+	var paramNames []string
+	if len(decl.Params) > 0 {
+		paramNames = make([]string, len(decl.Params))
+		for i, param := range decl.Params {
+			paramNames[i] = param.Name
+		}
+	}
+
+	var defaultEntryPCs []uint32
+	var trampolineMaxRegs uint16
+	if info.minArgs < len(decl.Params) {
+		bodyMaxRegs := c.maxRegs
+		nParams := uint16(len(decl.Params))
+		c.localHigh = nParams
+		c.nextReg = nParams
+		c.maxRegs = nParams
+		defaultEntryPCs = make([]uint32, len(decl.Params)-info.minArgs)
+		for i := info.minArgs; i < len(decl.Params); i++ {
+			defaultEntryPCs[i-info.minArgs] = uint32(len(c.prog.Code))
+			// Guard each default slot on KindUnbound so bridged calls that pass
+			// named arguments while omitting middle defaults (e.g. score(10, bonus=5))
+			// evaluate only the omitted defaults without clobbering supplied values
+			// (including explicit nil) or running skipped default side effects.
+			evalDefaultJmp := c.emit(EncodeABC(OpJumpIfUnbound, uint16(i), 0, 0, 0), decl.Params[i].NamePos)
+			skipDefaultJmp := c.emit(EncodeABC(OpJump, 0, 0, 0, 0), decl.Params[i].NamePos)
+			if err := c.patchJump(evalDefaultJmp, len(c.prog.Code), decl.Params[i].NamePos); err != nil {
+				return FunctionProto{}, err
+			}
+			if err := c.compileDefaultParam(info, i, uint16(i), decl.Params[i].NamePos); err != nil {
+				return FunctionProto{}, err
+			}
+			c.nextReg = nParams
+			if err := c.patchJump(skipDefaultJmp, len(c.prog.Code), decl.Params[i].NamePos); err != nil {
+				return FunctionProto{}, err
+			}
+		}
+		if startPC > math.MaxUint16 {
+			return FunctionProto{}, c.compileErr(decl.FnPos, errJumpTargetOutOfRangeFmt, startPC)
+		}
+		c.emit(EncodeABC(OpJump, 0, 0, uint16(startPC), 0), decl.FnPos)
+		trampolineMaxRegs = c.maxRegs
+		if bodyMaxRegs > c.maxRegs {
+			c.maxRegs = bodyMaxRegs
+		}
+	}
+
 	return FunctionProto{
-		Name:       decl.Name,
-		StartPC:    startPC,
-		NumParams:  uint16(len(decl.Params)),
-		MaxRegs:    c.maxRegs,
-		NumIters:   c.maxIters,
-		LocalNames: c.localNames,
-		Locals:     c.fnLocals,
-		Scopes:     c.fnScopes,
+		Name:              decl.Name,
+		StartPC:           startPC,
+		NumParams:         uint16(len(decl.Params)),
+		MinParams:         uint16(info.minArgs),
+		DefaultEntryPCs:   defaultEntryPCs,
+		ParamNames:        paramNames,
+		MaxRegs:           c.maxRegs,
+		NumIters:          c.maxIters,
+		LocalNames:        c.localNames,
+		Locals:            c.fnLocals,
+		Scopes:            c.fnScopes,
+		trampolineMaxRegs: trampolineMaxRegs,
 	}, nil
 }
 
@@ -551,14 +612,21 @@ func (c *compiler) validateArbiterDefaultExpr(node *ast.Node) error {
 	if node == nil {
 		return nil
 	}
+	if err := c.enterCompileDepth(node.StartPos()); err != nil {
+		c.leaveCompileDepth()
+		return err
+	}
+	defer c.leaveCompileDepth()
 	switch node.NodeType {
 	case ast.TypeIdentifier:
 		id := node.Identifier()
-		return c.compileErr(id.Start, "undefined variable: %s", id.Name)
+		return c.compileErr(id.Start, errUndefinedVarFmt, id.Name)
+	case ast.TypeAttrExpr:
+		return c.compileErr(node.AttrExpr().Start, "no return value")
 	case ast.TypeIndexExpr:
 		ie := node.IndexExpr()
 		if ie.Obj != nil {
-			return c.compileErr(ie.Obj.Start, "undefined variable: %s", ie.Obj.Name)
+			return c.compileErr(ie.Obj.Start, errUndefinedVarFmt, ie.Obj.Name)
 		}
 		for _, idx := range ie.Index {
 			if err := c.validateArbiterDefaultExpr(idx); err != nil {
@@ -754,7 +822,7 @@ type compiler struct {
 	inputSet             map[string]struct{}
 	outputSet            map[string]struct{}
 	userFns              map[string]*userFnInfo
-	compilingDefault     map[string]bool
+	compilingDefault     map[defaultParamKey]bool
 	curFn                *ast.FnDecl
 	curFnHasValueRet     bool
 	curCallPos           token.LnColPos
@@ -770,6 +838,9 @@ type compiler struct {
 const (
 	maxCompileSteps = 200000
 	maxCompileDepth = 512
+
+	errJumpTargetOutOfRangeFmt = "jump target out of range: %d"
+	errUndefinedVarFmt         = "undefined variable: %s"
 )
 
 func (c *compiler) checkCompileBudget(pos token.LnColPos) error {
@@ -777,7 +848,7 @@ func (c *compiler) checkCompileBudget(pos token.LnColPos) error {
 	if c.compileSteps > maxCompileSteps {
 		return c.compileErr(pos, "compiler expansion budget exceeded (max %d steps)", maxCompileSteps)
 	}
-	if len(c.prog.Code) > math.MaxUint16+1 {
+	if len(c.prog.Code) > maxCodeLen {
 		return c.compileErr(pos, "bytecode length limit exceeded: %d", len(c.prog.Code))
 	}
 	return nil
@@ -1083,8 +1154,6 @@ func (c *compiler) internMapShape(keys []string) (uint16, bool) {
 	return id, true
 }
 
-const maxConcatNOperands = 255
-
 // collectAddChain flattens a left-associative `+` chain `(((e0 + e1) + e2) ...)`
 // into exact left-to-right operand order without altering parenthesized RHS grouping.
 func collectAddChain(node *ast.Node) []*ast.Node {
@@ -1137,12 +1206,11 @@ func (c *compiler) isPureNonTrappingExpr(node *ast.Node) bool {
 	}
 	switch node.NodeType {
 	case ast.TypeStringLiteral, ast.TypeIntegerLiteral, ast.TypeFloatLiteral,
-		ast.TypeBoolLiteral, ast.TypeNilLiteral, ast.TypeAttrExpr:
+		ast.TypeBoolLiteral, ast.TypeNilLiteral:
 		return true
+	case ast.TypeAttrExpr:
+		return c.prog.Profile == ProfilePipelineV1
 	case ast.TypeIdentifier:
-		if c.prog.Profile == ProfilePipelineV1 {
-			return true
-		}
 		slot, ok := c.resolveVar(node.Identifier().Name)
 		return ok && !c.maybeUnbound[slot]
 	default:
@@ -1154,7 +1222,7 @@ func (c *compiler) isPureNonTrappingExpr(node *ast.Node) bool {
 }
 
 func (c *compiler) canEmitConcatN(chain []*ast.Node) bool {
-	if len(chain) < 3 || len(chain) > maxConcatNOperands {
+	if len(chain) < 3 || len(chain) > maxConcatNOperands || int(c.nextReg)+len(chain) > int(NoReg) {
 		return false
 	}
 	if !chainHasStaticString(chain, c.prog.CompatFloatIntEq) {
@@ -1306,7 +1374,7 @@ func (c *compiler) emitDebugHook(kind uint8, a, b, cArg uint16, pos token.LnColP
 
 func (c *compiler) patchJump(pc int, target int, pos token.LnColPos) error {
 	if target < 0 || target > math.MaxUint16 {
-		return c.compileErr(pos, "jump target out of range: %d", target)
+		return c.compileErr(pos, errJumpTargetOutOfRangeFmt, target)
 	}
 	c.prog.Code[pc] = c.prog.Code[pc].SetC(uint16(target))
 	return nil
@@ -1320,6 +1388,13 @@ func unwrapParens(node *ast.Node) *ast.Node {
 }
 
 func tryEvalConstScalar(node *ast.Node) (Value, bool) {
+	return tryEvalConstScalarDepth(node, 0)
+}
+
+func tryEvalConstScalarDepth(node *ast.Node, depth int) (Value, bool) {
+	if depth > maxCompileDepth {
+		return Value{}, false
+	}
 	node = unwrapParens(node)
 	if node == nil {
 		return Value{}, false
@@ -1337,7 +1412,7 @@ func tryEvalConstScalar(node *ast.Node) (Value, bool) {
 		return NilValue(), true
 	case ast.TypeUnaryExpr:
 		ue := node.UnaryExpr()
-		inner, ok := tryEvalConstScalar(ue.RHS)
+		inner, ok := tryEvalConstScalarDepth(ue.RHS, depth+1)
 		if !ok {
 			return Value{}, false
 		}
@@ -1370,7 +1445,11 @@ func tryEvalConstScalar(node *ast.Node) (Value, bool) {
 }
 
 func (c *compiler) isConstListNode(ll *ast.ListLiteral, allowNested bool) bool {
-	if ll == nil {
+	return c.isConstListNodeDepth(ll, allowNested, 0)
+}
+
+func (c *compiler) isConstListNodeDepth(ll *ast.ListLiteral, allowNested bool, depth int) bool {
+	if ll == nil || c.compileDepth+depth > maxCompileDepth {
 		return false
 	}
 	for _, elem := range ll.List {
@@ -1379,7 +1458,7 @@ func (c *compiler) isConstListNode(ll *ast.ListLiteral, allowNested bool) bool {
 		}
 		if allowNested {
 			unwrapped := unwrapParens(elem)
-			if unwrapped != nil && unwrapped.NodeType == ast.TypeListLiteral && c.isConstListNode(unwrapped.ListLiteral(), true) {
+			if unwrapped != nil && unwrapped.NodeType == ast.TypeListLiteral && c.isConstListNodeDepth(unwrapped.ListLiteral(), true, depth+1) {
 				continue
 			}
 		}
@@ -1389,6 +1468,11 @@ func (c *compiler) isConstListNode(ll *ast.ListLiteral, allowNested bool) bool {
 }
 
 func (c *compiler) materializeConstList(ll *ast.ListLiteral, allowNested bool, pos token.LnColPos) (uint16, error) {
+	if err := c.enterCompileDepth(pos); err != nil {
+		c.leaveCompileDepth()
+		return 0, err
+	}
+	defer c.leaveCompileDepth()
 	vals := make([]Value, 0, len(ll.List))
 	for _, elem := range ll.List {
 		if sv, ok := c.evalConstListElem(elem); ok {
@@ -1478,6 +1562,9 @@ func (c *compiler) compileStmtInternal(node *ast.Node, emitLineHook bool) error 
 		err = c.compileQualifiedCall(node.QualifiedCallExpr(), NoReg, 0)
 	case ast.TypeFnDecl:
 		err = c.compileErr(node.FnDecl().FnPos, "fn declarations are only allowed at top level")
+	case ast.TypeAttrExpr:
+		// Standalone AttrExpr statement (result discarded) is a no-op in both V1 and V2.
+		err = nil
 	default:
 		// Expression statement (evaluate for side effects, discard result).
 		dst, allocErr := c.allocReg(node.StartPos())
@@ -1629,7 +1716,7 @@ func (c *compiler) matchForLoopStep(loopNode *ast.Node, varName string) (int64, 
 }
 
 func (c *compiler) tryCompileFusedIntFor(stmt *ast.ForStmt, loopScopeDepth int) (bool, error) {
-	if c.opts.Debug {
+	if !c.optimizationsEnabled() {
 		return false, nil
 	}
 	if stmt.Cond == nil || stmt.Loop == nil {
@@ -1707,7 +1794,7 @@ func (c *compiler) tryCompileFusedIntFor(stmt *ast.ForStmt, loopScopeDepth int) 
 
 	bodyPC := len(c.prog.Code)
 	if bodyPC > math.MaxUint16 {
-		return false, c.compileErr(stmt.ForPos, "jump target out of range: %d", bodyPC)
+		return false, c.compileErr(stmt.ForPos, errJumpTargetOutOfRangeFmt, bodyPC)
 	}
 	if stmt.Body != nil {
 		c.pushScope(false)
@@ -1777,7 +1864,7 @@ func (c *compiler) compileFor(stmt *ast.ForStmt) error {
 
 	condPC := len(c.prog.Code)
 	if condPC > math.MaxUint16 {
-		return c.compileErr(stmt.ForPos, "jump target out of range: %d", condPC)
+		return c.compileErr(stmt.ForPos, errJumpTargetOutOfRangeFmt, condPC)
 	}
 	c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 0), stmt.ForPos)
 	c.emitDebugHook(DebugHookLine, 0, 0, 0, stmt.ForPos)
@@ -1911,7 +1998,7 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 
 		loopPC = len(c.prog.Code)
 		if loopPC > math.MaxUint16 {
-			return c.compileErr(stmt.ForPos, "jump target out of range: %d", loopPC)
+			return c.compileErr(stmt.ForPos, errJumpTargetOutOfRangeFmt, loopPC)
 		}
 		c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 0), stmt.ForPos)
 		nextPC = c.emit(EncodeABC(OpForIterNxtKV, iterSlot, keySlot, 0, 0), stmt.ForPos)
@@ -1923,7 +2010,7 @@ func (c *compiler) compileForIn(stmt *ast.ForInStmt) error {
 		}
 		loopPC = len(c.prog.Code)
 		if loopPC > math.MaxUint16 {
-			return c.compileErr(stmt.ForPos, "jump target out of range: %d", loopPC)
+			return c.compileErr(stmt.ForPos, errJumpTargetOutOfRangeFmt, loopPC)
 		}
 		c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 0), stmt.ForPos)
 		nextPC = c.emit(EncodeABC(OpForIterNxt, iterSlot, varSlot, 0, 0), stmt.ForPos)
@@ -1961,7 +2048,7 @@ func (c *compiler) compileWhile(stmt *ast.WhileStmt) error {
 
 	condPC := len(c.prog.Code)
 	if condPC > math.MaxUint16 {
-		return c.compileErr(stmt.WhilePos, "jump target out of range: %d", condPC)
+		return c.compileErr(stmt.WhilePos, errJumpTargetOutOfRangeFmt, condPC)
 	}
 	c.emit(EncodeABC(OpCheckFuel, 0, 0, 0, 0), stmt.WhilePos)
 	c.emitDebugHook(DebugHookLine, 0, 0, 0, stmt.WhilePos)
@@ -2604,7 +2691,7 @@ func (c *compiler) compileIdentifier(id *ast.Identifier, dst uint16) error {
 		c.emit(EncodeABC(OpLoadVarOrInput, NoReg, keyID, dst, 0), id.Start)
 		return nil
 	}
-	return c.compileErr(id.Start, "undefined variable: %s", id.Name)
+	return c.compileErr(id.Start, errUndefinedVarFmt, id.Name)
 }
 
 func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
@@ -2682,6 +2769,9 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 		return c.compileExpr(node.ParenExpr().Param, dst)
 
 	case ast.TypeAttrExpr:
+		if c.prog.Profile == ProfileArbiterV2 {
+			return c.compileErr(node.AttrExpr().Start, "no return value")
+		}
 		// Legacy Pipeline v1 semantics (locked by DataKit oracle): AttrExpr evaluated
 		// as a value expression yields nil (e.g. obj.name -> nil).
 		c.emit(EncodeABC(OpLoadNil, dst, 0, 0, 0), node.AttrExpr().Start)
@@ -3122,15 +3212,151 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 	}
 }
 
+// bindUserFnCallArgs validates positional and named (k=v) arguments for a
+// Wave 1 user fn call, returning boundExpr indexed by parameter slot (nil means
+// omitted default parameter) and evalOrder in exact left-to-right source order.
+// Shared between compile-time direct calls and runtime Tier-2 bridge adapters.
+func bindUserFnCallArgs(
+	fnName string,
+	paramNames []string,
+	totalParams, minParams int,
+	hasDefault func(slot int) bool,
+	normalize func(string) string,
+	expr *ast.CallExpr,
+) ([]*ast.Node, []int, token.LnColPos, error) {
+	return bindUserFnCallArgsWithIndex(fnName, paramNames, nil, totalParams, minParams, hasDefault, normalize, expr)
+}
+
+func bindUserFnCallArgsWithIndex(
+	fnName string,
+	paramNames []string,
+	paramIndex map[string]int,
+	totalParams, minParams int,
+	hasDefault func(slot int) bool,
+	normalize func(string) string,
+	expr *ast.CallExpr,
+) ([]*ast.Node, []int, token.LnColPos, error) {
+	boundExpr := make([]*ast.Node, totalParams)
+	evalOrder := make([]int, 0, len(expr.Param))
+	seenNamed := false
+
+	findSlot := func(rawName string) (int, bool) {
+		norm := normalize(rawName)
+		if paramIndex != nil {
+			s, ok := paramIndex[norm]
+			return s, ok && s >= 0 && s < totalParams
+		}
+		for s := 0; s < totalParams && s < len(paramNames); s++ {
+			if normalize(paramNames[s]) == norm {
+				return s, true
+			}
+		}
+		return 0, false
+	}
+
+	arityErr := func() error {
+		if minParams == totalParams {
+			return fmt.Errorf("fn `%s` expects %d args, got %d", fnName, totalParams, len(expr.Param))
+		}
+		return fmt.Errorf("fn `%s` expects %d..%d args, got %d", fnName, minParams, totalParams, len(expr.Param))
+	}
+
+	for i, arg := range expr.Param {
+		if arg != nil && arg.NodeType == ast.TypeAssignmentExpr {
+			seenNamed = true
+			ae := arg.AssignmentExpr()
+			if ae.Op != ast.EQ || len(ae.LHS) != 1 || len(ae.RHS) != 1 ||
+				ae.LHS[0] == nil || ae.LHS[0].NodeType != ast.TypeIdentifier {
+				return nil, nil, ae.OpPos, fmt.Errorf("invalid named argument in call to fn `%s`", fnName)
+			}
+			rawName := ae.LHS[0].Identifier().Name
+			slot, ok := findSlot(rawName)
+			if !ok {
+				return nil, nil, ae.LHS[0].StartPos(), fmt.Errorf("fn `%s` has no parameter named `%s`", fnName, rawName)
+			}
+			if boundExpr[slot] != nil {
+				return nil, nil, ae.LHS[0].StartPos(), fmt.Errorf("fn `%s` got multiple values for parameter `%s`", fnName, rawName)
+			}
+			boundExpr[slot] = ae.RHS[0]
+			evalOrder = append(evalOrder, slot)
+			continue
+		}
+		argPos := expr.NamePos
+		if arg != nil {
+			argPos = arg.StartPos()
+		}
+		if seenNamed {
+			return nil, nil, argPos, fmt.Errorf("positional argument follows named argument in call to fn `%s`", fnName)
+		}
+		if i >= totalParams {
+			return nil, nil, expr.NamePos, arityErr()
+		}
+		boundExpr[i] = arg
+		evalOrder = append(evalOrder, i)
+	}
+
+	for slot := 0; slot < totalParams; slot++ {
+		if boundExpr[slot] == nil && !hasDefault(slot) {
+			if !seenNamed {
+				return nil, nil, expr.NamePos, arityErr()
+			}
+			paramName := fmt.Sprintf("#%d", slot)
+			if slot < len(paramNames) && paramNames[slot] != "" {
+				paramName = paramNames[slot]
+			}
+			return nil, nil, expr.NamePos, fmt.Errorf("fn `%s` missing required argument `%s`", fnName, paramName)
+		}
+	}
+	return boundExpr, evalOrder, expr.NamePos, nil
+}
+
+// resolveUserFnArgs validates positional and named arguments for a Wave 1 user
+// fn call, returning boundExpr (indexed by parameter slot; nil means omitted
+// default parameter) and evalOrder (target parameter slots in exact left-to-right
+// source evaluation order).
+func (c *compiler) resolveUserFnArgs(info *userFnInfo, expr *ast.CallExpr) ([]*ast.Node, []int, error) {
+	totalParams := len(info.decl.Params)
+	boundExpr, evalOrder, errPos, err := bindUserFnCallArgsWithIndex(
+		expr.Name,
+		info.paramNames,
+		info.paramIndex,
+		totalParams,
+		info.minArgs,
+		func(slot int) bool { return info.decl.Params[slot].Default != nil },
+		c.normalizeVarName,
+		expr,
+	)
+	if err != nil {
+		return nil, nil, c.compileErr(errPos, "%s", err.Error())
+	}
+	return boundExpr, evalOrder, nil
+}
+
+func (c *compiler) compileDefaultParam(info *userFnInfo, paramIdx int, dst uint16, pos token.LnColPos) error {
+	if err := c.checkCompileBudget(pos); err != nil {
+		return err
+	}
+	key := defaultParamKey{fnID: info.id, paramIdx: paramIdx}
+	if c.compilingDefault[key] {
+		return c.compileErr(pos, "cyclic default parameter expression in fn `%s`", info.decl.Name)
+	}
+	if c.compilingDefault == nil {
+		c.compilingDefault = make(map[defaultParamKey]bool)
+	}
+	c.compilingDefault[key] = true
+	err := c.compileInIsolatedScope(info.decl.Params[paramIdx].Default, dst)
+	delete(c.compilingDefault, key)
+	return err
+}
+
 func (c *compiler) compileCall(expr *ast.CallExpr, retBase uint16, retCount uint8) error {
 	// User-defined Wave 1 fn call (takes precedence over builtins if declared).
 	if info, isUserFn := c.userFns[expr.Name]; isUserFn {
 		c.markWave1()
-		argc := len(expr.Param)
 		totalParams := len(info.decl.Params)
-		if argc < info.minArgs || argc > totalParams {
-			return c.compileErr(expr.NamePos, "fn `%s` expects %d..%d args, got %d",
-				expr.Name, info.minArgs, totalParams, argc)
+		boundExpr, evalOrder, err := c.resolveUserFnArgs(info, expr)
+		if err != nil {
+			return err
 		}
 		var aux uint8
 		var rb uint16
@@ -3152,29 +3378,19 @@ func (c *compiler) compileCall(expr *ast.CallExpr, retBase uint16, retCount uint
 		if err != nil {
 			return err
 		}
-		for i := 0; i < argc; i++ {
-			if err := c.compileExpr(expr.Param[i], argBase+uint16(i)); err != nil {
+		// Evaluate explicitly provided arguments in exact left-to-right source order.
+		for _, slot := range evalOrder {
+			if err := c.compileExpr(boundExpr[slot], argBase+uint16(slot)); err != nil {
 				return err
 			}
 		}
-		if argc < totalParams {
-			if err := c.checkCompileBudget(expr.NamePos); err != nil {
-				return err
-			}
-			if c.compilingDefault[info.decl.Name] {
-				return c.compileErr(expr.NamePos, "cyclic default parameter expression in fn `%s`", info.decl.Name)
-			}
-			if c.compilingDefault == nil {
-				c.compilingDefault = make(map[string]bool)
-			}
-			c.compilingDefault[info.decl.Name] = true
-			for i := argc; i < totalParams; i++ {
-				if err := c.compileInIsolatedScope(info.decl.Params[i].Default, argBase+uint16(i)); err != nil {
-					delete(c.compilingDefault, info.decl.Name)
+		// Evaluate omitted default parameters in declaration order inside isolated scope.
+		for slot := 0; slot < totalParams; slot++ {
+			if boundExpr[slot] == nil {
+				if err := c.compileDefaultParam(info, slot, argBase+uint16(slot), expr.NamePos); err != nil {
 					return err
 				}
 			}
-			delete(c.compilingDefault, info.decl.Name)
 		}
 		c.emit(EncodeABC(OpCallFn, argBase, info.id, rb, aux), expr.NamePos)
 		c.restoreTemp(saved)
@@ -3203,24 +3419,25 @@ func (c *compiler) compileCall(expr *ast.CallExpr, retBase uint16, retCount uint
 	if expr.Name == "use" {
 		spec, registered := c.reg.Lookup("use")
 		if (!registered && c.prog.Profile == ProfilePipelineV1) || (registered && spec.legacyKind == legacyKindV1) {
-			if registered && spec.Check != nil {
-				if _, err := c.runBuiltinCheck(spec, expr); err != nil {
-					return err
+			if registered {
+				if spec.Check != nil {
+					if _, err := c.runBuiltinCheck(spec, expr); err != nil {
+						return err
+					}
 				}
 				c.prog.Effects |= spec.Effects
-			} else {
-				if len(expr.Param) != 1 {
-					return c.compileErr(expr.NamePos, "func %s expects 1 args", expr.Name)
+			}
+			if len(expr.Param) != 1 {
+				return c.compileErr(expr.NamePos, "func %s expects 1 args", expr.Name)
+			}
+			if expr.Param[0] == nil || expr.Param[0].NodeType != ast.TypeStringLiteral {
+				nt := ast.TypeInvalid
+				pos := expr.NamePos
+				if expr.Param[0] != nil {
+					nt = expr.Param[0].NodeType
+					pos = expr.Param[0].StartPos()
 				}
-				if expr.Param[0] == nil || expr.Param[0].NodeType != ast.TypeStringLiteral {
-					nt := ast.TypeInvalid
-					pos := expr.NamePos
-					if expr.Param[0] != nil {
-						nt = expr.Param[0].NodeType
-						pos = expr.Param[0].StartPos()
-					}
-					return c.compileErr(pos, "param key expects StringLiteral, got %s", nt)
-				}
+				return c.compileErr(pos, "param key expects StringLiteral, got %s", nt)
 			}
 			refName := expr.Param[0].StringLiteral().Val
 			refID, ok := c.registerRefScript(refName, expr.NamePos)
@@ -3229,8 +3446,19 @@ func (c *compiler) compileCall(expr *ast.CallExpr, retBase uint16, retCount uint
 			}
 			c.prog.HasHostCalls = true
 			c.emit(EncodeABC(OpCallRef, refID, 0, 0, 0), expr.NamePos)
-			if retBase != NoReg && retCount > 0 && retCount != MultiBufRetCount {
-				c.emit(EncodeABC(OpLoadNil, retBase, 0, 0, 0), expr.NamePos)
+			if retCount == MultiBufRetCount {
+				saved := c.nextReg
+				nilReg, err := c.allocReg(expr.NamePos)
+				if err != nil {
+					return err
+				}
+				c.emit(EncodeABC(OpLoadNil, nilReg, 0, 0, 0), expr.NamePos)
+				c.emit(EncodeABC(OpMultiPush, nilReg, 0, 0, 0), expr.NamePos)
+				c.restoreTemp(saved)
+			} else if retBase != NoReg && retCount > 0 {
+				for i := uint8(0); i < retCount; i++ {
+					c.emit(EncodeABC(OpLoadNil, retBase+uint16(i), 0, 0, 0), expr.NamePos)
+				}
 			}
 			return nil
 		}
@@ -3308,6 +3536,11 @@ func (c *compiler) checkRawNode(node *ast.Node) error {
 	if node == nil {
 		return nil
 	}
+	if err := c.enterCompileDepth(node.StartPos()); err != nil {
+		c.leaveCompileDepth()
+		return err
+	}
+	defer c.leaveCompileDepth()
 	switch node.NodeType {
 	case ast.TypeCallExpr:
 		ce := node.CallExpr()
@@ -3319,10 +3552,8 @@ func (c *compiler) checkRawNode(node *ast.Node) error {
 			return nil
 		}
 		if info, isUserFn := c.userFns[ce.Name]; isUserFn {
-			argc := len(ce.Param)
-			if argc < info.minArgs || argc > len(info.decl.Params) {
-				return c.compileErr(ce.NamePos, "fn `%s` expects %d..%d args, got %d",
-					ce.Name, info.minArgs, len(info.decl.Params), argc)
+			if _, _, err := c.resolveUserFnArgs(info, ce); err != nil {
+				return err
 			}
 			return c.checkRawNodes(ce.Param)
 		}

@@ -129,6 +129,10 @@ func linkBundleDFS(name string, prog *Program, sPath *bundleSearchPath, state *b
 	if err := sPath.push(name); err != nil {
 		return errchain.NewErr(state.rootName, state.rootPos, err.Error()), true
 	}
+	if len(sPath.path) > maxCompileDepth {
+		sPath.pop()
+		return errchain.NewErr(state.rootName, state.rootPos, fmt.Sprintf("bundle dependency nesting depth exceeds maximum (%d)", maxCompileDepth)), true
+	}
 
 	if len(prog.Refs) < len(prog.RefNames) {
 		refs := make([]*Program, len(prog.RefNames))
@@ -159,22 +163,27 @@ func linkBundleDFS(name string, prog *Program, sPath *bundleSearchPath, state *b
 			return err, false
 		}
 
-		if err, isCycle := linkBundleDFS(site.Name, childProg, sPath, state); err != nil {
+		if err, pathDep := linkBundleDFS(site.Name, childProg, sPath, state); err != nil {
 			chained := err
 			var plErr *errchain.PlError
 			if errors.As(err, &plErr) {
 				chained = plErr.Copy().ChainAppend(prog.Name, site.Pos)
 			}
-			if !isCycle {
+			if !pathDep {
 				state.failed[name] = chained
 			}
 			sPath.pop()
-			return chained, isCycle
+			return chained, pathDep
 		}
 
-		if refID, hasID := prog.RefIndex[site.Name]; hasID && int(refID) < len(prog.Refs) {
-			prog.Refs[refID] = childProg
+		refID, hasID := prog.RefIndex[site.Name]
+		if !hasID || int(refID) >= len(prog.Refs) {
+			linkErr := errchain.NewErr(prog.Name, site.Pos, fmt.Sprintf("internal error: missing ref index for script %q", site.Name))
+			state.failed[name] = linkErr
+			sPath.pop()
+			return linkErr, false
 		}
+		prog.Refs[refID] = childProg
 		prog.Effects |= childProg.Effects
 		if childProg.HasHostCalls {
 			prog.HasHostCalls = true
@@ -215,7 +224,20 @@ func mergeChildKeys(prog, child *Program) error {
 		if len(prog.Keys)+len(toAdd) > math.MaxUint16+1 {
 			return fmt.Errorf("key table overflow linking %q into %q: exceeds %d keys", child.Name, prog.Name, math.MaxUint16+1)
 		}
-		prog.Keys = append(prog.Keys, toAdd...)
+		if len(toAdd) > 0 {
+			baseIdx := len(prog.Keys)
+			prog.Keys = append(prog.Keys, toAdd...)
+			if prog.keyIndex == nil {
+				prog.keyIndex = make(map[string]uint16, len(prog.Keys))
+				for i, k := range prog.Keys {
+					prog.keyIndex[k] = uint16(i)
+				}
+			} else {
+				for i, k := range toAdd {
+					prog.keyIndex[k] = uint16(baseIdx + i)
+				}
+			}
+		}
 	}
 	prog.InputKeys = mergeSortedUnique(prog.InputKeys, child.InputKeys)
 	prog.OutputKeys = mergeSortedUnique(prog.OutputKeys, child.OutputKeys)

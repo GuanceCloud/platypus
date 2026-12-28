@@ -578,9 +578,11 @@ func (f *SSAFunc) evalSSAInstLattice(
 			return
 		}
 		if l.hasConst && r.hasConst {
-			if v, ok := evalConstConditional(opcodeToAstCmp(inst.Op), l.val, r.val, f.Prog.CompatFloatIntEq); ok {
-				updateVal(inst.Def, ssaLattice{typ: ssaTypeBool, hasConst: true, val: v})
-				return
+			if astOp, okOp := opcodeToAstCmp(inst.Op); okOp {
+				if v, ok := evalConstConditional(astOp, l.val, r.val, f.Prog.CompatFloatIntEq); ok {
+					updateVal(inst.Def, ssaLattice{typ: ssaTypeBool, hasConst: true, val: v})
+					return
+				}
 			}
 		}
 		updateVal(inst.Def, ssaLattice{typ: ssaTypeBool})
@@ -707,8 +709,10 @@ func evalBinaryArithLattice(op OpCode, l, r ssaLattice) ssaLattice {
 	if l.hasConst && r.hasConst {
 		// Do not fold string + string in SSA SCCP to keep runtime MaxStringBytes checks exact.
 		if !(op == OpAdd && (l.val.Kind == KindString || r.val.Kind == KindString)) {
-			if v, _, ok := evalConstArith(opcodeToAstArith(op), l.val, r.val); ok {
-				return ssaLattice{typ: kindToSSAType(v.Kind), hasConst: true, val: v}
+			if astOp, okOp := opcodeToAstArith(op); okOp {
+				if v, _, ok := evalConstArith(astOp, l.val, r.val); ok {
+					return ssaLattice{typ: kindToSSAType(v.Kind), hasConst: true, val: v}
+				}
 			}
 		}
 	}
@@ -747,23 +751,22 @@ func evalBranchKnown(op OpCode, in ssaLattice) (takeJump bool, known bool) {
 	return false, false
 }
 
-var opToAstOpTable = map[OpCode]ast.Op{
+var arithOpToAstTable = map[OpCode]ast.Op{
 	OpAdd: ast.ADD, OpSub: ast.SUB, OpMul: ast.MUL, OpDiv: ast.DIV, OpMod: ast.MOD,
+}
+
+var cmpOpToAstTable = map[OpCode]ast.Op{
 	OpEq: ast.EQEQ, OpNeq: ast.NEQ, OpLt: ast.LT, OpLte: ast.LTE, OpGt: ast.GT, OpGte: ast.GTE,
 }
 
-func opcodeToAstArith(op OpCode) ast.Op {
-	if a, ok := opToAstOpTable[op]; ok {
-		return a
-	}
-	return ast.MOD
+func opcodeToAstArith(op OpCode) (ast.Op, bool) {
+	a, ok := arithOpToAstTable[op]
+	return a, ok
 }
 
-func opcodeToAstCmp(op OpCode) ast.Op {
-	if a, ok := opToAstOpTable[op]; ok {
-		return a
-	}
-	return ast.GTE
+func opcodeToAstCmp(op OpCode) (ast.Op, bool) {
+	a, ok := cmpOpToAstTable[op]
+	return a, ok
 }
 
 // inferTypesReadOnly populates inferred static types on f.Values for
@@ -974,6 +977,24 @@ func (f *SSAFunc) runSCCPAndTypeProp() (changed bool, eliminatedChecks int, fold
 					foldedBranches++
 					cfgChanged = true
 					changed = true
+				} else if len(last.Args) == 2 {
+					switch last.Op {
+					case OpCmpLtJumpFalse, OpCmpLteJumpFalse, OpCmpGtJumpFalse,
+						OpCmpGteJumpFalse, OpCmpEqJumpFalse, OpCmpNeqJumpFalse:
+						if rArg := last.Args[1]; rArg >= 0 && int(rArg) < len(res.lat) {
+							rLat := res.lat[rArg]
+							if rLat.hasConst && rLat.val.Kind == KindInt {
+								iv := rLat.val.Int()
+								if iv >= math.MinInt16 && iv <= math.MaxInt16 {
+									last.Aux = cmpJumpOpToImmCode(last.Op)
+									last.Op = OpCmpIntImmJumpFalse
+									last.ImmB = uint16(int16(iv))
+									last.Args = last.Args[:1]
+									changed = true
+								}
+							}
+						}
+					}
 				}
 			}
 		}
@@ -1681,7 +1702,7 @@ func (f *SSAFunc) runTypeSpecialize() int {
 }
 
 // optimizeSSAFunc runs the conservative SSA optimization pipeline to fixpoint.
-func (f *SSAFunc) optimize() bool {
+func (f *SSAFunc) optimize() (bool, ssaStatus) {
 	anyChanged := false
 	totalChecks := 0
 	totalConsts := 0
@@ -1721,7 +1742,7 @@ func (f *SSAFunc) optimize() bool {
 			break
 		}
 		if f.budgetExceeded || len(f.Values) > maxSSAValues || len(f.Blocks) > maxSSABlocks {
-			return false
+			return false, ssaSkipBudget
 		}
 	}
 
@@ -1746,5 +1767,5 @@ func (f *SSAFunc) optimize() bool {
 	if spec > 0 {
 		f.Passes = append(f.Passes, fmt.Sprintf("TypeSpec(%d)", spec))
 	}
-	return anyChanged
+	return anyChanged, ssaOK
 }

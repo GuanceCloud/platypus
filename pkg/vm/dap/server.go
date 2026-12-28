@@ -45,6 +45,78 @@ type pendingBPGroup struct {
 	bps    []SourceBreakpoint
 }
 
+type queuedEvent struct {
+	name string
+	body any
+}
+
+type dapEventQueue struct {
+	mu     sync.Mutex
+	items  []queuedEvent
+	closed bool
+	wakeCh chan struct{}
+}
+
+func newDAPEventQueue() *dapEventQueue {
+	return &dapEventQueue{wakeCh: make(chan struct{}, 1)}
+}
+
+func (q *dapEventQueue) push(name string, body any) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	if !q.closed {
+		q.items = append(q.items, queuedEvent{name: name, body: body})
+	}
+	q.mu.Unlock()
+	select {
+	case q.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (q *dapEventQueue) close() {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	select {
+	case q.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (q *dapEventQueue) pop(stopCh <-chan struct{}) (queuedEvent, bool) {
+	for {
+		q.mu.Lock()
+		if len(q.items) > 0 {
+			ev := q.items[0]
+			q.items[0] = queuedEvent{}
+			q.items = q.items[1:]
+			q.mu.Unlock()
+			return ev, true
+		}
+		closed := q.closed
+		q.mu.Unlock()
+		if closed {
+			return queuedEvent{}, false
+		}
+		select {
+		case <-q.wakeCh:
+		case <-stopCh:
+			return queuedEvent{}, false
+		}
+	}
+}
+
+type readMsgResult struct {
+	raw []byte
+	err error
+}
+
 // Server serves the Debug Adapter Protocol over an arbitrary io.Reader / io.Writer pair.
 type Server struct {
 	r   io.Reader
@@ -54,13 +126,18 @@ type Server struct {
 	sendMu  sync.Mutex
 	nextSeq int
 
-	// emitMu orders response writes ahead of asynchronous stopped/terminated events.
-	emitMu sync.Mutex
+	// resumeGateMu orders resume/configurationDone response writes ahead of
+	// subsequent asynchronous stopped/terminated events without holding a lock
+	// across dbg.Resume.
+	resumeGateMu sync.Mutex
+	resumeGate   chan struct{}
 
 	stateMu       sync.Mutex
 	dbg           *vm.DebugController
 	prog          *vm.Program
 	execOpts      vm.ExecOptions
+	evQ           *dapEventQueue
+	sessionStopCh chan struct{}
 	scriptPaths   map[string]string // scriptName -> filesystem path
 	pathToScript  map[string]string // cleaned path -> scriptName
 	pendingBPs    map[string]pendingBPGroup
@@ -98,15 +175,45 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 	defer s.shutdownSession(true)
 
-	br := bufio.NewReader(s.r)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	msgCh := make(chan readMsgResult)
+	readStop := make(chan struct{})
+	defer close(readStop)
+
+	go func() {
+		br := bufio.NewReader(s.r)
+		for {
+			raw, err := ReadMessage(br)
+			select {
+			case msgCh <- readMsgResult{raw: raw, err: err}:
+				if err != nil {
+					return
+				}
+			case <-readStop:
+				return
+			}
+		}
+	}()
+
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		var res readMsgResult
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		default:
+		case res = <-msgCh:
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
-		raw, err := ReadMessage(br)
+		raw, err := res.raw, res.err
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) {
 				return nil
@@ -339,6 +446,49 @@ func (s *Server) resolveSourceScript(src Source) string {
 	return src.Name
 }
 
+func (s *Server) hasLoadedScript(script string) bool {
+	if script == "" {
+		return true
+	}
+	s.stateMu.Lock()
+	_, ok := s.scriptPaths[script]
+	s.stateMu.Unlock()
+	return ok
+}
+
+func (s *Server) setResumeGate() chan struct{} {
+	gate := make(chan struct{})
+	s.resumeGateMu.Lock()
+	s.resumeGate = gate
+	s.resumeGateMu.Unlock()
+	return gate
+}
+
+func (s *Server) clearResumeGate(gate chan struct{}) {
+	s.resumeGateMu.Lock()
+	if s.resumeGate == gate {
+		s.resumeGate = nil
+	}
+	s.resumeGateMu.Unlock()
+	close(gate)
+}
+
+func (s *Server) waitResumeGate(stopCh <-chan struct{}) bool {
+	for {
+		s.resumeGateMu.Lock()
+		gate := s.resumeGate
+		s.resumeGateMu.Unlock()
+		if gate == nil {
+			return true
+		}
+		select {
+		case <-gate:
+		case <-stopCh:
+			return false
+		}
+	}
+}
+
 func (s *Server) sourceForScript(script string) *Source {
 	s.stateMu.Lock()
 	path := s.scriptPaths[script]
@@ -440,33 +590,84 @@ func (s *Server) handleLaunch(ctx context.Context, req *Request) error {
 	}
 
 	sessCtx, cancel := context.WithCancel(ctx)
+	evQ := newDAPEventQueue()
+	stopCh := make(chan struct{})
 	dbg := vm.NewDebugController(vm.DebugOptions{
 		Context:      sessCtx,
 		StopOnEntry:  args.StopOnEntry,
 		StopOnError:  args.StopOnError,
 		EvalRegistry: reg,
+		OnConditionError: func(ce vm.BreakpointConditionError) {
+			evQ.push("output", OutputEventBody{
+				Category: "stderr",
+				Output:   fmt.Sprintf("breakpoint %d (%s:%d) condition %q error: %s\n", ce.BreakpointID, ce.Script, ce.Line, ce.Condition, ce.Error),
+			})
+		},
 	})
 
 	s.stateMu.Lock()
 	s.dbg = dbg
 	s.prog = prog
 	s.execOpts = execOpts
+	s.evQ = evQ
+	s.sessionStopCh = stopCh
 	s.launched = true
 	s.configured = false
 	s.disconnecting = false
 	s.sessionCancel = cancel
-	pendingCopy := make([]pendingBPGroup, 0, len(s.pendingBPs))
-	for _, grp := range s.pendingBPs {
-		pendingCopy = append(pendingCopy, grp)
+	pendingKeys := make([]string, 0, len(s.pendingBPs))
+	for k := range s.pendingBPs {
+		pendingKeys = append(pendingKeys, k)
+	}
+	sort.Strings(pendingKeys)
+	pendingCopy := make([]pendingBPGroup, 0, len(pendingKeys))
+	for _, k := range pendingKeys {
+		pendingCopy = append(pendingCopy, s.pendingBPs[k])
 	}
 	s.stateMu.Unlock()
 
+	var resolvedBPs []Breakpoint
+	var applyErrors []string
 	for _, grp := range pendingCopy {
 		scriptName := s.resolveSourceScript(grp.source)
-		_, _ = applyBreakpointsToController(dbg, scriptName, grp.bps, s.sourceForScript(scriptName))
+		src := s.sourceForScript(scriptName)
+		loaded := s.hasLoadedScript(scriptName)
+		applied, applyErr := applyBreakpointsToController(dbg, scriptName, grp.bps, src, loaded)
+		if applyErr != nil {
+			applyErrors = append(applyErrors, fmt.Sprintf("apply breakpoints for %q: %v", scriptName, applyErr))
+			for _, sbp := range grp.bps {
+				resolvedBPs = append(resolvedBPs, Breakpoint{
+					Verified: false,
+					Message:  applyErr.Error(),
+					Source:   src,
+					Line:     sbp.Line,
+				})
+			}
+			continue
+		}
+		resolvedBPs = append(resolvedBPs, applied...)
 	}
 
-	return s.sendResponse(req, nil)
+	if err := s.sendResponse(req, nil); err != nil {
+		return err
+	}
+	for _, msg := range applyErrors {
+		if err := s.sendEvent("output", OutputEventBody{
+			Category: "stderr",
+			Output:   msg + "\n",
+		}); err != nil {
+			return err
+		}
+	}
+	for _, bp := range resolvedBPs {
+		if err := s.sendEvent("breakpoint", BreakpointEventBody{
+			Reason:     "changed",
+			Breakpoint: bp,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func applyBreakpointsToController(
@@ -474,6 +675,7 @@ func applyBreakpointsToController(
 	scriptName string,
 	rawBPs []SourceBreakpoint,
 	src *Source,
+	scriptLoaded bool,
 ) ([]Breakpoint, error) {
 	valid := make([]vm.Breakpoint, 0, len(rawBPs))
 	results := make([]Breakpoint, len(rawBPs))
@@ -502,10 +704,23 @@ func applyBreakpointsToController(
 	_ = probe.Close()
 
 	if dbg == nil {
-		for k, origIdx := range validIdx {
+		for _, origIdx := range validIdx {
 			results[origIdx] = Breakpoint{
-				ID:       k + 1,
-				Verified: true,
+				Verified: false,
+				Message:  "pending launch",
+				Source:   src,
+				Line:     rawBPs[origIdx].Line,
+			}
+		}
+		return results, nil
+	}
+
+	if !scriptLoaded {
+		_, _ = dbg.SetBreakpoints(scriptName, nil)
+		for _, origIdx := range validIdx {
+			results[origIdx] = Breakpoint{
+				Verified: false,
+				Message:  fmt.Sprintf("script %q not loaded", scriptName),
 				Source:   src,
 				Line:     rawBPs[origIdx].Line,
 			}
@@ -563,9 +778,11 @@ func (s *Server) handleSetBreakpoints(req *Request) error {
 	s.stateMu.Lock()
 	s.pendingBPs[pendingKey] = pendingBPGroup{source: args.Source, bps: rawBPs}
 	dbg := s.dbg
+	launched := s.launched
 	s.stateMu.Unlock()
 
-	results, err := applyBreakpointsToController(dbg, scriptName, rawBPs, src)
+	scriptLoaded := !launched || s.hasLoadedScript(scriptName)
+	results, err := applyBreakpointsToController(dbg, scriptName, rawBPs, src, scriptLoaded)
 	if err != nil {
 		return s.sendErrorResponse(req, err.Error())
 	}
@@ -573,8 +790,8 @@ func (s *Server) handleSetBreakpoints(req *Request) error {
 }
 
 func (s *Server) handleConfigurationDone(req *Request) error {
-	s.emitMu.Lock()
-	defer s.emitMu.Unlock()
+	gate := s.setResumeGate()
+	defer s.clearResumeGate(gate)
 
 	s.stateMu.Lock()
 	if !s.launched || s.dbg == nil || s.prog == nil {
@@ -589,7 +806,9 @@ func (s *Server) handleConfigurationDone(req *Request) error {
 	dbg := s.dbg
 	prog := s.prog
 	execOpts := s.execOpts
-	s.wg.Add(2)
+	evQ := s.evQ
+	stopCh := s.sessionStopCh
+	s.wg.Add(3)
 	s.stateMu.Unlock()
 
 	errCh := make(chan error, 1)
@@ -603,7 +822,12 @@ func (s *Server) handleConfigurationDone(req *Request) error {
 
 	go func() {
 		defer s.wg.Done()
-		s.forwardEvents(dbg, errCh)
+		s.forwardEvents(dbg, errCh, evQ)
+	}()
+
+	go func() {
+		defer s.wg.Done()
+		s.emitQueuedEvents(evQ, stopCh)
 	}()
 
 	return s.sendResponse(req, nil)
@@ -616,7 +840,8 @@ func (s *Server) isDisconnecting() bool {
 	return disc
 }
 
-func (s *Server) forwardEvents(dbg *vm.DebugController, errCh <-chan error) {
+func (s *Server) forwardEvents(dbg *vm.DebugController, errCh <-chan error, evQ *dapEventQueue) {
+	defer evQ.close()
 	for {
 		ev, ok, err := dbg.WaitStop(context.Background())
 		if err != nil || !ok {
@@ -635,11 +860,7 @@ func (s *Server) forwardEvents(dbg *vm.DebugController, errCh <-chan error) {
 		if ev.BreakpointID > 0 {
 			body.HitBreakpointIDs = []int{ev.BreakpointID}
 		}
-		s.emitMu.Lock()
-		if !s.isDisconnecting() {
-			_ = s.sendEvent("stopped", body)
-		}
-		s.emitMu.Unlock()
+		evQ.push("stopped", body)
 	}
 
 	execErr := <-errCh
@@ -650,21 +871,26 @@ func (s *Server) forwardEvents(dbg *vm.DebugController, errCh <-chan error) {
 	exitCode := 0
 	if execErr != nil && !errors.Is(execErr, vm.ErrDebugStopped) {
 		exitCode = 1
-	}
-
-	s.emitMu.Lock()
-	defer s.emitMu.Unlock()
-	if s.isDisconnecting() {
-		return
-	}
-	if execErr != nil && !errors.Is(execErr, vm.ErrDebugStopped) {
-		_ = s.sendEvent("output", OutputEventBody{
+		evQ.push("output", OutputEventBody{
 			Category: "stderr",
 			Output:   execErr.Error() + "\n",
 		})
 	}
-	_ = s.sendEvent("exited", ExitedEventBody{ExitCode: exitCode})
-	_ = s.sendEvent("terminated", nil)
+	evQ.push("exited", ExitedEventBody{ExitCode: exitCode})
+	evQ.push("terminated", nil)
+}
+
+func (s *Server) emitQueuedEvents(evQ *dapEventQueue, stopCh <-chan struct{}) {
+	for {
+		ev, ok := evQ.pop(stopCh)
+		if !ok {
+			return
+		}
+		if !s.waitResumeGate(stopCh) || s.isDisconnecting() {
+			return
+		}
+		_ = s.sendEvent(ev.name, ev.body)
+	}
 }
 
 func mapStopReasonToDAP(reason vm.StopReason) string {
@@ -749,17 +975,7 @@ func (s *Server) handleStackTrace(req *Request) error {
 	}
 
 	total := len(frames)
-	start := args.StartFrame
-	if start < 0 {
-		start = 0
-	}
-	if start > total {
-		start = total
-	}
-	end := total
-	if args.Levels > 0 && start+args.Levels < end {
-		end = start + args.Levels
-	}
+	start, end := clampSliceRange(total, args.StartFrame, args.Levels)
 
 	dapFrames := make([]StackFrame, 0, end-start)
 	for _, fr := range frames[start:end] {
@@ -886,21 +1102,26 @@ func (s *Server) expandContainerVars(data any) []Variable {
 	}
 }
 
+func clampSliceRange(total, start, count int) (int, int) {
+	if start < 0 {
+		start = 0
+	}
+	if start > total {
+		start = total
+	}
+	end := total
+	if count > 0 && count < end-start {
+		end = start + count
+	}
+	return start, end
+}
+
 func sliceVariables(vars []Variable, start, count int) []Variable {
 	if vars == nil {
 		return []Variable{}
 	}
-	if start < 0 {
-		start = 0
-	}
-	if start > len(vars) {
-		return []Variable{}
-	}
-	end := len(vars)
-	if count > 0 && start+count < end {
-		end = start + count
-	}
-	return vars[start:end]
+	s, e := clampSliceRange(len(vars), start, count)
+	return vars[s:e]
 }
 
 func formatDAPRawValue(v any) string {
@@ -974,8 +1195,9 @@ func (s *Server) handleResume(req *Request, action vm.StepAction) error {
 	if dbg == nil {
 		return s.sendErrorResponse(req, "no active debug session")
 	}
-	s.emitMu.Lock()
-	defer s.emitMu.Unlock()
+
+	gate := s.setResumeGate()
+	defer s.clearResumeGate(gate)
 
 	if err := dbg.Resume(action); err != nil {
 		return s.sendErrorResponse(req, err.Error())
@@ -1000,13 +1222,23 @@ func (s *Server) shutdownSession(markDisconnecting bool) {
 	}
 	dbg := s.dbg
 	cancel := s.sessionCancel
+	evQ := s.evQ
+	stopCh := s.sessionStopCh
 	s.dbg = nil
 	s.prog = nil
+	s.evQ = nil
+	s.sessionStopCh = nil
 	s.launched = false
 	s.configured = false
 	s.sessionCancel = nil
 	s.stateMu.Unlock()
 
+	if stopCh != nil {
+		close(stopCh)
+	}
+	if evQ != nil {
+		evQ.close()
+	}
 	if cancel != nil {
 		cancel()
 	}

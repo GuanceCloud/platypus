@@ -22,6 +22,7 @@ type Position struct {
 type PlError struct {
 	PosChain []Position `json:"pos_chain"`
 	Err      string     `json:"error"`
+	Cause    error      `json:"-"`
 }
 
 type PlErrors []PlError
@@ -34,7 +35,24 @@ func (e PlErrors) Error() string {
 	return strings.Join(errs, "\n")
 }
 
+func (e *PlError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
 func (e *PlError) Error() string {
+	if e == nil {
+		return ""
+	}
+	msg := e.Err
+	if msg == "" && e.Cause != nil {
+		msg = e.Cause.Error()
+	}
+	if len(e.PosChain) == 0 {
+		return msg
+	}
 	var b strings.Builder
 	for i, pos := range e.PosChain {
 		if i > 0 {
@@ -43,7 +61,7 @@ func (e *PlError) Error() string {
 		_, _ = fmt.Fprintf(&b, "%s:%d:%d:", pos.File, pos.Ln, pos.Col)
 		if i == 0 {
 			b.WriteByte(' ')
-			b.WriteString(e.Err)
+			b.WriteString(msg)
 		}
 	}
 	return b.String()
@@ -63,6 +81,7 @@ func (e *PlError) Copy() *PlError {
 	return &PlError{
 		Err:      e.Err,
 		PosChain: append([]Position{}, e.PosChain...),
+		Cause:    e.Cause,
 	}
 }
 
@@ -77,5 +96,24 @@ func NewErr(file string, pos token.LnColPos, err string) *PlError {
 			},
 		},
 		Err: err,
+	}
+}
+
+func NewErrWithCause(file string, pos token.LnColPos, cause error) *PlError {
+	msg := ""
+	if cause != nil {
+		msg = cause.Error()
+	}
+	return &PlError{
+		PosChain: []Position{
+			{
+				File: file,
+				Ln:   pos.Ln,
+				Col:  pos.Col,
+				Pos:  int(pos.Pos),
+			},
+		},
+		Err:   msg,
+		Cause: cause,
 	}
 }

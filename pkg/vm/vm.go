@@ -21,16 +21,19 @@ import (
 )
 
 const (
-	defaultMaxCallDepth   = 64
-	defaultMaxStringBytes = 64 << 20 // 64 MiB safety cap against string-doubling DoS
-	maxPooledRegs         = 4096
-	maxPooledFrames       = 64
-	maxPooledIters        = 16
-	maxPooledIterKeys     = 256
-	maxPooledMultiBuf     = 64
-	maxPooledRefProgs     = 32
-	signalCheckStride     = 64 // power of 2: batch Signal/SignalV2 checks on loop back-edges
-	runeErrorStr          = string(utf8.RuneError)
+	defaultMaxCallDepth      = 64
+	defaultMaxStringBytes    = 64 << 20 // 64 MiB safety cap against string-doubling DoS
+	defaultMaxContainerElems = 1 << 20  // 1M container elements safety cap against container OOM
+	maxPooledRegs            = 4096
+	maxPooledFrames          = 64
+	maxPooledIters           = 16
+	maxPooledIterKeys        = 256
+	maxPooledMultiBuf        = 64
+	maxPooledRefProgs        = 32
+	signalCheckStride        = 64 // power of 2: batch Signal/SignalV2 checks on loop back-edges
+	bulkWorkFuelStride       = 64 // elements per fuel unit on bulk OpSlice / OpForIterNew work
+	bridgeTier1DstCap        = int(MultiBufRetCount - 1)
+	runeErrorStr             = string(utf8.RuneError)
 )
 
 const (
@@ -43,6 +46,7 @@ const (
 	optFlagPrivateV2
 	optFlagLegacyV1
 	optFlagLegacyV2
+	optFlagSlotInputAuto
 )
 
 var (
@@ -52,6 +56,10 @@ var (
 	ErrCallDepthExceeded = errors.New("vm max call depth exceeded")
 	// ErrMemoryLimitExceeded is returned when a script exceeds its string/memory allocation budget.
 	ErrMemoryLimitExceeded = errors.New("vm memory limit exceeded")
+	// ErrContainerDepthExceeded is returned when container conversion exceeds maxContainerDepth.
+	ErrContainerDepthExceeded = errors.New("container nesting depth exceeded")
+	// ErrInvalidContainerRef is returned when a list or map handle references an invalid ObjectStore slot.
+	ErrInvalidContainerRef = errors.New("invalid container reference")
 )
 
 // SlotInput is an optional zero-boxing input interface that hosts (such as
@@ -63,18 +71,19 @@ type SlotInput interface {
 
 // ExecOptions provides per-execution host bindings and sandbox budgets.
 type ExecOptions struct {
-	Input          runtime.Input
-	SlotInput      SlotInput // optional zero-boxing fast path; also auto-detected if Input implements SlotInput
-	HostPoint      any       // optional direct host point (e.g. ptinput.PlInputPt / *ptinput.PointView)
-	Signal         runtime.Signal
-	SignalV2       runtimev2.Signal
-	Fuel           int64 // <= 0 means unlimited
-	MaxCallDepth   int   // <= 0 defaults to 64
-	MaxStringBytes int   // <= 0 defaults to 64 MiB
-	Private        map[string]any
-	PrivateV2      map[runtimev2.TaskP]any
-	LegacyV1Funcs  map[string]runtime.FuncCall
-	LegacyV2Funcs  map[string]*runtimev2.Fn
+	Input             runtime.Input
+	SlotInput         SlotInput // optional zero-boxing fast path; also auto-detected if Input implements SlotInput
+	HostPoint         any       // optional direct host point (e.g. ptinput.PlInputPt / *ptinput.PointView)
+	Signal            runtime.Signal
+	SignalV2          runtimev2.Signal
+	Fuel              int64 // <= 0 means unlimited
+	MaxCallDepth      int   // <= 0 defaults to 64
+	MaxStringBytes    int   // <= 0 defaults to 64 MiB
+	MaxContainerElems int   // <= 0 defaults to 1 << 20 (1,048,576 elements)
+	Private           map[string]any
+	PrivateV2         map[runtimev2.TaskP]any
+	LegacyV1Funcs     map[string]runtime.FuncCall
+	LegacyV2Funcs     map[string]*runtimev2.Fn
 }
 
 type dynLocalEntry struct {
@@ -84,26 +93,79 @@ type dynLocalEntry struct {
 }
 
 type iterState struct {
-	kind     Kind
-	list     []Value
-	hostList []any    // non-nil when iterating a lazy host []any
-	keys     []string // scratch slice reused across map iterations
-	mapRef   uint32   // ObjectStore map handle for OpForIterNxtKV
-	str      string   // source string for zero-alloc UTF-8 rune cursor
-	idx      int      // element index for list/map; byte offset for string
-	runeIdx  int      // rune index for OpForIterNxtKV over string
-	active   bool
+	kind    Kind
+	list    []Value  // immutable Program.ConstLists slice when objRef == 0
+	keys    []string // scratch slice reused across map iterations
+	objRef  uint32   // ObjectStore list/map handle (live lookup avoids stale slice on GetList detach)
+	str     string   // source string for zero-alloc UTF-8 rune cursor
+	idx     int      // element index for list/map; byte offset for string
+	runeIdx int      // rune index for OpForIterNxtKV over string
+}
+
+func (st *iterState) nextListElem(store *ObjectStore) (int, Value, bool) {
+	idx := st.idx
+	if st.objRef != 0 {
+		refIdx := st.objRef - 1
+		if int(refIdx) >= len(store.listSlots) {
+			st.objRef = 0
+			return 0, Value{}, false
+		}
+		lslot := &store.listSlots[refIdx]
+		if lslot.flags&listFlagHost != 0 {
+			host := lslot.host
+			if idx >= len(host) {
+				st.objRef = 0
+				return 0, Value{}, false
+			}
+			st.idx = idx + 1
+			return idx, store.boxHostElem(host[idx]), true
+		}
+		list := store.Lists[refIdx]
+		if idx >= len(list) {
+			st.objRef = 0
+			return 0, Value{}, false
+		}
+		st.idx = idx + 1
+		return idx, list[idx], true
+	}
+	if idx >= len(st.list) {
+		st.list = nil
+		return 0, Value{}, false
+	}
+	st.idx = idx + 1
+	return idx, st.list[idx], true
+}
+
+func (st *iterState) nextRune() (int, string, bool) {
+	if st.idx >= len(st.str) {
+		st.str = ""
+		return 0, "", false
+	}
+	rIdx := st.runeIdx
+	st.runeIdx = rIdx + 1
+	if st.str[st.idx] < utf8.RuneSelf {
+		ch := st.str[st.idx : st.idx+1]
+		st.idx++
+		return rIdx, ch, true
+	}
+	r, size := utf8.DecodeRuneInString(st.str[st.idx:])
+	var ch string
+	if r == utf8.RuneError && size == 1 {
+		ch = runeErrorStr
+	} else {
+		ch = st.str[st.idx : st.idx+size]
+	}
+	st.idx += size
+	return rIdx, ch, true
 }
 
 func (st *iterState) reset() {
 	st.kind = KindUnbound
 	st.list = nil
-	st.hostList = nil
-	st.mapRef = 0
+	st.objRef = 0
 	st.str = ""
 	st.idx = 0
 	st.runeIdx = 0
-	st.active = false
 	if cap(st.keys) > maxPooledIterKeys {
 		st.keys = nil
 	} else {
@@ -119,27 +181,34 @@ func (st *iterState) reset() {
 // or Acquire()/Release() for concurrency-safe pooling.
 type VM struct {
 	// Hot per-execution state grouped together for cache locality.
-	regs           []Value
-	regHigh        int
-	frames         []CallFrame
-	prog           *Program
-	input          runtime.Input
-	slotInput      SlotInput
-	hostPoint      any
-	signal         runtime.Signal
-	signalV2       runtimev2.Signal
-	fuel           int64
-	maxCallDepth   int
-	maxStringBytes int
-	optMask        uint16
-	fuelEnabled    bool
-	exited         bool
-	frameExited    bool
-	dirty          bool
-	hasColdState   bool
-	inHostCall     bool
-	hostCallPC     uint32
-	batchOptsDirty bool
+	regs              []Value
+	regHigh           int
+	frames            []CallFrame
+	prog              *Program
+	input             runtime.Input
+	slotInput         SlotInput
+	hostPoint         any
+	signal            runtime.Signal
+	signalV2          runtimev2.Signal
+	fuel              int64
+	maxCallDepth      int
+	maxStringBytes    int
+	maxContainerElems int
+	containerElems    int
+	optMask           uint16
+	fuelEnabled       bool
+	exited            bool
+	frameExited       bool
+	dirty             bool
+	hasColdState      bool
+	inHostCall        bool
+	hostCallPC        uint32
+	batchOptsDirty    bool
+
+	activeBuiltinSite      *CallSite
+	activeBuiltinDst       []Value
+	activeBuiltinWroteMask uint64 // bit i marks direct slot i written via SetCallResult/WriteCallResults (i < 64)
+	activeBuiltinWroteHi   map[int]struct{}
 
 	Objects ObjectStore
 	iters   []iterState
@@ -160,14 +229,20 @@ type VM struct {
 	multiScratchBusy  bool
 	multiScratch      [16]Value
 
-	mergedV1Funcs map[string]runtime.FuncCall
-	mergedV2Funcs map[string]*runtimev2.Fn
-	batchOpts     ExecOptions
+	mergedV1Prog   *Program
+	mergedV1Funcs  map[string]runtime.FuncCall
+	mergedV1ByProg map[*Program]map[string]runtime.FuncCall
+	mergedV2Prog   *Program
+	mergedV2Funcs  map[string]*runtimev2.Fn
+	mergedV2ByProg map[*Program]map[string]*runtimev2.Fn
+	batchOpts      ExecOptions
 
-	bridgeV1     *runtime.Task
-	bridgeV1Busy bool
-	bridgeV2     *runtimev2.Task
-	bridgeV2Busy bool
+	bridgeV1      *runtime.Task
+	bridgeV1Busy  bool
+	bridgeV2      *runtimev2.Task
+	bridgeV2Busy  bool
+	bridgeDstBuf  []Value
+	bridgeDstBusy bool
 
 	debugHook    func(v *VM, curPC uint32, inst Inst) error
 	debugErrHook func(v *VM, err error)
@@ -479,18 +554,20 @@ func (v *VM) ResolveKey(name string) (Value, bool) {
 	if val, ok := v.GetLocal(name); ok {
 		return val, true
 	}
+	slotQueried := false
 	if v.slotInput != nil {
 		targetProg := v.prog
 		if len(v.refProgs) > 0 {
 			targetProg = v.refProgs[0]
 		}
 		if slot, ok := targetProg.KeyIndex(name); ok {
+			slotQueried = true
 			if sv, found := v.slotInput.GetSlot(slot); found {
 				return sv, true
 			}
 		}
 	}
-	if v.input != nil {
+	if v.input != nil && (!slotQueried || v.optMask&optFlagSlotInputAuto == 0) {
 		if raw, dt, err := v.input.Get(name); err == nil {
 			return v.boxInputValue(raw, dt), true
 		}
@@ -552,12 +629,86 @@ func (v *VM) rangeActiveLocals(fn func(name string, val Value)) {
 	}
 }
 
+func (v *VM) markActiveBuiltinSlot(idx int) {
+	if idx < 64 {
+		v.activeBuiltinWroteMask |= uint64(1) << uint(idx)
+		return
+	}
+	if v.activeBuiltinWroteHi == nil {
+		v.activeBuiltinWroteHi = make(map[int]struct{}, 4)
+	}
+	v.activeBuiltinWroteHi[idx] = struct{}{}
+	v.hasColdState = true
+}
+
+func mergeUnwrittenBuiltinDst(target, orig []Value, n int, wroteMask uint64, wroteHi map[int]struct{}) {
+	if len(target) == 0 || len(orig) == 0 || &target[0] == &orig[0] || n <= 0 {
+		return
+	}
+	limit := n
+	if len(orig) < limit {
+		limit = len(orig)
+	}
+	if len(target) < limit {
+		limit = len(target)
+	}
+	if wroteMask == 0 && wroteHi == nil {
+		copy(target[:limit], orig[:limit])
+		return
+	}
+	for i := 0; i < limit; i++ {
+		if i < 64 {
+			if wroteMask&(uint64(1)<<uint(i)) != 0 {
+				continue
+			}
+		} else if wroteHi != nil {
+			if _, ok := wroteHi[i]; ok {
+				continue
+			}
+		}
+		target[i] = orig[i]
+	}
+}
+
+func (v *VM) ensureActiveBuiltinDst(needed int) {
+	if needed <= len(v.activeBuiltinDst) {
+		return
+	}
+	newCap := len(v.activeBuiltinDst) * 2
+	if newCap < needed {
+		newCap = needed
+	}
+	next := make([]Value, newCap)
+	copy(next, v.activeBuiltinDst)
+	v.activeBuiltinDst = next
+}
+
+func (v *VM) markActiveBuiltinRange(limit int) {
+	if limit <= 0 {
+		return
+	}
+	if limit >= 64 {
+		v.activeBuiltinWroteMask = ^uint64(0)
+		for i := 64; i < limit; i++ {
+			v.markActiveBuiltinSlot(i)
+		}
+		return
+	}
+	v.activeBuiltinWroteMask |= (uint64(1) << uint(limit)) - 1
+}
+
 // SetCallResult writes val into result slot idx for a RawBuiltinFunc call site.
 func (v *VM) SetCallResult(site *CallSite, idx int, val Value) bool {
 	if site == nil || idx < 0 || len(v.frames) == 0 {
 		return false
 	}
 	if site.RetCount == MultiBufRetCount {
+		if site == v.activeBuiltinSite {
+			v.ensureActiveBuiltinDst(idx + 1)
+			v.activeBuiltinDst[idx] = val
+			v.markActiveBuiltinSlot(idx)
+			return true
+		}
 		v.multiBuf = append(v.multiBuf, val)
 		v.hasColdState = true
 		return true
@@ -571,33 +722,51 @@ func (v *VM) SetCallResult(site *CallSite, idx int, val Value) bool {
 		return false
 	}
 	v.regs[dstIdx] = val
+	if site == v.activeBuiltinSite {
+		v.markActiveBuiltinSlot(idx)
+	}
 	return true
 }
 
-// WriteCallResults writes all return values for a RawBuiltinFunc call site
+// WriteCallResults writes return values for a RawBuiltinFunc call site
 // into either the caller's register window or the dynamic multi-return buffer.
+// Returns the number of values actually written.
 func (v *VM) WriteCallResults(site *CallSite, vals []Value) int {
 	if site == nil || len(vals) == 0 || len(v.frames) == 0 {
-		return len(vals)
+		return 0
 	}
 	if site.RetCount == MultiBufRetCount {
+		if site == v.activeBuiltinSite {
+			v.ensureActiveBuiltinDst(len(vals))
+			copy(v.activeBuiltinDst[:len(vals)], vals)
+			v.markActiveBuiltinRange(len(vals))
+			return len(vals)
+		}
 		v.multiBuf = append(v.multiBuf, vals...)
 		v.hasColdState = true
 		return len(vals)
 	}
 	if site.RetBase == NoReg || site.RetCount == 0 {
-		return len(vals)
+		return 0
 	}
 	frame := &v.frames[len(v.frames)-1]
 	base := int(frame.Base) + int(site.RetBase)
+	if base < 0 || base >= len(v.regs) {
+		return 0
+	}
 	limit := int(site.RetCount)
 	if len(vals) < limit {
 		limit = len(vals)
 	}
-	if base+limit <= len(v.regs) {
-		copy(v.regs[base:base+limit], vals[:limit])
+	avail := len(v.regs) - base
+	if limit > avail {
+		limit = avail
 	}
-	return len(vals)
+	copy(v.regs[base:base+limit], vals[:limit])
+	if site == v.activeBuiltinSite && limit > 0 {
+		v.markActiveBuiltinRange(limit)
+	}
+	return limit
 }
 
 // CallRef invokes a linked child script (from Program.RefIndex / Program.Refs)
@@ -636,12 +805,12 @@ func (v *VM) CallRef(name string) error {
 
 func (v *VM) pushRefFrame(childProg *Program, curPC uint32, saveCallerPC uint32) error {
 	if len(v.frames) >= v.maxCallDepth {
-		return v.runErr(curPC, ErrCallDepthExceeded.Error())
+		return v.runErrCause(curPC, ErrCallDepthExceeded)
 	}
 	if v.fuelEnabled {
 		v.fuel--
 		if v.fuel < 0 {
-			return v.runErr(curPC, ErrFuelExhausted.Error())
+			return v.runErrCause(curPC, ErrFuelExhausted)
 		}
 	}
 	entry := childProg.Functions[0]
@@ -850,13 +1019,13 @@ func (v *VM) wrapBuiltinErr(curPC uint32, err error) error {
 		}
 		return plErr
 	}
-	return v.runErr(curPC, err.Error())
+	return v.runErrCause(curPC, err)
 }
 
 // Reset clears touched registers, frames, iterators, and containers with
 // bounded capacity guards to prevent oversized scripts from bloating the pool.
 func (v *VM) Reset() {
-	if !v.dirty {
+	if !v.dirty && !v.Objects.dirty && !v.hasColdState {
 		if v.batchOptsDirty {
 			v.batchOpts = ExecOptions{}
 			v.batchOptsDirty = false
@@ -928,10 +1097,16 @@ func (v *VM) Reset() {
 	v.fuelEnabled = false
 	v.maxCallDepth = 0
 	v.maxStringBytes = 0
+	v.maxContainerElems = 0
+	v.containerElems = 0
 	v.exited = false
 	v.frameExited = false
 	v.inHostCall = false
 	v.hostCallPC = 0
+	v.activeBuiltinSite = nil
+	v.activeBuiltinDst = nil
+	v.activeBuiltinWroteMask = 0
+	v.activeBuiltinWroteHi = nil
 	v.dirty = false
 }
 
@@ -991,11 +1166,15 @@ func (v *VM) resetColdState() {
 		v.multiScratchBusy = false
 	}
 
-	if v.mergedV1Funcs != nil {
+	if v.mergedV1Funcs != nil || v.mergedV1Prog != nil || v.mergedV1ByProg != nil {
 		v.mergedV1Funcs = nil
+		v.mergedV1Prog = nil
+		v.mergedV1ByProg = nil
 	}
-	if v.mergedV2Funcs != nil {
+	if v.mergedV2Funcs != nil || v.mergedV2Prog != nil || v.mergedV2ByProg != nil {
 		v.mergedV2Funcs = nil
+		v.mergedV2Prog = nil
+		v.mergedV2ByProg = nil
 	}
 	if v.bridgeV1 != nil {
 		runtime.PutContext(v.bridgeV1)
@@ -1006,6 +1185,11 @@ func (v *VM) resetColdState() {
 		runtimev2.PutTask(v.bridgeV2)
 		v.bridgeV2 = nil
 		v.bridgeV2Busy = false
+	}
+	if v.bridgeDstBuf != nil {
+		clearValueSlice(v.bridgeDstBuf)
+		v.bridgeDstBuf = nil
+		v.bridgeDstBusy = false
 	}
 	if v.debugHook != nil {
 		v.debugHook = nil
@@ -1069,6 +1253,32 @@ func (v *VM) runErr(pc uint32, msg string) error {
 	return errchain.NewErr(name, v.posAt(pc), msg)
 }
 
+func (v *VM) runErrCause(pc uint32, cause error) error {
+	if v.debugErrHook != nil && len(v.frames) > 0 {
+		v.frames[len(v.frames)-1].PC = pc
+	}
+	name := ""
+	if v.prog != nil {
+		name = v.prog.Name
+	}
+	return errchain.NewErrWithCause(name, v.posAt(pc), cause)
+}
+
+func (v *VM) chargeContainerElems(n int) error {
+	if v.maxContainerElems <= 0 {
+		return nil
+	}
+	cost := n
+	if cost < 1 {
+		cost = 1
+	}
+	if cost > v.maxContainerElems-v.containerElems {
+		return ErrMemoryLimitExceeded
+	}
+	v.containerElems += cost
+	return nil
+}
+
 // Execute runs a compiled Program from its entry function (FnID=0).
 func (v *VM) Execute(prog *Program, opts ExecOptions) error {
 	return v.executeOpts(prog, &opts)
@@ -1080,7 +1290,7 @@ func (v *VM) Execute(prog *Program, opts ExecOptions) error {
 // Execution stops at the first error returned.
 func (v *VM) ExecuteBatch(prog *Program, baseOpts ExecOptions, count int, bind func(i int, opts *ExecOptions)) error {
 	if prog == nil || len(prog.Code) == 0 || count <= 0 {
-		if v.dirty {
+		if v.dirty || v.Objects.dirty || v.hasColdState {
 			v.Reset()
 		}
 		return nil
@@ -1114,7 +1324,7 @@ func (v *VM) ExecuteBatch(prog *Program, baseOpts ExecOptions, count int, bind f
 
 func (v *VM) executeOpts(prog *Program, opts *ExecOptions) error {
 	if prog == nil || len(prog.Code) == 0 {
-		if v.dirty {
+		if v.dirty || v.Objects.dirty || v.hasColdState {
 			v.Reset()
 		}
 		return nil
@@ -1141,7 +1351,7 @@ func (v *VM) executeOpts(prog *Program, opts *ExecOptions) error {
 	} else if opts.Input != nil {
 		if si, ok := opts.Input.(SlotInput); ok {
 			v.slotInput = si
-			mask |= optFlagSlotInput
+			mask |= optFlagSlotInput | optFlagSlotInputAuto
 		}
 	}
 	if opts.HostPoint != nil {
@@ -1187,6 +1397,11 @@ func (v *VM) executeOpts(prog *Program, opts *ExecOptions) error {
 		v.maxStringBytes = opts.MaxStringBytes
 	} else {
 		v.maxStringBytes = defaultMaxStringBytes
+	}
+	if opts.MaxContainerElems > 0 {
+		v.maxContainerElems = opts.MaxContainerElems
+	} else {
+		v.maxContainerElems = defaultMaxContainerElems
 	}
 
 	entry := prog.Functions[0]
@@ -1245,14 +1460,26 @@ func (v *VM) runLoopRecover(minDepth int) (runErr error) {
 	prevInHostCall := v.inHostCall
 	prevHostCallPC := v.hostCallPC
 	prevScratchBusy := v.multiScratchBusy
+	prevBuiltinSite := v.activeBuiltinSite
+	prevBuiltinDst := v.activeBuiltinDst
+	prevBuiltinWroteMask := v.activeBuiltinWroteMask
+	prevBuiltinWroteHi := v.activeBuiltinWroteHi
+	prevActiveBridge := v.Objects.activeBridge
 	v.inHostCall = false
 	v.hostCallPC = 0
+	v.activeBuiltinSite = nil
+	v.activeBuiltinDst = nil
 	defer func() {
 		wasInHostCall := v.inHostCall
 		panicPC := v.hostCallPC
 		v.inHostCall = prevInHostCall
 		v.hostCallPC = prevHostCallPC
 		v.multiScratchBusy = prevScratchBusy
+		v.activeBuiltinSite = prevBuiltinSite
+		v.activeBuiltinDst = prevBuiltinDst
+		v.activeBuiltinWroteMask = prevBuiltinWroteMask
+		v.activeBuiltinWroteHi = prevBuiltinWroteHi
+		v.Objects.activeBridge = prevActiveBridge
 		if r := recover(); r != nil {
 			if wasInHostCall {
 				if !prevScratchBusy && v.multiScratchDirty {
@@ -1294,8 +1521,43 @@ func (v *VM) callUserFn(fnID uint32, args []Value) ([]Value, error) {
 	}
 
 	fnProto := v.prog.Functions[fnID]
-	if len(args) != int(fnProto.NumParams) {
-		return nil, fmt.Errorf("fn `%s` expects %d args, got %d", fnProto.Name, fnProto.NumParams, len(args))
+	numParams := int(fnProto.NumParams)
+	hasDefaults := len(fnProto.DefaultEntryPCs) > 0 &&
+		int(fnProto.MinParams) < numParams &&
+		len(fnProto.DefaultEntryPCs) == numParams-int(fnProto.MinParams)
+	minParams := numParams
+	if hasDefaults {
+		minParams = int(fnProto.MinParams)
+	}
+	if len(args) < minParams || len(args) > numParams {
+		if minParams == numParams {
+			return nil, fmt.Errorf("fn `%s` expects %d args, got %d", fnProto.Name, numParams, len(args))
+		}
+		return nil, fmt.Errorf("fn `%s` expects %d..%d args, got %d", fnProto.Name, minParams, numParams, len(args))
+	}
+	for i := 0; i < minParams; i++ {
+		if args[i].Kind == KindUnbound {
+			paramName := fmt.Sprintf("#%d", i)
+			if i < len(fnProto.ParamNames) && fnProto.ParamNames[i] != "" {
+				paramName = fnProto.ParamNames[i]
+			}
+			return nil, fmt.Errorf("fn `%s` missing required argument `%s`", fnProto.Name, paramName)
+		}
+	}
+
+	firstOmitted := len(args)
+	for i := minParams; i < len(args); i++ {
+		if args[i].Kind == KindUnbound {
+			firstOmitted = i
+			break
+		}
+	}
+	entryPC := fnProto.StartPC
+	if firstOmitted < numParams {
+		if !hasDefaults {
+			return nil, fmt.Errorf("fn `%s` expects %d args, got %d", fnProto.Name, numParams, len(args))
+		}
+		entryPC = fnProto.DefaultEntryPCs[firstOmitted-minParams]
 	}
 
 	entryDepth := len(v.frames)
@@ -1318,12 +1580,15 @@ func (v *VM) callUserFn(fnID uint32, args []Value) ([]Value, error) {
 	if len(args) > 0 {
 		copy(v.regs[calleeBase:calleeBase+uint32(len(args))], args)
 	}
+	for i := len(args); i < numParams; i++ {
+		v.regs[calleeBase+uint32(i)].SetUnbound()
+	}
 
 	mark := len(v.multiBuf)
 	v.hasColdState = true
 	v.frames = append(v.frames, CallFrame{
 		FnID:      fnID,
-		PC:        fnProto.StartPC,
+		PC:        entryPC,
 		Base:      calleeBase,
 		SavedHigh: savedHigh,
 		IterBase:  uint16(calleeIterBase),
@@ -1365,6 +1630,10 @@ func (v *VM) runLoopInner(minDepth int) error {
 	fuelEnabled := v.fuelEnabled
 	hasSignal := v.signal != nil || v.signalV2 != nil
 	hasGuard := fuelEnabled || hasSignal
+	if hasSignal && v.signalTriggered() {
+		v.exited = true
+		return nil
+	}
 
 reloadFrame:
 	prog = v.prog
@@ -1449,33 +1718,27 @@ reloadFrame:
 					continue
 				}
 			}
-			if len(v.refProgs) == 0 {
-				if v.slotInput != nil {
+			slotQueried := false
+			if v.slotInput != nil {
+				if len(v.refProgs) == 0 {
+					slotQueried = true
 					if sv, ok := v.slotInput.GetSlot(keyIdx); ok {
 						regs[dst] = sv
 						continue
 					}
-				} else if v.input != nil {
-					raw, dt, err := v.input.Get(keys[keyIdx])
-					if err == nil {
-						regs[dst] = v.boxInputValue(raw, dt)
+				} else if rootSlot, ok := v.refProgs[0].KeyIndex(keys[keyIdx]); ok {
+					slotQueried = true
+					if sv, found := v.slotInput.GetSlot(rootSlot); found {
+						regs[dst] = sv
 						continue
 					}
 				}
-			} else {
-				if v.input != nil {
-					raw, dt, err := v.input.Get(keys[keyIdx])
-					if err == nil {
-						regs[dst] = v.boxInputValue(raw, dt)
-						continue
-					}
-				} else if v.slotInput != nil {
-					if rootSlot, ok := v.refProgs[0].KeyIndex(keys[keyIdx]); ok {
-						if sv, found := v.slotInput.GetSlot(rootSlot); found {
-							regs[dst] = sv
-							continue
-						}
-					}
+			}
+			if v.input != nil && (!slotQueried || v.optMask&optFlagSlotInputAuto == 0) {
+				raw, dt, err := v.input.Get(keys[keyIdx])
+				if err == nil {
+					regs[dst] = v.boxInputValue(raw, dt)
+					continue
 				}
 			}
 			if inst.Aux() != 0 {
@@ -1523,7 +1786,7 @@ reloadFrame:
 			}
 			if lv.Kind == KindString && rv.Kind == KindString {
 				if v.maxStringBytes > 0 && len(lv.Str) > v.maxStringBytes-len(rv.Str) {
-					return v.runErr(curPC, ErrMemoryLimitExceeded.Error())
+					return v.runErrCause(curPC, ErrMemoryLimitExceeded)
 				}
 				regs[a].SetString(lv.Str + rv.Str)
 				continue
@@ -2042,11 +2305,14 @@ reloadFrame:
 			}
 
 		case OpCheckFuel:
+			if depthDelta := int(inst.A()); depthDelta > 0 && len(v.frames)+depthDelta > v.maxCallDepth {
+				return v.runErrCause(curPC, ErrCallDepthExceeded)
+			}
 			if hasGuard {
 				if fuelEnabled {
 					v.fuel--
 					if v.fuel < 0 {
-						return v.runErr(curPC, ErrFuelExhausted.Error())
+						return v.runErrCause(curPC, ErrFuelExhausted)
 					}
 				}
 				if hasSignal {
@@ -2081,15 +2347,15 @@ reloadFrame:
 					if fuelEnabled {
 						v.fuel--
 						if v.fuel < 0 {
-							return v.runErr(curPC, ErrFuelExhausted.Error())
+							return v.runErrCause(curPC, ErrFuelExhausted)
 						}
 					}
 					if hasSignal {
-						sigTick++
 						if sigTick&(signalCheckStride-1) == 0 && v.signalTriggered() {
 							v.exited = true
 							return nil
 						}
+						sigTick++
 					}
 				}
 				lim := int64(lv.Bits)
@@ -2118,6 +2384,9 @@ reloadFrame:
 
 		case OpNewList:
 			n := int(inst.B())
+			if err := v.chargeContainerElems(n); err != nil {
+				return v.runErrCause(curPC, err)
+			}
 			srcBase := base + uint32(inst.C())
 			ref, list := v.Objects.allocListArena(n)
 			copy(list, regs[srcBase:srcBase+uint32(n)])
@@ -2129,13 +2398,15 @@ reloadFrame:
 			}
 
 		case OpNewMapShape:
-			v.execNewMapShape(base+uint32(inst.A()), uint32(inst.B()), base+uint32(inst.C()))
+			if err := v.execNewMapShape(curPC, base+uint32(inst.A()), uint32(inst.B()), base+uint32(inst.C())); err != nil {
+				return err
+			}
 
 		case OpIndexGet:
 			a := base + uint32(inst.A())
 			obj := regs[base+uint32(inst.B())]
 			key := regs[base+uint32(inst.C())]
-			if obj.Kind == KindMap && key.Kind == KindString {
+			if obj.Kind == KindMap && key.Kind == KindString && obj.Ref > 0 && int(obj.Ref) <= len(v.Objects.mapSlots) {
 				if val, exists := v.Objects.MapGet(obj.Ref, key.Str); exists {
 					regs[a] = val
 					continue
@@ -2158,7 +2429,7 @@ reloadFrame:
 			}
 			val, err := v.execIndexGet(obj, key, inst.Aux() != 0)
 			if err != nil {
-				return v.runErr(curPC, err.Error())
+				return v.runErrCause(curPC, err)
 			}
 			regs[a] = val
 
@@ -2167,16 +2438,19 @@ reloadFrame:
 			key := regs[base+uint32(inst.B())]
 			val := regs[base+uint32(inst.C())]
 			if err := v.execIndexSet(obj, key, val); err != nil {
-				return v.runErr(curPC, err.Error())
+				return v.runErrCause(curPC, err)
 			}
 
 		case OpSlice:
 			a := base + uint32(inst.A())
 			obj := regs[base+uint32(inst.B())]
 			spec := prog.SliceSpecs[inst.C()]
-			res, err := v.execSlice(obj, spec, regs, base)
+			res, err := v.execSlice(obj, spec, regs, base, hasSignal)
 			if err != nil {
-				return v.runErr(curPC, err.Error())
+				return v.runErrCause(curPC, err)
+			}
+			if v.exited {
+				return nil
 			}
 			regs[a] = res
 
@@ -2189,20 +2463,42 @@ reloadFrame:
 			st := &v.iters[slot]
 			// Preserve st.keys scratch capacity across map iterations.
 			st.list = nil
-			st.hostList = nil
-			st.mapRef = 0
+			st.objRef = 0
 			st.str = ""
 			st.idx = 0
 			st.runeIdx = 0
 			st.kind = obj.Kind
-			st.active = true
 			switch obj.Kind {
 			case KindList:
-				list, hostList, _ := v.Objects.listIterTarget(obj)
-				st.list = list
-				st.hostList = hostList
+				if obj.Flags&ValueFlagConstList != 0 {
+					list, _, _ := v.Objects.listIterTarget(obj)
+					st.list = list
+				} else {
+					if obj.Ref == 0 || int(obj.Ref) > len(v.Objects.listSlots) {
+						return v.runErrCause(curPC, ErrInvalidContainerRef)
+					}
+					st.objRef = obj.Ref
+				}
 			case KindMap:
-				n, _ := v.Objects.MapLen(obj.Ref)
+				n, ok := v.Objects.MapLen(obj.Ref)
+				if !ok {
+					return v.runErrCause(curPC, ErrInvalidContainerRef)
+				}
+				if n > 0 && hasGuard {
+					if hasSignal && v.signalTriggered() {
+						v.exited = true
+						return nil
+					}
+					if fuelEnabled && n > 1 {
+						sortCost := int64(n) * int64(bits.Len(uint(n))) / bulkWorkFuelStride
+						if sortCost > 0 {
+							v.fuel -= sortCost
+							if v.fuel < 0 {
+								return v.runErrCause(curPC, ErrFuelExhausted)
+							}
+						}
+					}
+				}
 				for i := range st.keys {
 					st.keys[i] = ""
 				}
@@ -2216,11 +2512,10 @@ reloadFrame:
 				if !alreadySorted && len(st.keys) > 1 {
 					sortStringsInPlace(st.keys)
 				}
-				st.mapRef = obj.Ref
+				st.objRef = obj.Ref
 			case KindString:
 				st.str = obj.Str
 			default:
-				st.active = false
 				return v.runErr(curPC, fmt.Sprintf("cannot iterate over %s", obj.Kind))
 			}
 
@@ -2230,57 +2525,31 @@ reloadFrame:
 			dst := base + uint32(inst.B())
 			switch st.kind {
 			case KindList:
-				if st.hostList != nil {
-					if st.idx >= len(st.hostList) {
-						st.active = false
-						st.hostList = nil
-						pc = uint32(inst.C())
-						continue
-					}
-					regs[dst] = v.Objects.boxHostElem(st.hostList[st.idx])
-					st.idx++
-					continue
-				}
-				if st.idx >= len(st.list) {
-					st.active = false
-					st.list = nil
+				_, elem, ok := st.nextListElem(&v.Objects)
+				if !ok {
 					pc = uint32(inst.C())
 					continue
 				}
-				regs[dst] = st.list[st.idx]
-				st.idx++
+				regs[dst] = elem
 			case KindMap:
 				if st.idx >= len(st.keys) {
-					st.active = false
 					for i := range st.keys {
 						st.keys[i] = ""
 					}
 					st.keys = st.keys[:0]
-					st.mapRef = 0
+					st.objRef = 0
 					pc = uint32(inst.C())
 					continue
 				}
 				regs[dst].SetString(st.keys[st.idx])
 				st.idx++
 			case KindString:
-				if st.idx >= len(st.str) {
-					st.active = false
-					st.str = ""
+				_, ch, ok := st.nextRune()
+				if !ok {
 					pc = uint32(inst.C())
 					continue
 				}
-				if st.str[st.idx] < utf8.RuneSelf {
-					regs[dst].SetString(st.str[st.idx : st.idx+1])
-					st.idx++
-				} else {
-					r, size := utf8.DecodeRuneInString(st.str[st.idx:])
-					if r == utf8.RuneError && size == 1 {
-						regs[dst].SetString(runeErrorStr)
-					} else {
-						regs[dst].SetString(st.str[st.idx : st.idx+size])
-					}
-					st.idx += size
-				}
+				regs[dst].SetString(ch)
 			}
 
 		case OpForIterNxtKV:
@@ -2291,67 +2560,39 @@ reloadFrame:
 			_ = regs[valDst]
 			switch st.kind {
 			case KindList:
-				if st.hostList != nil {
-					if st.idx >= len(st.hostList) {
-						st.active = false
-						st.hostList = nil
-						pc = uint32(inst.C())
-						continue
-					}
-					regs[keyDst].SetInt(int64(st.idx))
-					regs[valDst] = v.Objects.boxHostElem(st.hostList[st.idx])
-					st.idx++
-					continue
-				}
-				if st.idx >= len(st.list) {
-					st.active = false
-					st.list = nil
+				idx, elem, ok := st.nextListElem(&v.Objects)
+				if !ok {
 					pc = uint32(inst.C())
 					continue
 				}
-				regs[keyDst].SetInt(int64(st.idx))
-				regs[valDst] = st.list[st.idx]
-				st.idx++
+				regs[keyDst].SetInt(int64(idx))
+				regs[valDst] = elem
 			case KindMap:
 				if st.idx >= len(st.keys) {
-					st.active = false
 					for i := range st.keys {
 						st.keys[i] = ""
 					}
 					st.keys = st.keys[:0]
-					st.mapRef = 0
+					st.objRef = 0
 					pc = uint32(inst.C())
 					continue
 				}
 				k := st.keys[st.idx]
 				regs[keyDst].SetString(k)
-				val, ok := v.Objects.MapGet(st.mapRef, k)
+				val, ok := v.Objects.MapGet(st.objRef, k)
 				if !ok {
 					val = NilValue()
 				}
 				regs[valDst] = val
 				st.idx++
 			case KindString:
-				if st.idx >= len(st.str) {
-					st.active = false
-					st.str = ""
+				rIdx, ch, ok := st.nextRune()
+				if !ok {
 					pc = uint32(inst.C())
 					continue
 				}
-				regs[keyDst].SetInt(int64(st.runeIdx))
-				st.runeIdx++
-				if st.str[st.idx] < utf8.RuneSelf {
-					regs[valDst].SetString(st.str[st.idx : st.idx+1])
-					st.idx++
-				} else {
-					r, size := utf8.DecodeRuneInString(st.str[st.idx:])
-					if r == utf8.RuneError && size == 1 {
-						regs[valDst].SetString(runeErrorStr)
-					} else {
-						regs[valDst].SetString(st.str[st.idx : st.idx+size])
-					}
-					st.idx += size
-				}
+				regs[keyDst].SetInt(int64(rIdx))
+				regs[valDst].SetString(ch)
 			}
 
 		case OpCallBuiltin:
@@ -2367,6 +2608,7 @@ reloadFrame:
 			var dst []Value
 			isMultiBuf := site.RetCount == MultiBufRetCount
 			useScratch := false
+			var dstRegBase uint32
 			if isMultiBuf {
 				v.hasColdState = true
 				capNeeded := int(site.RetBase)
@@ -2381,12 +2623,41 @@ reloadFrame:
 			} else if site.RetBase != NoReg && site.RetCount > 0 {
 				rb := base + uint32(site.RetBase)
 				rbEnd := rb + uint32(site.RetCount)
+				dstRegBase = rb
 				dst = regs[rb:rbEnd:rbEnd]
+			}
+			oldRegs := regs
+			prevSite := v.activeBuiltinSite
+			prevDst := v.activeBuiltinDst
+			prevWroteMask := v.activeBuiltinWroteMask
+			prevWroteHi := v.activeBuiltinWroteHi
+			trackBuiltinAPI := isMultiBuf || len(dst) > 0
+			if trackBuiltinAPI {
+				v.activeBuiltinSite = site
+				if isMultiBuf {
+					v.activeBuiltinDst = dst
+				}
+				v.activeBuiltinWroteMask = 0
+				v.activeBuiltinWroteHi = nil
 			}
 			v.inHostCall = true
 			v.hostCallPC = curPC
 			nRet, err := spec.Invoke(v, site, args, dst)
 			v.inHostCall = false
+			var wroteMask uint64
+			var wroteHi map[int]struct{}
+			finalDst := dst
+			if trackBuiltinAPI {
+				wroteMask = v.activeBuiltinWroteMask
+				wroteHi = v.activeBuiltinWroteHi
+				if isMultiBuf {
+					finalDst = v.activeBuiltinDst
+				}
+				v.activeBuiltinSite = prevSite
+				v.activeBuiltinDst = prevDst
+				v.activeBuiltinWroteMask = prevWroteMask
+				v.activeBuiltinWroteHi = prevWroteHi
+			}
 			regs = v.regs
 			frame = &v.frames[frameIdx]
 			if err != nil {
@@ -2410,6 +2681,13 @@ reloadFrame:
 				}
 				goto reloadFrame
 			}
+			// If a reentrant builtin (e.g., via v.CallRef) grew v.regs via ensureRegs,
+			// dst pointed into the old backing array; copy unwritten slots into the new v.regs.
+			if !isMultiBuf && len(dst) > 0 && nRet > 0 && len(regs) > 0 && len(oldRegs) > 0 && &regs[0] != &oldRegs[0] {
+				if int(dstRegBase) < len(regs) {
+					mergeUnwrittenBuiltinDst(regs[dstRegBase:], dst, nRet, wroteMask, wroteHi)
+				}
+			}
 			if isMultiBuf {
 				if err := v.checkCallRetCount(prog.Profile, site, nRet, curPC); err != nil {
 					v.releaseMultiScratch(useScratch)
@@ -2417,10 +2695,11 @@ reloadFrame:
 				}
 				if nRet > 0 {
 					copyN := nRet
-					if copyN > len(dst) {
-						copyN = len(dst)
+					if copyN > len(finalDst) {
+						copyN = len(finalDst)
 					}
-					v.multiBuf = append(v.multiBuf, dst[:copyN]...)
+					mergeUnwrittenBuiltinDst(finalDst, dst, copyN, wroteMask, wroteHi)
+					v.multiBuf = append(v.multiBuf, finalDst[:copyN]...)
 				} else {
 					v.multiBuf = append(v.multiBuf, NilValue())
 				}
@@ -2488,13 +2767,13 @@ reloadFrame:
 
 		case OpCallFn:
 			if len(v.frames) >= v.maxCallDepth {
-				return v.runErr(curPC, ErrCallDepthExceeded.Error())
+				return v.runErrCause(curPC, ErrCallDepthExceeded)
 			}
 			if hasGuard {
 				if fuelEnabled {
 					v.fuel--
 					if v.fuel < 0 {
-						return v.runErr(curPC, ErrFuelExhausted.Error())
+						return v.runErrCause(curPC, ErrFuelExhausted)
 					}
 				}
 				if hasSignal {
@@ -2712,7 +2991,7 @@ func execInConstSet(cs *ConstSet, lv *Value, negated uint8) uint64 {
 //go:noinline
 func (v *VM) checkConstStringBytes(curPC uint32, constIdx uint16) error {
 	if v.maxStringBytes > 0 && len(v.prog.Consts[constIdx].Str) > v.maxStringBytes {
-		return v.runErr(curPC, ErrMemoryLimitExceeded.Error())
+		return v.runErrCause(curPC, ErrMemoryLimitExceeded)
 	}
 	return nil
 }
@@ -2754,21 +3033,25 @@ func (v *VM) execForLoopSlow(
 	case KindBool:
 		regs[idxSlot].SetInt(iv.AsInt() + step)
 	default:
-		return v.runErr(curPC, formatValueError(ast.ADD, iv.Kind, KindInt).Error())
+		op := ast.ADD
+		if step < 0 {
+			op = ast.SUB
+		}
+		return v.runErr(curPC, formatValueError(op, iv.Kind, KindInt).Error())
 	}
 	if hasGuard {
 		if fuelEnabled {
 			v.fuel--
 			if v.fuel < 0 {
-				return v.runErr(curPC, ErrFuelExhausted.Error())
+				return v.runErrCause(curPC, ErrFuelExhausted)
 			}
 		}
 		if hasSignal {
-			*sigTick++
 			if *sigTick&(signalCheckStride-1) == 0 && v.signalTriggered() {
 				v.exited = true
 				return nil
 			}
+			*sigTick++
 		}
 	}
 	var cmpOp OpCode
@@ -2934,7 +3217,7 @@ func (v *VM) execIndexGet(obj, key Value, intermediate bool) (Value, error) {
 		}
 		length, ok := v.Objects.ListLen(obj)
 		if !ok {
-			return NilValue(), nil
+			return Value{}, ErrInvalidContainerRef
 		}
 		idx := int(key.Int())
 		if idx < 0 {
@@ -2950,6 +3233,9 @@ func (v *VM) execIndexGet(obj, key Value, intermediate bool) (Value, error) {
 		if key.Kind != KindString {
 			return Value{}, fmt.Errorf("map index must be string, got %s", key.Kind)
 		}
+		if obj.Ref == 0 || int(obj.Ref) > len(v.Objects.mapSlots) {
+			return Value{}, ErrInvalidContainerRef
+		}
 		val, exists := v.Objects.MapGet(obj.Ref, key.Str)
 		if !exists {
 			if intermediate {
@@ -2958,24 +3244,6 @@ func (v *VM) execIndexGet(obj, key Value, intermediate bool) (Value, error) {
 			return NilValue(), nil
 		}
 		return val, nil
-
-	case KindString:
-		// Legacy Pipeline v1 and Arbiter v2 reject string indexing with
-		// "unindexable type: str"; gate strictly by EvalProfile.
-		if v.prog == nil || v.prog.Profile == ProfilePipelineV1 || v.prog.Profile == ProfileArbiterV2 {
-			return Value{}, fmt.Errorf("unindexable type: %s", obj.Kind)
-		}
-		if key.Kind != KindInt {
-			return Value{}, fmt.Errorf("string index must be int, got %s", key.Kind)
-		}
-		idx := int(key.Int())
-		if idx < 0 {
-			idx = len(obj.Str) + idx
-		}
-		if idx < 0 || idx >= len(obj.Str) {
-			return Value{}, fmt.Errorf("string index out of range: %d", key.Int())
-		}
-		return StringValue(obj.Str[idx : idx+1]), nil
 
 	default:
 		return Value{}, fmt.Errorf("unindexable type: %s", obj.Kind)
@@ -2997,10 +3265,15 @@ func (v *VM) execIndexSet(obj, key, val Value) error {
 		if key.Kind != KindString {
 			return fmt.Errorf("map key must be string, got %s", key.Kind)
 		}
-		if !v.Objects.MapSet(obj.Ref, key.Str, val) {
-			return errors.New("invalid map reference")
+		if obj.Ref == 0 || int(obj.Ref) > len(v.Objects.mapSlots) {
+			return ErrInvalidContainerRef
 		}
-		return nil
+		if !v.Objects.MapHas(obj.Ref, key.Str) {
+			if err := v.chargeContainerElems(1); err != nil {
+				return err
+			}
+		}
+		return v.Objects.mapSetChecked(obj.Ref, key.Str, val)
 
 	default:
 		return fmt.Errorf("type %s does not support item assignment", obj.Kind)
@@ -3022,60 +3295,66 @@ func sliceCount(span int, step int64) int {
 	return 1 + int(int64(span-1)/step)
 }
 
-func (v *VM) execSlice(obj Value, spec SliceSpec, regs []Value, base uint32) (Value, error) {
+func resolveSliceBound(reg uint16, regs []Value, base uint32, len64 int64, allowNil bool, errMsg string, defPos, defNeg int64, step int64) (int64, error) {
+	if reg != NoReg {
+		bv := regs[base+uint32(reg)]
+		if !(allowNil && (bv.Kind == KindNil || bv.Kind == KindUnbound)) {
+			if bv.Kind != KindInt {
+				return 0, errors.New(errMsg)
+			}
+			val := bv.Int()
+			if val < 0 {
+				val = len64 + val
+			}
+			return val, nil
+		}
+	}
+	if step > 0 {
+		return defPos, nil
+	}
+	return defNeg, nil
+}
+
+func (v *VM) execSlice(obj Value, spec SliceSpec, regs []Value, base uint32, hasSignal bool) (Value, error) {
 	var length int
 	switch obj.Kind {
 	case KindString:
 		length = len(obj.Str)
 	case KindList:
-		length, _ = v.Objects.ListLen(obj)
+		var ok bool
+		length, ok = v.Objects.ListLen(obj)
+		if !ok {
+			return Value{}, ErrInvalidContainerRef
+		}
 	default:
 		return Value{}, errors.New("invalid obj type")
 	}
 
+	// Pipeline v1 treats nil bounds as omitted, matching pkg/engine/runtime.RunSliceExpr.
+	allowNilBounds := v.prog != nil && v.prog.Profile == ProfilePipelineV1
+
 	step := int64(1)
 	if spec.StepReg != NoReg {
 		sv := regs[base+uint32(spec.StepReg)]
-		if sv.Kind != KindInt {
-			return Value{}, errors.New("step type must be integer")
-		}
-		step = sv.Int()
-		if step == 0 {
-			return Value{}, errors.New("step must be non-zero")
+		if !(allowNilBounds && (sv.Kind == KindNil || sv.Kind == KindUnbound)) {
+			if sv.Kind != KindInt {
+				return Value{}, errors.New("step type must be integer")
+			}
+			step = sv.Int()
+			if step == 0 {
+				return Value{}, errors.New("step must be non-zero")
+			}
 		}
 	}
 
 	len64 := int64(length)
-	var start64 int64
-	if spec.StartReg != NoReg {
-		sv := regs[base+uint32(spec.StartReg)]
-		if sv.Kind != KindInt {
-			return Value{}, errors.New("start type must be integer")
-		}
-		start64 = sv.Int()
-		if start64 < 0 {
-			start64 = len64 + start64
-		}
-	} else if step > 0 {
-		start64 = 0
-	} else {
-		start64 = len64 - 1
+	start64, err := resolveSliceBound(spec.StartReg, regs, base, len64, allowNilBounds, "start type must be integer", 0, len64-1, step)
+	if err != nil {
+		return Value{}, err
 	}
-
-	var end64 int64
-	if spec.EndReg != NoReg {
-		ev := regs[base+uint32(spec.EndReg)]
-		if ev.Kind != KindInt {
-			return Value{}, errors.New("end type must be integer")
-		}
-		end64 = ev.Int()
-		if end64 < 0 {
-			end64 = len64 + end64
-		}
-	} else if step > 0 {
-		end64 = len64
-	} else {
-		end64 = -1
+	end64, err := resolveSliceBound(spec.EndReg, regs, base, len64, allowNilBounds, "end type must be integer", len64, -1, step)
+	if err != nil {
+		return Value{}, err
 	}
 
 	var startInt, endInt int
@@ -3089,6 +3368,9 @@ func (v *VM) execSlice(obj Value, spec SliceSpec, regs []Value, base uint32) (Va
 		if start64 >= end64 {
 			if obj.Kind == KindString {
 				return StringValue(""), nil
+			}
+			if err := v.chargeContainerElems(0); err != nil {
+				return Value{}, err
 			}
 			ref, _ := v.Objects.allocListArena(0)
 			return ListRefValue(ref), nil
@@ -3105,6 +3387,9 @@ func (v *VM) execSlice(obj Value, spec SliceSpec, regs []Value, base uint32) (Va
 		if start64 <= end64 {
 			if obj.Kind == KindString {
 				return StringValue(""), nil
+			}
+			if err := v.chargeContainerElems(0); err != nil {
+				return Value{}, err
 			}
 			ref, _ := v.Objects.allocListArena(0)
 			return ListRefValue(ref), nil
@@ -3125,6 +3410,20 @@ func (v *VM) execSlice(obj Value, spec SliceSpec, regs []Value, base uint32) (Va
 			span = startInt - endInt
 		}
 		n := sliceCount(span, step)
+		if v.maxStringBytes > 0 && n > v.maxStringBytes {
+			return Value{}, ErrMemoryLimitExceeded
+		}
+		if hasSignal && v.signalTriggered() {
+			v.exited = true
+			return Value{}, nil
+		}
+		if v.fuelEnabled {
+			fuelCost := int64((n + bulkWorkFuelStride - 1) / bulkWorkFuelStride)
+			v.fuel -= fuelCost
+			if v.fuel < 0 {
+				return Value{}, ErrFuelExhausted
+			}
+		}
 		buf := make([]byte, n)
 		idx := startInt
 		for k := 0; k < n; k++ {
@@ -3136,7 +3435,10 @@ func (v *VM) execSlice(obj Value, spec SliceSpec, regs []Value, base uint32) (Va
 		return StringValue(string(buf)), nil
 	}
 
-	list, hostList, _ := v.Objects.listIterTarget(obj)
+	list, hostList, ok := v.Objects.listIterTarget(obj)
+	if !ok {
+		return Value{}, ErrInvalidContainerRef
+	}
 	var span int
 	if step > 0 {
 		span = endInt - startInt
@@ -3144,6 +3446,20 @@ func (v *VM) execSlice(obj Value, spec SliceSpec, regs []Value, base uint32) (Va
 		span = startInt - endInt
 	}
 	n := sliceCount(span, step)
+	if err := v.chargeContainerElems(n); err != nil {
+		return Value{}, err
+	}
+	if hasSignal && v.signalTriggered() {
+		v.exited = true
+		return Value{}, nil
+	}
+	if v.fuelEnabled && n > 0 {
+		fuelCost := int64((n + bulkWorkFuelStride - 1) / bulkWorkFuelStride)
+		v.fuel -= fuelCost
+		if v.fuel < 0 {
+			return Value{}, ErrFuelExhausted
+		}
+	}
 	ref, out := v.Objects.allocListArena(n)
 	idx := startInt
 	if hostList != nil {

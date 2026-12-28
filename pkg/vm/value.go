@@ -264,7 +264,7 @@ const (
 	maxPooledExtSlots   = 64
 	maxPooledFreeMaps   = 8
 	maxPooledMapEntries = 16
-	maxContainerDepth   = 256
+	maxContainerDepth   = 512
 )
 
 type objKey struct {
@@ -297,8 +297,11 @@ type ObjectStore struct {
 	mapEntryArena     []mapEntry
 	mapEntryArenaUsed int
 
-	hostMapCache  map[uintptr]uint32
-	hostListCache map[fromAnyKey]uint32
+	hostMapCache     map[uintptr]uint32
+	hostListCache    map[fromAnyKey]uint32
+	hostSyncListRefs []uint32
+	hostSyncMapRefs  []uint32
+	activeBridge     *bridgeSyncState
 
 	freeMaps    []map[string]Value
 	mapPoolable uint64 // bit i marks Maps[i] (i < 64) eligible for cleared reuse on Reset
@@ -351,6 +354,7 @@ func (s *ObjectStore) GetList(ref uint32) ([]Value, bool) {
 		mat := make([]Value, len(host))
 		s.Lists[idx] = mat
 		slot.flags = listFlagHostSync
+		s.trackHostSyncList(ref)
 		for i, elem := range host {
 			mat[i] = s.boxHostElem(elem)
 		}
@@ -368,29 +372,54 @@ func (s *ObjectStore) GetList(ref uint32) ([]Value, bool) {
 }
 
 func (s *ObjectStore) SetList(ref uint32, list []Value) {
+	_ = s.setListChecked(ref, list)
+}
+
+func (s *ObjectStore) setListChecked(ref uint32, list []Value) error {
 	if ref == 0 || int(ref) > len(s.listSlots) {
-		return
+		return ErrInvalidContainerRef
 	}
 	if list == nil {
 		list = []Value{}
 	}
 	idx := ref - 1
-	s.Lists[idx] = list
 	slot := &s.listSlots[idx]
-	slot.flags &^= listFlagArena
 	if slot.flags&(listFlagHost|listFlagHostSync) != 0 {
 		host := slot.host
 		if len(list) == len(host) {
-			slot.flags = listFlagHostSync
-			for i, elem := range list {
-				host[i] = s.toAnyForHostWrite(elem, 0, nil)
+			var stackBuf [16]any
+			var converted []any
+			if len(list) <= len(stackBuf) {
+				converted = stackBuf[:len(list)]
+			} else {
+				converted = make([]any, len(list))
 			}
-		} else {
-			s.detachHostListCache(ref, host)
-			slot.flags = 0
-			slot.host = nil
+			for i, elem := range list {
+				goVal, err := s.toAnyForHostWrite(elem, 0, nil)
+				if err != nil {
+					return err
+				}
+				converted[i] = goVal
+			}
+			s.Lists[idx] = list
+			slot = &s.listSlots[idx]
+			slot.flags = listFlagHostSync
+			s.trackHostSyncList(ref)
+			for i, goVal := range converted {
+				host[i] = goVal
+				if len(s.hostSyncListRefs) > 1 {
+					s.syncHostElemToOverlappingLists(ref, host, i, list[i])
+				}
+			}
+			return nil
 		}
+		s.detachHostListCache(ref, host)
+		slot.flags = 0
+		slot.host = nil
 	}
+	s.Lists[idx] = list
+	slot.flags &^= listFlagArena
+	return nil
 }
 
 // AllocMap allocates a new map in the ObjectStore. Because the raw Go map is
@@ -432,6 +461,7 @@ func (s *ObjectStore) GetMap(ref uint32) (map[string]Value, bool) {
 		s.Maps[idx] = vmMap
 		slot.kind = mapKindHash
 		slot.hostSync = true
+		s.trackHostSyncMap(ref)
 		s.markMapUnpoolable(ref)
 		for k, rawV := range host {
 			vmMap[k] = s.boxHostElem(rawV)
@@ -528,6 +558,22 @@ func (s *ObjectStore) Reset() {
 		}
 	}
 
+	if len(s.hostSyncListRefs) > 0 || cap(s.hostSyncListRefs) > maxPooledListSlots {
+		if cap(s.hostSyncListRefs) > maxPooledListSlots {
+			s.hostSyncListRefs = nil
+		} else {
+			s.hostSyncListRefs = s.hostSyncListRefs[:0]
+		}
+	}
+	if len(s.hostSyncMapRefs) > 0 || cap(s.hostSyncMapRefs) > maxPooledMapSlots {
+		if cap(s.hostSyncMapRefs) > maxPooledMapSlots {
+			s.hostSyncMapRefs = nil
+		} else {
+			s.hostSyncMapRefs = s.hostSyncMapRefs[:0]
+		}
+	}
+	s.activeBridge = nil
+
 	if len(s.Externals) > 0 || cap(s.Externals) > maxPooledExtSlots {
 		if cap(s.Externals) > maxPooledExtSlots {
 			s.Externals = nil
@@ -553,26 +599,35 @@ type fromAnyKey struct {
 
 // FromAny converts a Go value + ast.DType into a VM Value (boxing containers
 // into ObjectStore). Cyclic Go containers are memoized and recursion depth is
-// bounded so cycles never cause a stack overflow.
+// bounded so cycles never cause a stack overflow. Prefer FromAnyChecked when
+// callers must handle depth overflow errors explicitly.
 func (s *ObjectStore) FromAny(val any, dtype ast.DType) Value {
+	v, err := s.FromAnyChecked(val, dtype)
+	if err != nil {
+		return NilValue()
+	}
+	return v
+}
+
+// FromAnyChecked converts a Go value + ast.DType into a VM Value, returning
+// ErrContainerDepthExceeded if non-cyclic container nesting exceeds
+// maxContainerDepth instead of silently truncating deep nodes to nil.
+func (s *ObjectStore) FromAnyChecked(val any, dtype ast.DType) (Value, error) {
 	return s.fromAnyRec(val, dtype, 0, nil)
 }
 
-func (s *ObjectStore) fromAnyRec(val any, dtype ast.DType, depth int, seen map[fromAnyKey]Value) Value {
+func (s *ObjectStore) fromAnyRec(val any, dtype ast.DType, depth int, seen map[fromAnyKey]Value) (Value, error) {
 	if val == nil || dtype == ast.Nil {
-		return NilValue()
+		return NilValue(), nil
 	}
 	if sv, ok := fromAnyScalar(val, dtype); ok {
-		return sv
+		return sv, nil
 	}
 	switch dtype {
 	case ast.List:
 		raw, ok := val.([]any)
 		if !ok {
-			return NilValue()
-		}
-		if depth >= maxContainerDepth {
-			return NilValue()
+			return NilValue(), nil
 		}
 		var key fromAnyKey
 		if len(raw) > 0 {
@@ -581,10 +636,13 @@ func (s *ObjectStore) fromAnyRec(val any, dtype ast.DType, depth int, seen map[f
 				key = fromAnyKey{ptr: ptr, length: len(raw), isMap: false}
 				if seen != nil {
 					if existing, found := seen[key]; found {
-						return existing
+						return existing, nil
 					}
 				}
 			}
+		}
+		if depth >= maxContainerDepth {
+			return Value{}, ErrContainerDepthExceeded
 		}
 		ref, list := s.allocListArena(len(raw))
 		rv := ListRefValue(ref)
@@ -596,25 +654,29 @@ func (s *ObjectStore) fromAnyRec(val any, dtype ast.DType, depth int, seen map[f
 		}
 		for i, elem := range raw {
 			v, dt := ast.DectDataType(elem)
-			list[i] = s.fromAnyRec(v, dt, depth+1, seen)
+			ev, err := s.fromAnyRec(v, dt, depth+1, seen)
+			if err != nil {
+				return Value{}, err
+			}
+			list[i] = ev
 		}
-		return rv
+		return rv, nil
 	case ast.Map:
 		raw, ok := val.(map[string]any)
 		if !ok {
-			return NilValue()
-		}
-		if depth >= maxContainerDepth {
-			return NilValue()
+			return NilValue(), nil
 		}
 		var key fromAnyKey
 		if ptr := reflect.ValueOf(raw).Pointer(); ptr != 0 {
 			key = fromAnyKey{ptr: ptr, isMap: true}
 			if seen != nil {
 				if existing, found := seen[key]; found {
-					return existing
+					return existing, nil
 				}
 			}
+		}
+		if depth >= maxContainerDepth {
+			return Value{}, ErrContainerDepthExceeded
 		}
 		if len(raw) <= smallMapMaxEntries {
 			ref := s.AllocSmallMap(len(raw))
@@ -627,9 +689,15 @@ func (s *ObjectStore) fromAnyRec(val any, dtype ast.DType, depth int, seen map[f
 			}
 			for k, elem := range raw {
 				v, dt := ast.DectDataType(elem)
-				s.MapSet(ref, k, s.fromAnyRec(v, dt, depth+1, seen))
+				ev, err := s.fromAnyRec(v, dt, depth+1, seen)
+				if err != nil {
+					return Value{}, err
+				}
+				if err := s.mapSetChecked(ref, k, ev); err != nil {
+					return Value{}, err
+				}
 			}
-			return rv
+			return rv, nil
 		}
 		ref, m := s.allocHashMap(len(raw))
 		rv := MapRefValue(ref)
@@ -641,70 +709,91 @@ func (s *ObjectStore) fromAnyRec(val any, dtype ast.DType, depth int, seen map[f
 		}
 		for k, elem := range raw {
 			v, dt := ast.DectDataType(elem)
-			m[k] = s.fromAnyRec(v, dt, depth+1, seen)
+			ev, err := s.fromAnyRec(v, dt, depth+1, seen)
+			if err != nil {
+				return Value{}, err
+			}
+			m[k] = ev
 		}
-		return rv
+		return rv, nil
 	default:
-		return ExternalRefValue(s.AllocExternal(val))
+		return ExternalRefValue(s.AllocExternal(val)), nil
 	}
 }
 
 // ToAny materializes a VM Value back into Go any + ast.DType for host or legacy
 // builtin boundaries. Cyclic containers are memoized and recursion depth is
-// bounded so cycles never cause a stack overflow.
+// bounded so cycles never cause a stack overflow. Prefer ToAnyChecked when
+// callers must handle depth overflow or invalid reference errors explicitly.
 func (s *ObjectStore) ToAny(v Value) (any, ast.DType) {
+	out, dt, err := s.ToAnyChecked(v)
+	if err != nil {
+		return nil, ast.Invalid
+	}
+	return out, dt
+}
+
+// ToAnyChecked materializes a VM Value back into Go any + ast.DType, returning
+// ErrContainerDepthExceeded on nesting beyond maxContainerDepth and
+// ErrInvalidContainerRef on invalid container handles instead of silently
+// truncating data to nil or fabricating empty containers.
+func (s *ObjectStore) ToAnyChecked(v Value) (any, ast.DType, error) {
 	return s.toAnyRec(v, 0, nil)
 }
 
-func (s *ObjectStore) toAnyRec(v Value, depth int, seen map[objKey]any) (any, ast.DType) {
+func (s *ObjectStore) toAnyRec(v Value, depth int, seen map[objKey]any) (any, ast.DType, error) {
 	switch v.Kind {
 	case KindNil, KindUnbound:
-		return nil, ast.Nil
+		return nil, ast.Nil, nil
 	case KindVoid:
-		return nil, ast.Void
+		return nil, ast.Void, nil
 	case KindBool:
-		return v.Bool(), ast.Bool
+		return v.Bool(), ast.Bool, nil
 	case KindInt:
-		return v.Int(), ast.Int
+		return v.Int(), ast.Int, nil
 	case KindFloat:
-		return v.Float(), ast.Float
+		return v.Float(), ast.Float, nil
 	case KindString:
-		return v.Str, ast.String
+		return v.Str, ast.String, nil
 	case KindList:
 		if v.Flags&ValueFlagConstList == 0 {
 			if v.Ref == 0 || int(v.Ref) > len(s.listSlots) {
-				return []any{}, ast.List
+				return nil, ast.Invalid, ErrInvalidContainerRef
 			}
 			idx := v.Ref - 1
 			slot := &s.listSlots[idx]
-			if slot.flags&listFlagHost != 0 {
-				return slot.host, ast.List
-			}
 			key := objKey{kind: KindList, ref: v.Ref, flags: v.Flags}
 			if seen != nil {
 				if prev, exists := seen[key]; exists {
-					return prev, ast.List
+					return prev, ast.List, nil
 				}
 			}
 			if depth >= maxContainerDepth {
-				return nil, ast.Nil
+				return nil, ast.Invalid, ErrContainerDepthExceeded
+			}
+			if slot.flags&listFlagHost != 0 {
+				return slot.host, ast.List, nil
 			}
 			if slot.flags&listFlagHostSync != 0 {
-				return s.syncListSlotToHost(idx, depth, seen), ast.List
+				out, err := s.syncListSlotToHost(idx, depth, seen)
+				if err != nil {
+					return nil, ast.Invalid, err
+				}
+				return out, ast.List, nil
 			}
 		}
 		list, _, ok := s.listIterTarget(v)
 		if !ok {
-			return []any{}, ast.List
+			return nil, ast.Invalid, ErrInvalidContainerRef
 		}
 		key := objKey{kind: KindList, ref: v.Ref, flags: v.Flags}
 		if seen != nil {
 			if prev, exists := seen[key]; exists {
-				return prev, ast.List
+				return prev, ast.List, nil
 			}
 		}
 		if depth >= maxContainerDepth {
-			return nil, ast.Nil
+			return nil, ast.Invalid, ErrContainerDepthExceeded
 		}
 		out := make([]any, len(list))
 		if seen != nil {
@@ -716,29 +805,37 @@ func (s *ObjectStore) toAnyRec(v Value, depth int, seen map[objKey]any) (any, as
 				seen = make(map[objKey]any, 4)
 				seen[key] = out
 			}
-			out[i], _ = s.toAnyRec(elem, depth+1, seen)
+			goElem, _, err := s.toAnyRec(elem, depth+1, seen)
+			if err != nil {
+				return nil, ast.Invalid, err
+			}
+			out[i] = goElem
 		}
-		return out, ast.List
+		return out, ast.List, nil
 	case KindMap:
 		if v.Ref == 0 || int(v.Ref) > len(s.mapSlots) {
-			return map[string]any{}, ast.Map
+			return nil, ast.Invalid, ErrInvalidContainerRef
 		}
 		idx := v.Ref - 1
 		slot := &s.mapSlots[idx]
-		if slot.kind == mapKindHost {
-			return slot.host, ast.Map
-		}
 		key := objKey{kind: KindMap, ref: v.Ref, flags: v.Flags}
 		if seen != nil {
 			if prev, exists := seen[key]; exists {
-				return prev, ast.Map
+				return prev, ast.Map, nil
 			}
 		}
 		if depth >= maxContainerDepth {
-			return nil, ast.Nil
+			return nil, ast.Invalid, ErrContainerDepthExceeded
+		}
+		if slot.kind == mapKindHost {
+			return slot.host, ast.Map, nil
 		}
 		if slot.host != nil {
-			return s.syncMapSlotToHost(idx, depth, seen), ast.Map
+			out, err := s.syncMapSlotToHost(idx, depth, seen)
+			if err != nil {
+				return nil, ast.Invalid, err
+			}
+			return out, ast.Map, nil
 		}
 		if slot.kind == mapKindFlat {
 			entries := slot.entries
@@ -752,9 +849,13 @@ func (s *ObjectStore) toAnyRec(v Value, depth int, seen map[objKey]any) (any, as
 					seen = make(map[objKey]any, 4)
 					seen[key] = out
 				}
-				out[entries[i].key], _ = s.toAnyRec(elem, depth+1, seen)
+				goElem, _, err := s.toAnyRec(elem, depth+1, seen)
+				if err != nil {
+					return nil, ast.Invalid, err
+				}
+				out[entries[i].key] = goElem
 			}
-			return out, ast.Map
+			return out, ast.Map, nil
 		}
 		m := s.Maps[idx]
 		out := make(map[string]any, len(m))
@@ -766,14 +867,18 @@ func (s *ObjectStore) toAnyRec(v Value, depth int, seen map[objKey]any) (any, as
 				seen = make(map[objKey]any, 4)
 				seen[key] = out
 			}
-			out[k], _ = s.toAnyRec(elem, depth+1, seen)
+			goElem, _, err := s.toAnyRec(elem, depth+1, seen)
+			if err != nil {
+				return nil, ast.Invalid, err
+			}
+			out[k] = goElem
 		}
-		return out, ast.Map
+		return out, ast.Map, nil
 	case KindExternal:
 		ext, _ := s.GetExternal(v.Ref)
-		return ext, ast.Invalid
+		return ext, ast.Invalid, nil
 	default:
-		return nil, ast.Invalid
+		return nil, ast.Invalid, nil
 	}
 }
 

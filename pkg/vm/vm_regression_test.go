@@ -364,10 +364,22 @@ emit("cyclic_map", m1)
 		assert.Equal(t, ast.List, dt)
 		assert.NotNil(t, anyVal)
 
-		// Deep non-cyclic chain exceeding maxContainerDepth (300 levels).
+		// 300-level chain fits within aligned maxContainerDepth (512).
 		curA := IntValue(1)
 		curB := IntValue(1)
 		for i := 0; i < 300; i++ {
+			curA = ListRefValue(store.PutList([]Value{curA}))
+			curB = ListRefValue(store.PutList([]Value{curB}))
+		}
+		assert.True(t, store.Equal(curA, curB, false))
+		assert.True(t, store.StrictEqual(curA, curB))
+		deepAny, dt, err := store.ToAnyChecked(curA)
+		require.NoError(t, err)
+		assert.Equal(t, ast.List, dt)
+		assert.NotNil(t, deepAny)
+
+		// Deep non-cyclic chain exceeding maxContainerDepth (556 levels).
+		for i := 300; i < maxContainerDepth+44; i++ {
 			curA = ListRefValue(store.PutList([]Value{curA}))
 			curB = ListRefValue(store.PutList([]Value{curB}))
 		}
@@ -375,9 +387,11 @@ emit("cyclic_map", m1)
 		assert.False(t, store.Equal(curA, curB, false))
 		assert.True(t, store.StrictEqual(curA, curA))
 		assert.False(t, store.StrictEqual(curA, curB))
-		deepAny, dt := store.ToAny(curA)
-		assert.Equal(t, ast.List, dt)
-		assert.NotNil(t, deepAny)
+		_, _, err = store.ToAnyChecked(curA)
+		require.ErrorIs(t, err, ErrContainerDepthExceeded)
+		overAny, overDT := store.ToAny(curA)
+		assert.Equal(t, ast.Invalid, overDT)
+		assert.Nil(t, overAny)
 	})
 }
 

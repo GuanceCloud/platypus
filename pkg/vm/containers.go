@@ -6,7 +6,6 @@
 package vm
 
 import (
-	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -63,7 +62,10 @@ type mapSlot struct {
 	host     map[string]any // non-nil when backed by or write-through attached to host map[string]any
 }
 
-var emptyValueSlice = []Value{}
+var (
+	emptyValueSlice = []Value{}
+	anyElemSize     = reflect.TypeOf([]any{}).Elem().Size()
+)
 
 func clearMapEntrySlice(s []mapEntry) {
 	for i := range s {
@@ -114,10 +116,94 @@ func (s *ObjectStore) allocListArena(n int) (uint32, []Value) {
 	return uint32(len(s.Lists)), list
 }
 
-func (s *ObjectStore) putListArena(src []Value) uint32 {
-	ref, dst := s.allocListArena(len(src))
-	copy(dst, src)
-	return ref
+func (s *ObjectStore) trackHostSyncList(ref uint32) {
+	for _, r := range s.hostSyncListRefs {
+		if r == ref {
+			return
+		}
+	}
+	s.hostSyncListRefs = append(s.hostSyncListRefs, ref)
+}
+
+func (s *ObjectStore) trackHostSyncMap(ref uint32) {
+	for _, r := range s.hostSyncMapRefs {
+		if r == ref {
+			return
+		}
+	}
+	s.hostSyncMapRefs = append(s.hostSyncMapRefs, ref)
+}
+
+func (s *ObjectStore) forEachOverlappingHostSyncList(srcRef uint32, startAddr, endAddr uintptr, fn func(otherIdx uint32, otherStart, otherEnd uintptr)) {
+	for _, otherRef := range s.hostSyncListRefs {
+		if otherRef == srcRef || otherRef == 0 || int(otherRef) > len(s.listSlots) {
+			continue
+		}
+		otherIdx := otherRef - 1
+		otherSlot := &s.listSlots[otherIdx]
+		if otherSlot.flags&listFlagHostSync == 0 || len(otherSlot.host) == 0 {
+			continue
+		}
+		otherStart := reflect.ValueOf(otherSlot.host).Pointer()
+		if otherStart == 0 {
+			continue
+		}
+		otherEnd := otherStart + uintptr(len(otherSlot.host))*anyElemSize
+		if otherEnd <= startAddr || endAddr <= otherStart {
+			continue
+		}
+		fn(otherIdx, otherStart, otherEnd)
+	}
+}
+
+// syncHostElemToOverlappingLists propagates a host element write at host[idx]
+// to any other materialized (listFlagHostSync) list whose backing Go slice
+// overlaps host[idx] (preserving Go subslice aliasing after GetList()).
+func (s *ObjectStore) syncHostElemToOverlappingLists(srcRef uint32, host []any, idx int, val Value) {
+	if len(s.hostSyncListRefs) == 0 || len(host) == 0 || idx < 0 || idx >= len(host) {
+		return
+	}
+	srcPtr := reflect.ValueOf(host).Pointer()
+	if srcPtr == 0 {
+		return
+	}
+	elemAddr := srcPtr + uintptr(idx)*anyElemSize
+	s.forEachOverlappingHostSyncList(srcRef, elemAddr, elemAddr+anyElemSize, func(otherIdx uint32, otherStart, _ uintptr) {
+		offset := elemAddr - otherStart
+		if offset%anyElemSize == 0 {
+			otherElemIdx := int(offset / anyElemSize)
+			if otherElemIdx < len(s.Lists[otherIdx]) {
+				s.Lists[otherIdx][otherElemIdx] = val
+			}
+		}
+	})
+}
+
+// refreshOverlappingHostLists refreshes materialized (listFlagHostSync) lists
+// that share backing memory with host after an external host-slice mutation.
+func (s *ObjectStore) refreshOverlappingHostLists(srcRef uint32, host []any) {
+	if len(s.hostSyncListRefs) == 0 || len(host) == 0 {
+		return
+	}
+	srcStart := reflect.ValueOf(host).Pointer()
+	if srcStart == 0 {
+		return
+	}
+	srcEnd := srcStart + uintptr(len(host))*anyElemSize
+	s.forEachOverlappingHostSyncList(srcRef, srcStart, srcEnd, func(otherIdx uint32, otherStart, _ uintptr) {
+		vmList := s.Lists[otherIdx]
+		otherHost := s.listSlots[otherIdx].host
+		limit := len(vmList)
+		if len(otherHost) < limit {
+			limit = len(otherHost)
+		}
+		for i := 0; i < limit; i++ {
+			addr := otherStart + uintptr(i)*anyElemSize
+			if addr >= srcStart && addr < srcEnd {
+				vmList[i] = s.reboxHostElemReuse(vmList[i], otherHost[i])
+			}
+		}
+	})
 }
 
 // ListLen returns the length of a KindList Value without materializing lazy
@@ -191,7 +277,7 @@ func (s *ObjectStore) listIterTarget(v Value) ([]Value, []any, bool) {
 
 func (s *ObjectStore) listSetElem(ref uint32, rawIdx int64, val Value) error {
 	if ref == 0 || int(ref) > len(s.listSlots) {
-		return errors.New("invalid list reference")
+		return ErrInvalidContainerRef
 	}
 	idxSlot := ref - 1
 	slot := &s.listSlots[idxSlot]
@@ -204,7 +290,14 @@ func (s *ObjectStore) listSetElem(ref uint32, rawIdx int64, val Value) error {
 		if idx < 0 || idx >= len(host) {
 			return fmt.Errorf("list index out of range: %d", rawIdx)
 		}
-		host[idx] = s.toAnyForHostWrite(val, 0, nil)
+		goVal, err := s.toAnyForHostWrite(val, 0, nil)
+		if err != nil {
+			return err
+		}
+		host[idx] = goVal
+		if len(s.hostSyncListRefs) > 0 {
+			s.syncHostElemToOverlappingLists(ref, host, idx, val)
+		}
 		return nil
 	}
 	list := s.Lists[idxSlot]
@@ -215,11 +308,20 @@ func (s *ObjectStore) listSetElem(ref uint32, rawIdx int64, val Value) error {
 	if idx < 0 || idx >= len(list) {
 		return fmt.Errorf("list index out of range: %d", rawIdx)
 	}
-	list[idx] = val
 	if slot.flags&listFlagHostSync != 0 && idx < len(slot.host) {
 		host := slot.host
-		host[idx] = s.toAnyForHostWrite(val, 0, nil)
+		goVal, err := s.toAnyForHostWrite(val, 0, nil)
+		if err != nil {
+			return err
+		}
+		list[idx] = val
+		host[idx] = goVal
+		if len(s.hostSyncListRefs) > 1 {
+			s.syncHostElemToOverlappingLists(ref, host, idx, val)
+		}
+		return nil
 	}
+	list[idx] = val
 	return nil
 }
 
@@ -403,9 +505,35 @@ func (s *ObjectStore) MapHas(ref uint32, key string) bool {
 // MapSet inserts or updates key in a flat, hash, or lazy host map, transparently
 // promoting flat maps past 12 entries and writing through to host maps.
 func (s *ObjectStore) MapSet(ref uint32, key string, val Value) bool {
+	return s.mapSetChecked(ref, key, val) == nil
+}
+
+func (s *ObjectStore) mapSetChecked(ref uint32, key string, val Value) error {
 	if ref == 0 || int(ref) > len(s.mapSlots) {
-		return false
+		return ErrInvalidContainerRef
 	}
+	idx := ref - 1
+	slot := &s.mapSlots[idx]
+	var goVal any
+	hasHost := slot.host != nil
+	if hasHost {
+		var err error
+		goVal, err = s.toAnyForHostWrite(val, 0, nil)
+		if err != nil {
+			return err
+		}
+	}
+	return s.mapSetEntry(ref, key, val, hasHost, goVal)
+}
+
+func (s *ObjectStore) mapSetVMOnly(ref uint32, key string, val Value) error {
+	if ref == 0 || int(ref) > len(s.mapSlots) {
+		return ErrInvalidContainerRef
+	}
+	return s.mapSetEntry(ref, key, val, false, nil)
+}
+
+func (s *ObjectStore) mapSetEntry(ref uint32, key string, val Value, hasHost bool, goVal any) error {
 	idx := ref - 1
 	slot := &s.mapSlots[idx]
 	switch slot.kind {
@@ -414,11 +542,10 @@ func (s *ObjectStore) MapSet(ref uint32, key string, val Value) bool {
 		for i := range entries {
 			if entries[i].key == key {
 				entries[i].val = val
-				if slot.host != nil {
-					host := slot.host
-					host[key] = s.toAnyForHostWrite(val, 0, nil)
+				if hasHost {
+					slot.host[key] = goVal
 				}
-				return true
+				return nil
 			}
 		}
 		if len(entries) < smallMapMaxEntries {
@@ -441,11 +568,10 @@ func (s *ObjectStore) MapSet(ref uint32, key string, val Value) bool {
 			} else {
 				slot.entries = append(entries, mapEntry{key: key, val: val})
 			}
-			if slot.host != nil {
-				host := slot.host
-				host[key] = s.toAnyForHostWrite(val, 0, nil)
+			if hasHost {
+				slot.host[key] = goVal
 			}
-			return true
+			return nil
 		}
 		// Transparent promotion past smallMapMaxEntries (12 -> 13).
 		m := s.promoteFlatToHash(ref, true, 4)
@@ -454,10 +580,9 @@ func (s *ObjectStore) MapSet(ref uint32, key string, val Value) bool {
 			s.markMapUnpoolable(ref)
 		}
 		if s.mapSlots[idx].host != nil {
-			host := s.mapSlots[idx].host
-			host[key] = s.toAnyForHostWrite(val, 0, nil)
+			s.mapSlots[idx].host[key] = goVal
 		}
-		return true
+		return nil
 
 	case mapKindHash:
 		m := s.Maps[idx]
@@ -465,16 +590,14 @@ func (s *ObjectStore) MapSet(ref uint32, key string, val Value) bool {
 		if len(m) > maxPooledMapEntries {
 			s.markMapUnpoolable(ref)
 		}
-		if slot.host != nil {
-			host := slot.host
-			host[key] = s.toAnyForHostWrite(val, 0, nil)
+		if hasHost {
+			slot.host[key] = goVal
 		}
-		return true
+		return nil
 
 	default: // mapKindHost
-		host := slot.host
-		host[key] = s.toAnyForHostWrite(val, 0, nil)
-		return true
+		slot.host[key] = goVal
+		return nil
 	}
 }
 
@@ -549,9 +672,22 @@ func (s *ObjectStore) MapRange(ref uint32, fn func(key string, val Value) bool) 
 	slot := &s.mapSlots[ref-1]
 	switch slot.kind {
 	case mapKindFlat:
-		entries := slot.entries
-		for i := range entries {
-			if !fn(entries[i].key, entries[i].val) {
+		var snapBuf [smallMapMaxEntries]mapEntry
+		n := copy(snapBuf[:], slot.entries)
+		for i := 0; i < n; i++ {
+			k := snapBuf[i].key
+			var cur Value
+			slot = &s.mapSlots[ref-1]
+			if slot.kind == mapKindFlat && i < len(slot.entries) && slot.entries[i].key == k {
+				cur = slot.entries[i].val
+			} else {
+				var ok bool
+				cur, ok = s.MapGet(ref, k)
+				if !ok {
+					continue
+				}
+			}
+			if !fn(k, cur) {
 				return true
 			}
 		}
@@ -674,9 +810,16 @@ func (s *ObjectStore) BoxHostMap(goMap map[string]any) Value {
 		return MapRefValue(s.AllocSmallMap(0))
 	}
 	ptr := reflect.ValueOf(goMap).Pointer()
-	if ptr != 0 && s.hostMapCache != nil {
-		if ref, exists := s.hostMapCache[ptr]; exists {
-			return MapRefValue(ref)
+	if ptr != 0 {
+		if s.activeBridge != nil && s.activeBridge.mapPtrToRef != nil {
+			if ref, exists := s.activeBridge.mapPtrToRef[ptr]; exists {
+				return MapRefValue(ref)
+			}
+		}
+		if s.hostMapCache != nil {
+			if ref, exists := s.hostMapCache[ptr]; exists {
+				return MapRefValue(ref)
+			}
 		}
 	}
 	s.Maps = append(s.Maps, nil)
@@ -702,8 +845,13 @@ func (s *ObjectStore) BoxHostList(goList []any) Value {
 		return ListRefValue(ref)
 	}
 	var key fromAnyKey
-	if len(goList) > 0 {
-		if ptr := reflect.ValueOf(goList).Pointer(); ptr != 0 {
+	if ptr, ok := sliceTrackPtr(goList); ok {
+		if s.activeBridge != nil && s.activeBridge.listPtrToRef != nil {
+			if ref, exists := s.activeBridge.listPtrToRef[sliceIdentity{ptr: ptr, length: len(goList)}]; exists {
+				return ListRefValue(ref)
+			}
+		}
+		if len(goList) > 0 {
 			key = fromAnyKey{ptr: ptr, length: len(goList)}
 			if s.hostListCache != nil {
 				if ref, exists := s.hostListCache[key]; exists {
@@ -765,7 +913,83 @@ func (s *ObjectStore) boxHostElem(raw any) Value {
 	}
 }
 
-func (s *ObjectStore) syncMapSlotToHost(idx uint32, depth int, seen map[objKey]any) map[string]any {
+// reboxHostElemReuse behaves like boxHostElem while reusing existing empty
+// container slots so repeated host-sync refreshes do not allocate duplicate
+// empty-list or nil-map slots.
+func (s *ObjectStore) reboxHostElemReuse(existing Value, raw any) Value {
+	switch x := raw.(type) {
+	case []any:
+		if len(x) == 0 {
+			if ptr, ok := sliceTrackPtr(x); ok && s.activeBridge != nil && s.activeBridge.listPtrToRef != nil {
+				if ref, exists := s.activeBridge.listPtrToRef[sliceIdentity{ptr: ptr, length: 0}]; exists {
+					return ListRefValue(ref)
+				}
+			}
+			if existing.Kind == KindList && existing.Flags&ValueFlagConstList == 0 &&
+				existing.Ref > 0 && int(existing.Ref) <= len(s.listSlots) {
+				idx := existing.Ref - 1
+				es := &s.listSlots[idx]
+				if x == nil {
+					if es.flags&(listFlagHost|listFlagHostSync) == 0 && len(s.Lists[idx]) == 0 {
+						return existing
+					}
+				} else if (es.flags&listFlagHost != 0 || (es.flags&listFlagHostSync != 0 && len(s.Lists[idx]) == 0)) &&
+					len(es.host) == 0 && cap(es.host) == cap(x) &&
+					reflect.ValueOf(es.host).Pointer() == reflect.ValueOf(x).Pointer() {
+					return existing
+				}
+			}
+		}
+	case map[string]any:
+		if x == nil && existing.Kind == KindMap && existing.Ref > 0 && int(existing.Ref) <= len(s.mapSlots) {
+			es := &s.mapSlots[existing.Ref-1]
+			if es.kind == mapKindFlat && len(es.entries) == 0 && es.host == nil {
+				return existing
+			}
+		}
+	}
+	return s.boxHostElem(raw)
+}
+
+func (s *ObjectStore) needsHostWrite(val Value, curHost any) bool {
+	if val.Kind == KindMap {
+		if val.Ref == 0 || int(val.Ref) > len(s.mapSlots) {
+			return false
+		}
+		slot := &s.mapSlots[val.Ref-1]
+		if slot.kind != mapKindHost && slot.host == nil {
+			return true
+		}
+		curMap, ok := curHost.(map[string]any)
+		if !ok || slot.host == nil {
+			return true
+		}
+		return reflect.ValueOf(slot.host).Pointer() != reflect.ValueOf(curMap).Pointer()
+	}
+	if val.Kind == KindList {
+		if val.Flags&ValueFlagConstList != 0 {
+			return true
+		}
+		if val.Ref == 0 || int(val.Ref) > len(s.listSlots) {
+			return false
+		}
+		slot := &s.listSlots[val.Ref-1]
+		if slot.flags&(listFlagHost|listFlagHostSync) == 0 || slot.host == nil {
+			return true
+		}
+		curList, ok := curHost.([]any)
+		if !ok {
+			return true
+		}
+		if len(slot.host) == 0 && cap(slot.host) == 0 && len(curList) == 0 && cap(curList) == 0 {
+			return false
+		}
+		return !sameSliceHeader(slot.host, curList)
+	}
+	return false
+}
+
+func (s *ObjectStore) syncMapSlotToHost(idx uint32, depth int, seen map[objKey]any) (map[string]any, error) {
 	slot := &s.mapSlots[idx]
 	host := slot.host
 	key := objKey{kind: KindMap, ref: idx + 1}
@@ -774,41 +998,56 @@ func (s *ObjectStore) syncMapSlotToHost(idx uint32, depth int, seen map[objKey]a
 	}
 	if slot.kind == mapKindHash {
 		vmMap := s.Maps[idx]
-		for k := range host {
-			if _, exists := vmMap[k]; !exists {
-				delete(host, k)
-			}
-		}
+		converted := make(map[string]any, len(vmMap))
 		for k, elem := range vmMap {
 			if (elem.Kind == KindList || elem.Kind == KindMap) && seen == nil {
 				seen = make(map[objKey]any, 4)
 				seen[key] = host
 			}
-			host[k] = s.toAnyForHostWrite(elem, depth+1, seen)
+			goVal, err := s.toAnyForHostWrite(elem, depth+1, seen)
+			if err != nil {
+				return nil, err
+			}
+			converted[k] = goVal
 		}
-		return host
-	}
-	// mapKindFlat with hostSync
-	entries := slot.entries
-	if len(host) != len(entries) {
 		for k := range host {
-			if !s.MapHas(idx+1, k) {
+			if _, exists := vmMap[k]; !exists {
 				delete(host, k)
 			}
 		}
+		for k, goVal := range converted {
+			host[k] = goVal
+		}
+		return host, nil
 	}
+	// mapKindFlat with hostSync: convert before mutating host, and always
+	// prune obsolete host keys even when len(host) == len(entries).
+	entries := slot.entries
+	var converted [smallMapMaxEntries]any
 	for i := range entries {
 		elem := entries[i].val
 		if (elem.Kind == KindList || elem.Kind == KindMap) && seen == nil {
 			seen = make(map[objKey]any, 4)
 			seen[key] = host
 		}
-		host[entries[i].key] = s.toAnyForHostWrite(elem, depth+1, seen)
+		goVal, err := s.toAnyForHostWrite(elem, depth+1, seen)
+		if err != nil {
+			return nil, err
+		}
+		converted[i] = goVal
 	}
-	return host
+	for k := range host {
+		if !s.MapHas(idx+1, k) {
+			delete(host, k)
+		}
+	}
+	for i := range entries {
+		host[entries[i].key] = converted[i]
+	}
+	return host, nil
 }
 
-func (s *ObjectStore) syncListSlotToHost(idx uint32, depth int, seen map[objKey]any) []any {
+func (s *ObjectStore) syncListSlotToHost(idx uint32, depth int, seen map[objKey]any) ([]any, error) {
 	host := s.listSlots[idx].host
 	vmList := s.Lists[idx]
 	key := objKey{kind: KindList, ref: idx + 1}
@@ -819,44 +1058,61 @@ func (s *ObjectStore) syncListSlotToHost(idx uint32, depth int, seen map[objKey]
 	if len(vmList) < limit {
 		limit = len(vmList)
 	}
+	var stackBuf [16]any
+	var converted []any
+	if limit <= len(stackBuf) {
+		converted = stackBuf[:limit]
+	} else {
+		converted = make([]any, limit)
+	}
 	for i := 0; i < limit; i++ {
 		elem := vmList[i]
 		if (elem.Kind == KindList || elem.Kind == KindMap) && seen == nil {
 			seen = make(map[objKey]any, 4)
 			seen[key] = host
 		}
-		host[i] = s.toAnyForHostWrite(elem, depth+1, seen)
+		goVal, err := s.toAnyForHostWrite(elem, depth+1, seen)
+		if err != nil {
+			return nil, err
+		}
+		converted[i] = goVal
 	}
-	return host
+	for i := 0; i < limit; i++ {
+		host[i] = converted[i]
+		if len(s.hostSyncListRefs) > 1 {
+			s.syncHostElemToOverlappingLists(idx+1, host, i, vmList[i])
+		}
+	}
+	return host, nil
 }
 
 // toAnyForHostWrite converts val to a Go value for writing into a host
 // container. Lazy host containers are returned in O(1) without deep copying,
 // while VM-owned containers are materialized and write-through linked so
 // subsequent mutations remain visible on the host container.
-func (s *ObjectStore) toAnyForHostWrite(val Value, depth int, seen map[objKey]any) any {
+func (s *ObjectStore) toAnyForHostWrite(val Value, depth int, seen map[objKey]any) (any, error) {
 	if val.Kind != KindMap && val.Kind != KindList {
-		goVal, _ := s.ToAny(val)
-		return goVal
-	}
-	if depth >= maxContainerDepth {
-		return nil
+		goVal, _, err := s.ToAnyChecked(val)
+		return goVal, err
 	}
 	key := objKey{kind: val.Kind, ref: val.Ref, flags: val.Flags}
 	if seen != nil {
 		if prev, ok := seen[key]; ok {
-			return prev
+			return prev, nil
 		}
+	}
+	if depth >= maxContainerDepth {
+		return nil, ErrContainerDepthExceeded
 	}
 
 	if val.Kind == KindMap {
 		if val.Ref == 0 || int(val.Ref) > len(s.mapSlots) {
-			return map[string]any{}
+			return nil, ErrInvalidContainerRef
 		}
 		idx := val.Ref - 1
 		slot := &s.mapSlots[idx]
 		if slot.kind == mapKindHost {
-			return slot.host
+			return slot.host, nil
 		}
 		if slot.host != nil {
 			return s.syncMapSlotToHost(idx, depth, seen)
@@ -869,31 +1125,51 @@ func (s *ObjectStore) toAnyForHostWrite(val Value, depth int, seen map[objKey]an
 		seen[key] = out
 		slot.host = out
 		slot.hostSync = true
-		if ptr := reflect.ValueOf(out).Pointer(); ptr != 0 {
+		ptr := reflect.ValueOf(out).Pointer()
+		if ptr != 0 {
 			if s.hostMapCache == nil {
 				s.hostMapCache = make(map[uintptr]uint32, 4)
 			}
 			s.hostMapCache[ptr] = val.Ref
 		}
+		rollbackMap := func() {
+			s.mapSlots[idx].host = nil
+			s.mapSlots[idx].hostSync = false
+			if ptr != 0 && s.hostMapCache != nil && s.hostMapCache[ptr] == val.Ref {
+				delete(s.hostMapCache, ptr)
+			}
+			delete(seen, key)
+		}
 		if slot.kind == mapKindFlat {
 			entries := slot.entries
 			for i := range entries {
-				out[entries[i].key] = s.toAnyForHostWrite(entries[i].val, depth+1, seen)
+				goElem, err := s.toAnyForHostWrite(entries[i].val, depth+1, seen)
+				if err != nil {
+					rollbackMap()
+					return nil, err
+				}
+				out[entries[i].key] = goElem
 			}
 		} else {
 			vmMap := s.Maps[idx]
 			for k, elem := range vmMap {
-				out[k] = s.toAnyForHostWrite(elem, depth+1, seen)
+				goElem, err := s.toAnyForHostWrite(elem, depth+1, seen)
+				if err != nil {
+					rollbackMap()
+					return nil, err
+				}
+				out[k] = goElem
 			}
 		}
-		return out
+		s.trackHostSyncMap(val.Ref)
+		return out, nil
 	}
 
 	// KindList
 	if val.Flags&ValueFlagConstList != 0 {
 		list, ok := s.ListSlice(val)
 		if !ok {
-			return []any{}
+			return nil, ErrInvalidContainerRef
 		}
 		out := make([]any, len(list))
 		if seen == nil {
@@ -901,18 +1177,23 @@ func (s *ObjectStore) toAnyForHostWrite(val Value, depth int, seen map[objKey]an
 		}
 		seen[key] = out
 		for i, elem := range list {
-			out[i] = s.toAnyForHostWrite(elem, depth+1, seen)
+			goElem, err := s.toAnyForHostWrite(elem, depth+1, seen)
+			if err != nil {
+				delete(seen, key)
+				return nil, err
+			}
+			out[i] = goElem
 		}
-		return out
+		return out, nil
 	}
 
 	if val.Ref == 0 || int(val.Ref) > len(s.listSlots) {
-		return []any{}
+		return nil, ErrInvalidContainerRef
 	}
 	idx := val.Ref - 1
 	slot := &s.listSlots[idx]
 	if slot.flags&listFlagHost != 0 {
-		return slot.host
+		return slot.host, nil
 	}
 	if slot.flags&listFlagHostSync != 0 {
 		return s.syncListSlotToHost(idx, depth, seen)
@@ -923,20 +1204,34 @@ func (s *ObjectStore) toAnyForHostWrite(val Value, depth int, seen map[objKey]an
 		seen = make(map[objKey]any, 4)
 	}
 	seen[key] = out
+	prevFlags := slot.flags
 	slot.host = out
 	slot.flags |= listFlagHostSync
+	var cacheKey fromAnyKey
 	if len(out) > 0 {
 		if ptr := reflect.ValueOf(out).Pointer(); ptr != 0 {
+			cacheKey = fromAnyKey{ptr: ptr, length: len(out)}
 			if s.hostListCache == nil {
 				s.hostListCache = make(map[fromAnyKey]uint32, 4)
 			}
-			s.hostListCache[fromAnyKey{ptr: ptr, length: len(out)}] = val.Ref
+			s.hostListCache[cacheKey] = val.Ref
 		}
 	}
 	for i, elem := range vmList {
-		out[i] = s.toAnyForHostWrite(elem, depth+1, seen)
+		goElem, err := s.toAnyForHostWrite(elem, depth+1, seen)
+		if err != nil {
+			s.listSlots[idx].host = nil
+			s.listSlots[idx].flags = prevFlags
+			if cacheKey.ptr != 0 && s.hostListCache != nil && s.hostListCache[cacheKey] == val.Ref {
+				delete(s.hostListCache, cacheKey)
+			}
+			delete(seen, key)
+			return nil, err
+		}
+		out[i] = goElem
 	}
-	return out
+	s.trackHostSyncList(val.Ref)
+	return out, nil
 }
 
 // equalListsRec compares two KindList values across any combination of const,
@@ -958,6 +1253,11 @@ func (s *ObjectStore) equalListsRec(a, b Value, depth int, visited map[eqPair]st
 	}
 	if lenA != lenB {
 		return false
+	}
+	// Match Go reflect.DeepEqual slice pointer short-circuit so identical
+	// container handles (even containing NaN) compare equal in O(1).
+	if a.Ref == b.Ref && a.Flags == b.Flags {
+		return true
 	}
 	pair := eqPair{kind: KindList, aRef: a.Ref, bRef: b.Ref, aFlags: a.Flags, bFlags: b.Flags}
 	if visited != nil {
@@ -1014,6 +1314,11 @@ func (s *ObjectStore) equalMapsRec(a, b Value, depth int, visited map[eqPair]str
 	lenB, okB := s.MapLen(b.Ref)
 	if !okA || !okB || lenA != lenB {
 		return false
+	}
+	// Match Go reflect.DeepEqual map pointer short-circuit so identical
+	// container handles (even containing NaN) compare equal in O(1).
+	if a.Ref == b.Ref && a.Flags == b.Flags {
+		return true
 	}
 	pair := eqPair{kind: KindMap, aRef: a.Ref, bRef: b.Ref, aFlags: a.Flags, bFlags: b.Flags}
 	if visited != nil {
@@ -1080,33 +1385,128 @@ func (s *ObjectStore) isListLazyHost(ref uint32) ([]any, bool) {
 	return nil, false
 }
 
-// syncMapFromBridge propagates in-place mutations made on goMap by a legacy
-// Tier-2 builtin back into ObjectStore slot ref (and any linked host map).
-func (s *ObjectStore) syncMapFromBridge(ref uint32, goMap map[string]any, conv func(val any, dt ast.DType) Value) {
+// listHostSyncSlice returns the linked host []any and materialized []Value for
+// a listFlagHostSync slot, preserving shared Go backing arrays across
+// overlapping host subslices after GetList().
+func (s *ObjectStore) listHostSyncSlice(ref uint32) ([]any, []Value, bool) {
+	if ref == 0 || int(ref) > len(s.listSlots) {
+		return nil, nil, false
+	}
+	slot := &s.listSlots[ref-1]
+	if slot.flags&listFlagHostSync != 0 && slot.host != nil {
+		return slot.host, s.Lists[ref-1], true
+	}
+	return nil, nil, false
+}
+
+// mapHostSyncMap returns the linked host map[string]any for a materialized
+// host-synced map slot, preserving Go map identity across bridge calls after GetMap().
+func (s *ObjectStore) mapHostSyncMap(ref uint32) (map[string]any, bool) {
 	if ref == 0 || int(ref) > len(s.mapSlots) {
-		return
+		return nil, false
+	}
+	slot := &s.mapSlots[ref-1]
+	if slot.kind != mapKindHost && slot.host != nil {
+		return slot.host, true
+	}
+	return nil, false
+}
+
+// refreshHostSyncAfterBridge refreshes materialized host-synced lists and maps
+// that were not tracked as task locals (e.g., accessed directly from Input)
+// from their linked Go host containers after a legacy Tier-2 builtin call.
+// It updates VM storage only (never writing back to host containers) so nested
+// host mutations are never clobbered by stale unsynced children.
+func (s *ObjectStore) refreshHostSyncAfterBridge(skipLists map[uint32][]any, skipMaps map[uint32]map[string]any) {
+	for _, ref := range s.hostSyncListRefs {
+		if _, skipped := skipLists[ref]; skipped {
+			continue
+		}
+		if ref == 0 || int(ref) > len(s.listSlots) {
+			continue
+		}
+		idx := ref - 1
+		slot := &s.listSlots[idx]
+		if slot.flags&listFlagHostSync == 0 || slot.host == nil {
+			continue
+		}
+		vmList := s.Lists[idx]
+		host := slot.host
+		limit := len(vmList)
+		if len(host) < limit {
+			limit = len(host)
+		}
+		for i := 0; i < limit; i++ {
+			vmList[i] = s.reboxHostElemReuse(vmList[i], host[i])
+		}
+	}
+	for _, ref := range s.hostSyncMapRefs {
+		if _, skipped := skipMaps[ref]; skipped {
+			continue
+		}
+		if ref == 0 || int(ref) > len(s.mapSlots) {
+			continue
+		}
+		idx := ref - 1
+		slot := &s.mapSlots[idx]
+		if slot.kind == mapKindHost || slot.host == nil {
+			continue
+		}
+		host := slot.host
+		if slot.kind == mapKindHash {
+			vmMap := s.Maps[idx]
+			for k := range vmMap {
+				if _, exists := host[k]; !exists {
+					delete(vmMap, k)
+				}
+			}
+			for k, rawV := range host {
+				vmMap[k] = s.reboxHostElemReuse(vmMap[k], rawV)
+			}
+		} else {
+			entries := slot.entries
+			for i := len(entries) - 1; i >= 0; i-- {
+				if _, exists := host[entries[i].key]; !exists {
+					last := len(entries) - 1
+					if i != last {
+						entries[i] = entries[last]
+					}
+					entries[last] = mapEntry{}
+					entries = entries[:last]
+				}
+			}
+			slot.entries = entries
+			for k, rawV := range host {
+				existing, _ := s.MapGet(ref, k)
+				_ = s.mapSetVMOnly(ref, k, s.reboxHostElemReuse(existing, rawV))
+			}
+		}
+	}
+}
+
+// syncMapFromBridgeVM pulls in-place mutations made on goMap into ObjectStore
+// VM storage without writing back to slot.host so nested host-synced children
+// are never overwritten with stale VM state before they are synced.
+func (s *ObjectStore) syncMapFromBridgeVM(ref uint32, goMap map[string]any, conv func(val any, dt ast.DType) (Value, error)) error {
+	if ref == 0 || int(ref) > len(s.mapSlots) {
+		return ErrInvalidContainerRef
 	}
 	idx := ref - 1
 	slot := &s.mapSlots[idx]
 	if slot.kind == mapKindHost {
 		// goMap was passed directly as slot.host; in-place mutations are already live.
-		return
+		return nil
 	}
-	// Delete keys removed by legacy builtin (including from any linked host map).
 	if slot.kind == mapKindFlat {
 		entries := slot.entries
 		for i := len(entries) - 1; i >= 0; i-- {
-			k := entries[i].key
-			if _, exists := goMap[k]; !exists {
+			if _, exists := goMap[entries[i].key]; !exists {
 				last := len(entries) - 1
 				if i != last {
 					entries[i] = entries[last]
 				}
 				entries[last] = mapEntry{}
 				entries = entries[:last]
-				if slot.host != nil {
-					delete(slot.host, k)
-				}
 			}
 		}
 		slot.entries = entries
@@ -1115,24 +1515,77 @@ func (s *ObjectStore) syncMapFromBridge(ref uint32, goMap map[string]any, conv f
 		for k := range vmMap {
 			if _, exists := goMap[k]; !exists {
 				delete(vmMap, k)
-				if slot.host != nil {
-					delete(slot.host, k)
-				}
 			}
 		}
 	}
-	// Upsert all current keys from goMap (MapSet writes through to slot.host when linked).
 	for k, rawV := range goMap {
 		dv, dt := ast.DectDataType(rawV)
-		s.MapSet(ref, k, conv(dv, dt))
+		val, err := conv(dv, dt)
+		if err != nil {
+			return err
+		}
+		if err := s.mapSetVMOnly(ref, k, val); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-// syncListFromBridge propagates in-place mutations made on goSlice by a legacy
-// Tier-2 builtin back into ObjectStore list ref (and any linked host slice).
-func (s *ObjectStore) syncListFromBridge(ref uint32, goSlice []any, conv func(val any, dt ast.DType) Value) {
+// syncMapHostAfterBridge reconciles slot.host after Phase 1 VM sync completes.
+// If slot.host differs from goMap, it performs a full syncMapSlotToHost; if
+// slot.host is already goMap, it links only newly inserted unlinked VM containers.
+func (s *ObjectStore) syncMapHostAfterBridge(ref uint32, goMap map[string]any) error {
+	if ref == 0 || int(ref) > len(s.mapSlots) {
+		return nil
+	}
+	idx := ref - 1
+	slot := &s.mapSlots[idx]
+	if slot.kind == mapKindHost || slot.host == nil {
+		return nil
+	}
+	if goMap == nil || reflect.ValueOf(slot.host).Pointer() != reflect.ValueOf(goMap).Pointer() {
+		_, err := s.syncMapSlotToHost(idx, 0, nil)
+		return err
+	}
+	return s.linkUnlinkedMapHostChildren(idx)
+}
+
+func (s *ObjectStore) linkUnlinkedMapHostChildren(idx uint32) error {
+	slot := &s.mapSlots[idx]
+	host := slot.host
+	if slot.kind == mapKindFlat {
+		entries := slot.entries
+		for i := range entries {
+			if !s.needsHostWrite(entries[i].val, host[entries[i].key]) {
+				continue
+			}
+			goVal, err := s.toAnyForHostWrite(entries[i].val, 0, nil)
+			if err != nil {
+				return err
+			}
+			host[entries[i].key] = goVal
+		}
+		return nil
+	}
+	for k, elem := range s.Maps[idx] {
+		if !s.needsHostWrite(elem, host[k]) {
+			continue
+		}
+		goVal, err := s.toAnyForHostWrite(elem, 0, nil)
+		if err != nil {
+			return err
+		}
+		host[k] = goVal
+	}
+	return nil
+}
+
+// syncListFromBridgeVM pulls in-place mutations made on goSlice into ObjectStore
+// VM storage without writing back to slot.host so nested host-synced children
+// are never overwritten with stale VM state before they are synced.
+func (s *ObjectStore) syncListFromBridgeVM(ref uint32, goSlice []any, conv func(val any, dt ast.DType) (Value, error)) error {
 	if ref == 0 || int(ref) > len(s.listSlots) {
-		return
+		return ErrInvalidContainerRef
 	}
 	idx := ref - 1
 	slot := &s.listSlots[idx]
@@ -1150,28 +1603,145 @@ func (s *ObjectStore) syncListFromBridge(ref uint32, goSlice []any, conv func(va
 				}
 			}
 		}
-		return
+		if len(s.hostSyncListRefs) > 0 {
+			s.refreshOverlappingHostLists(ref, goSlice)
+		}
+		return nil
 	}
 	vmList := s.Lists[idx]
 	if len(vmList) == len(goSlice) {
+		var stackBuf [16]Value
+		var converted []Value
+		if len(goSlice) <= len(stackBuf) {
+			converted = stackBuf[:len(goSlice)]
+		} else {
+			converted = make([]Value, len(goSlice))
+		}
 		for i, rawV := range goSlice {
 			dv, dt := ast.DectDataType(rawV)
-			_ = s.listSetElem(ref, int64(i), conv(dv, dt))
+			val, err := conv(dv, dt)
+			if err != nil {
+				return err
+			}
+			converted[i] = val
 		}
-		return
+		copy(vmList, converted)
+		return nil
 	}
 	next := make([]Value, len(goSlice))
 	for i, rawV := range goSlice {
 		dv, dt := ast.DectDataType(rawV)
-		next[i] = conv(dv, dt)
+		val, err := conv(dv, dt)
+		if err != nil {
+			return err
+		}
+		next[i] = val
 	}
-	s.SetList(ref, next)
+	if slot.flags&listFlagHostSync != 0 {
+		s.detachHostListCache(ref, slot.host)
+		slot.flags = 0
+		slot.host = nil
+	}
+	s.Lists[idx] = next
+	slot.flags &^= listFlagArena
+	return nil
+}
+
+// syncListHostAfterBridge reconciles slot.host after Phase 1 VM sync completes.
+// If slot.host differs from goSlice, it performs a full syncListSlotToHost; if
+// slot.host is already goSlice, it links only newly inserted unlinked VM containers.
+func (s *ObjectStore) syncListHostAfterBridge(ref uint32, goSlice []any) error {
+	if ref == 0 || int(ref) > len(s.listSlots) {
+		return nil
+	}
+	idx := ref - 1
+	slot := &s.listSlots[idx]
+	if slot.flags&listFlagHostSync == 0 || slot.host == nil {
+		return nil
+	}
+	if !sameSliceHeader(slot.host, goSlice) {
+		_, err := s.syncListSlotToHost(idx, 0, nil)
+		return err
+	}
+	return s.linkUnlinkedListHostChildren(idx)
+}
+
+func (s *ObjectStore) linkUnlinkedListHostChildren(idx uint32) error {
+	slot := &s.listSlots[idx]
+	host := slot.host
+	vmList := s.Lists[idx]
+	limit := len(vmList)
+	if len(host) < limit {
+		limit = len(host)
+	}
+	for i := 0; i < limit; i++ {
+		if !s.needsHostWrite(vmList[i], host[i]) {
+			continue
+		}
+		goVal, err := s.toAnyForHostWrite(vmList[i], 0, nil)
+		if err != nil {
+			return err
+		}
+		host[i] = goVal
+		if len(s.hostSyncListRefs) > 1 {
+			s.syncHostElemToOverlappingLists(idx+1, host, i, vmList[i])
+		}
+	}
+	return nil
+}
+
+// linkUntrackedHostSyncChildren ensures any unlinked VM container inserted into
+// an untracked host-synced container during a bridge call gets write-through linked.
+func (s *ObjectStore) linkUntrackedHostSyncChildren(skipLists map[uint32][]any, skipMaps map[uint32]map[string]any) error {
+	for _, ref := range s.hostSyncListRefs {
+		if _, skipped := skipLists[ref]; skipped {
+			continue
+		}
+		if ref == 0 || int(ref) > len(s.listSlots) {
+			continue
+		}
+		slot := &s.listSlots[ref-1]
+		if slot.flags&listFlagHostSync == 0 || slot.host == nil {
+			continue
+		}
+		if err := s.linkUnlinkedListHostChildren(ref - 1); err != nil {
+			return err
+		}
+	}
+	for _, ref := range s.hostSyncMapRefs {
+		if _, skipped := skipMaps[ref]; skipped {
+			continue
+		}
+		if ref == 0 || int(ref) > len(s.mapSlots) {
+			continue
+		}
+		slot := &s.mapSlots[ref-1]
+		if slot.kind == mapKindHost || slot.host == nil {
+			continue
+		}
+		if err := s.linkUnlinkedMapHostChildren(ref - 1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// syncListFromBridge propagates in-place mutations made on goSlice by a legacy
+// Tier-2 builtin back into ObjectStore list ref (and any linked host slice).
+func (s *ObjectStore) syncListFromBridge(ref uint32, goSlice []any, conv func(val any, dt ast.DType) (Value, error)) error {
+	if err := s.syncListFromBridgeVM(ref, goSlice, conv); err != nil {
+		return err
+	}
+	return s.syncListHostAfterBridge(ref, goSlice)
 }
 
 // ---- OpNewMapShape & OpConcatN Execution Helpers ----
 
 //go:noinline
 func (v *VM) execNewMap(curPC, dst, n, srcBase uint32) error {
+	if err := v.chargeContainerElems(int(n)); err != nil {
+		return v.runErrCause(curPC, err)
+	}
 	kv := v.regs[srcBase : srcBase+n*2]
 	if n <= smallMapMaxEntries {
 		ref := v.Objects.AllocSmallMap(int(n))
@@ -1180,7 +1750,9 @@ func (v *VM) execNewMap(curPC, dst, n, srcBase uint32) error {
 			if kvKey.Kind != KindString {
 				return v.runErr(curPC, fmt.Sprintf("map key must be string, got %s", kvKey.Kind))
 			}
-			v.Objects.MapSet(ref, kvKey.Str, kv[i+1])
+			if err := v.Objects.mapSetChecked(ref, kvKey.Str, kv[i+1]); err != nil {
+				return v.runErrCause(curPC, err)
+			}
 		}
 		v.regs[dst] = MapRefValue(ref)
 		return nil
@@ -1235,10 +1807,13 @@ func (v *VM) execOpIn(curPC uint32, lv, rv Value) (bool, error) {
 }
 
 //go:noinline
-func (v *VM) execNewMapShape(dst, shapeID, srcBase uint32) {
+func (v *VM) execNewMapShape(curPC, dst, shapeID, srcBase uint32) error {
 	shape := &v.prog.MapShapes[shapeID]
 	keys := shape.Keys
 	n := len(keys)
+	if err := v.chargeContainerElems(n); err != nil {
+		return v.runErrCause(curPC, err)
+	}
 	vals := v.regs[srcBase : srcBase+uint32(n)]
 	if n <= smallMapMaxEntries {
 		ref, entries := v.Objects.allocFlatMapExact(n)
@@ -1246,37 +1821,55 @@ func (v *VM) execNewMapShape(dst, shapeID, srcBase uint32) {
 			entries[i] = mapEntry{key: k, val: vals[i]}
 		}
 		v.regs[dst] = MapRefValue(ref)
-		return
+		return nil
 	}
 	ref, m := v.Objects.allocHashMap(n)
 	for i, k := range keys {
 		m[k] = vals[i]
 	}
 	v.regs[dst] = MapRefValue(ref)
+	return nil
 }
 
 //go:noinline
 func (v *VM) execConcatN(curPC, dst, srcBase, count uint32) error {
 	args := v.regs[srcBase : srcBase+count]
+	if len(args) == 0 {
+		v.regs[dst].SetString("")
+		return nil
+	}
 	maxBytes := v.maxStringBytes
 	total := 0
 	nonEmptyIdx := -1
 	nonEmptyCount := 0
 	allStrings := true
 
-	for i := range args {
-		if args[i].Kind != KindString {
-			allStrings = false
-			break
+	// Inspect args[0] without enforcing MaxStringBytes yet: a single string
+	// operand alone has not performed any concatenation, so e.g.
+	// "12345" + 1 + "" with MaxStringBytes=4 must report a type error matching
+	// left-to-right binary OpAdd rather than ErrMemoryLimitExceeded.
+	if args[0].Kind != KindString {
+		allStrings = false
+	} else {
+		total = len(args[0].Str)
+		if total > 0 {
+			nonEmptyIdx = 0
+			nonEmptyCount = 1
 		}
-		n := len(args[i].Str)
-		if n > 0 {
-			if maxBytes > 0 && n > maxBytes-total {
-				return v.runErr(curPC, ErrMemoryLimitExceeded.Error())
+		for i := 1; i < len(args); i++ {
+			if args[i].Kind != KindString {
+				allStrings = false
+				break
+			}
+			n := len(args[i].Str)
+			if maxBytes > 0 && (total > maxBytes || n > maxBytes-total) {
+				return v.runErrCause(curPC, ErrMemoryLimitExceeded)
 			}
 			total += n
-			nonEmptyIdx = i
-			nonEmptyCount++
+			if n > 0 {
+				nonEmptyIdx = i
+				nonEmptyCount++
+			}
 		}
 	}
 
@@ -1311,7 +1904,7 @@ func (v *VM) execConcatN(curPC, dst, srcBase, count uint32) error {
 		}
 		if acc.Kind == KindString && rv.Kind == KindString {
 			if maxBytes > 0 && len(acc.Str) > maxBytes-len(rv.Str) {
-				return v.runErr(curPC, ErrMemoryLimitExceeded.Error())
+				return v.runErrCause(curPC, ErrMemoryLimitExceeded)
 			}
 			acc.SetString(acc.Str + rv.Str)
 			continue

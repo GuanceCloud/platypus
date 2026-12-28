@@ -71,22 +71,29 @@ type GrokCheckRequest struct {
 	TrimSpace      *bool             `json:"trim_space,omitempty"`
 }
 
+func validateGrokPatternInput(pattern string) (GrokAnalysis, bool) {
+	res := GrokAnalysis{
+		Pattern: pattern,
+		Risk:    grok.RiskLow.String(),
+	}
+	if strings.TrimSpace(pattern) == "" {
+		res.CompileError = "pattern must not be empty"
+		res.Risk = grok.RiskHigh.String()
+		return res, false
+	}
+	if len(pattern) > maxGrokPatternBytes {
+		res.CompileError = fmt.Sprintf("pattern length %d exceeds limit %d bytes", len(pattern), maxGrokPatternBytes)
+		res.Risk = grok.RiskCritical.String()
+		return res, false
+	}
+	return res, true
+}
+
 // AnalyzeGrok compiles a Grok pattern, delegates NFA complexity and risk
 // assessment to grok.AnalyzePattern, and runs any provided sample lines.
 func AnalyzeGrok(req GrokCheckRequest) GrokAnalysis {
-	res := GrokAnalysis{
-		Pattern: req.Pattern,
-		Risk:    grok.RiskLow.String(),
-	}
-
-	if strings.TrimSpace(req.Pattern) == "" {
-		res.CompileError = "pattern must not be empty"
-		res.Risk = grok.RiskHigh.String()
-		return res
-	}
-	if len(req.Pattern) > maxGrokPatternBytes {
-		res.CompileError = fmt.Sprintf("pattern length %d exceeds limit %d bytes", len(req.Pattern), maxGrokPatternBytes)
-		res.Risk = grok.RiskCritical.String()
+	res, ok := validateGrokPatternInput(req.Pattern)
+	if !ok {
 		return res
 	}
 
@@ -107,7 +114,16 @@ func AnalyzeGrok(req GrokCheckRequest) GrokAnalysis {
 		storage = grok.PatternStorage{customDenorm, defaults}
 	}
 
-	gp, err := grok.DenormalizePattern(req.Pattern, storage)
+	return analyzeGrokWithStorage(req.Pattern, storage, req.Samples, req.TrimSpace)
+}
+
+func analyzeGrokWithStorage(pattern string, storage grok.PatternStorage, samples []string, trimSpaceOpt *bool) GrokAnalysis {
+	res, ok := validateGrokPatternInput(pattern)
+	if !ok {
+		return res
+	}
+
+	gp, err := grok.DenormalizePattern(pattern, storage)
 	if err != nil {
 		res.CompileError = err.Error()
 		res.Risk = grok.RiskHigh.String()
@@ -169,18 +185,18 @@ func AnalyzeGrok(req GrokCheckRequest) GrokAnalysis {
 	}
 
 	trimSpace := true
-	if req.TrimSpace != nil {
-		trimSpace = *req.TrimSpace
+	if trimSpaceOpt != nil {
+		trimSpace = *trimSpaceOpt
 	}
-	if len(req.Samples) > 0 {
-		limit := len(req.Samples)
+	if len(samples) > 0 {
+		limit := len(samples)
 		if limit > maxGrokSamples {
 			limit = maxGrokSamples
 			res.Warnings = append(res.Warnings, fmt.Sprintf("sample list truncated to %d items", maxGrokSamples))
 		}
 		res.SampleResults = make([]GrokSampleResult, 0, limit)
 		for i := 0; i < limit; i++ {
-			res.SampleResults = append(res.SampleResults, runGrokSample(gRe, req.Samples[i], trimSpace))
+			res.SampleResults = append(res.SampleResults, runGrokSample(gRe, samples[i], trimSpace))
 		}
 	}
 
@@ -240,20 +256,32 @@ func ExtractScriptGrokPatterns(stmts ast.Stmts) []ScriptGrokAnalysis {
 	if len(stmts) == 0 {
 		return nil
 	}
+	userFns := make(map[string]bool)
+	for _, st := range stmts {
+		if st != nil && st.NodeType == ast.TypeFnDecl {
+			if fn := st.FnDecl(); fn != nil && fn.Name != "" {
+				userFns[fn.Name] = true
+			}
+		}
+	}
 	w := &grokASTWalker{
-		scopes: []map[string]string{{}},
+		defaults: grok.CopyDenormalizedDefalutPatterns(),
+		scopes:   []map[string]*grok.GrokPattern{{}},
+		userFns:  userFns,
 	}
 	w.walkStmts(stmts)
 	return w.results
 }
 
 type grokASTWalker struct {
-	scopes  []map[string]string
-	results []ScriptGrokAnalysis
+	defaults map[string]*grok.GrokPattern
+	scopes   []map[string]*grok.GrokPattern
+	userFns  map[string]bool
+	results  []ScriptGrokAnalysis
 }
 
 func (w *grokASTWalker) pushScope() {
-	w.scopes = append(w.scopes, map[string]string{})
+	w.scopes = append(w.scopes, map[string]*grok.GrokPattern{})
 }
 
 func (w *grokASTWalker) popScope() {
@@ -262,21 +290,15 @@ func (w *grokASTWalker) popScope() {
 	}
 }
 
-func (w *grokASTWalker) mergedPatterns() map[string]string {
-	total := 0
-	for _, sc := range w.scopes {
-		total += len(sc)
-	}
-	if total == 0 {
-		return nil
-	}
-	out := make(map[string]string, total)
-	for _, sc := range w.scopes {
-		for k, v := range sc {
-			out[k] = v
+func (w *grokASTWalker) patternStorage() grok.PatternStorage {
+	storage := make(grok.PatternStorage, 0, len(w.scopes)+1)
+	for i := len(w.scopes) - 1; i >= 0; i-- {
+		if len(w.scopes[i]) > 0 {
+			storage = append(storage, w.scopes[i])
 		}
 	}
-	return out
+	storage = append(storage, w.defaults)
+	return storage
 }
 
 func (w *grokASTWalker) walkStmts(stmts ast.Stmts) {
@@ -334,7 +356,7 @@ func (w *grokASTWalker) walkNode(n *ast.Node) {
 			w.walkNode(p.Default)
 		}
 		prevScopes := w.scopes
-		w.scopes = []map[string]string{{}}
+		w.scopes = []map[string]*grok.GrokPattern{{}}
 		if fn.Body != nil {
 			w.walkStmts(fn.Body.Stmts)
 		}
@@ -345,6 +367,9 @@ func (w *grokASTWalker) walkNode(n *ast.Node) {
 		}
 	case ast.TypeAssignmentExpr:
 		ae := n.AssignmentExpr()
+		for _, l := range ae.LHS {
+			w.walkNode(l)
+		}
 		for _, r := range ae.RHS {
 			w.walkNode(r)
 		}
@@ -377,6 +402,15 @@ func (w *grokASTWalker) walkNode(n *ast.Node) {
 			w.walkNode(kv[0])
 			w.walkNode(kv[1])
 		}
+	case ast.TypeIndexExpr:
+		ie := n.IndexExpr()
+		for _, idx := range ie.Index {
+			w.walkNode(idx)
+		}
+	case ast.TypeAttrExpr:
+		ae := n.AttrExpr()
+		w.walkNode(ae.Obj)
+		w.walkNode(ae.Attr)
 	case ast.TypeSubscriptExpr:
 		se := n.SubscriptExpr()
 		w.walkNode(se.Obj)
@@ -400,29 +434,32 @@ func (w *grokASTWalker) handleCallExpr(ce *ast.CallExpr) {
 	if ce == nil {
 		return
 	}
-	name := strings.ToLower(ce.Name)
-	switch name {
-	case "add_pattern":
-		if len(ce.Param) == 2 &&
-			ce.Param[0] != nil && ce.Param[0].NodeType == ast.TypeStringLiteral &&
-			ce.Param[1] != nil && ce.Param[1].NodeType == ast.TypeStringLiteral {
-			patName := ce.Param[0].StringLiteral().Val
-			patVal := ce.Param[1].StringLiteral().Val
-			w.scopes[len(w.scopes)-1][patName] = patVal
-		}
-	case "grok":
-		pat, target := extractGrokCallPattern(ce)
-		if pat != "" {
-			analysis := AnalyzeGrok(GrokCheckRequest{
-				Pattern:        pat,
-				CustomPatterns: w.mergedPatterns(),
-			})
-			w.results = append(w.results, ScriptGrokAnalysis{
-				Line:     ce.NamePos.Ln,
-				Col:      ce.NamePos.Col,
-				Target:   target,
-				Analysis: analysis,
-			})
+	if !w.userFns[ce.Name] {
+		name := strings.ToLower(ce.Name)
+		switch name {
+		case "add_pattern":
+			if len(ce.Param) == 2 &&
+				ce.Param[0] != nil && ce.Param[0].NodeType == ast.TypeStringLiteral &&
+				ce.Param[1] != nil && ce.Param[1].NodeType == ast.TypeStringLiteral {
+				patName := ce.Param[0].StringLiteral().Val
+				patVal := ce.Param[1].StringLiteral().Val
+				if len(patVal) <= maxGrokPatternBytes {
+					if deP, err := grok.DenormalizePattern(patVal, w.patternStorage()); err == nil && len(deP.Denormalized()) <= maxGrokExpandedBytes {
+						w.scopes[len(w.scopes)-1][patName] = deP
+					}
+				}
+			}
+		case "grok":
+			pat, target, hasPat := extractGrokCallPattern(ce)
+			if hasPat {
+				analysis := analyzeGrokWithStorage(pat, w.patternStorage(), nil, nil)
+				w.results = append(w.results, ScriptGrokAnalysis{
+					Line:     ce.NamePos.Ln,
+					Col:      ce.NamePos.Col,
+					Target:   target,
+					Analysis: analysis,
+				})
+			}
 		}
 	}
 	for _, arg := range ce.Param {
@@ -430,14 +467,15 @@ func (w *grokASTWalker) handleCallExpr(ce *ast.CallExpr) {
 	}
 }
 
-func extractGrokCallPattern(ce *ast.CallExpr) (string, string) {
+func extractGrokCallPattern(ce *ast.CallExpr) (string, string, bool) {
 	var target, pat string
+	var hasPat bool
 	if len(ce.Param) >= 1 && ce.Param[0] != nil && ce.Param[0].NodeType != ast.TypeAssignmentExpr {
 		target = ce.Param[0].String()
 	}
 	if len(ce.Param) >= 2 && ce.Param[1] != nil && ce.Param[1].NodeType == ast.TypeStringLiteral {
 		pat = ce.Param[1].StringLiteral().Val
-		return pat, target
+		return pat, target, true
 	}
 	for _, p := range ce.Param {
 		if p == nil || p.NodeType != ast.TypeAssignmentExpr {
@@ -454,10 +492,11 @@ func extractGrokCallPattern(ce *ast.CallExpr) (string, string) {
 		case "pattern":
 			if ae.RHS[0].NodeType == ast.TypeStringLiteral {
 				pat = ae.RHS[0].StringLiteral().Val
+				hasPat = true
 			}
 		case "input":
 			target = ae.RHS[0].String()
 		}
 	}
-	return pat, target
+	return pat, target, hasPat
 }
