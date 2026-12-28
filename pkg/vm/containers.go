@@ -125,6 +125,15 @@ func (s *ObjectStore) trackHostSyncList(ref uint32) {
 	s.hostSyncListRefs = append(s.hostSyncListRefs, ref)
 }
 
+func (s *ObjectStore) trackHostSyncMap(ref uint32) {
+	for _, r := range s.hostSyncMapRefs {
+		if r == ref {
+			return
+		}
+	}
+	s.hostSyncMapRefs = append(s.hostSyncMapRefs, ref)
+}
+
 func (s *ObjectStore) forEachOverlappingHostSyncList(srcRef uint32, startAddr, endAddr uintptr, fn func(otherIdx uint32, otherStart, otherEnd uintptr)) {
 	for _, otherRef := range s.hostSyncListRefs {
 		if otherRef == srcRef || otherRef == 0 || int(otherRef) > len(s.listSlots) {
@@ -1064,6 +1073,7 @@ func (s *ObjectStore) toAnyForHostWrite(val Value, depth int, seen map[objKey]an
 				out[k] = goElem
 			}
 		}
+		s.trackHostSyncMap(val.Ref)
 		return out, nil
 	}
 
@@ -1285,6 +1295,102 @@ func (s *ObjectStore) isListLazyHost(ref uint32) ([]any, bool) {
 		return slot.host, true
 	}
 	return nil, false
+}
+
+// listHostSyncSlice returns the linked host []any and materialized []Value for
+// a listFlagHostSync slot, preserving shared Go backing arrays across
+// overlapping host subslices after GetList().
+func (s *ObjectStore) listHostSyncSlice(ref uint32) ([]any, []Value, bool) {
+	if ref == 0 || int(ref) > len(s.listSlots) {
+		return nil, nil, false
+	}
+	slot := &s.listSlots[ref-1]
+	if slot.flags&listFlagHostSync != 0 && slot.host != nil {
+		return slot.host, s.Lists[ref-1], true
+	}
+	return nil, nil, false
+}
+
+// mapHostSyncMap returns the linked host map[string]any for a materialized
+// host-synced map slot, preserving Go map identity across bridge calls after GetMap().
+func (s *ObjectStore) mapHostSyncMap(ref uint32) (map[string]any, bool) {
+	if ref == 0 || int(ref) > len(s.mapSlots) {
+		return nil, false
+	}
+	slot := &s.mapSlots[ref-1]
+	if slot.kind != mapKindHost && slot.host != nil {
+		return slot.host, true
+	}
+	return nil, false
+}
+
+// refreshHostSyncAfterBridge refreshes materialized host-synced lists and maps
+// that were not tracked as task locals (e.g., accessed directly from Input)
+// from their linked Go host containers after a legacy Tier-2 builtin call.
+func (s *ObjectStore) refreshHostSyncAfterBridge(skipLists map[uint32][]any, skipMaps map[uint32]map[string]any) {
+	for _, ref := range s.hostSyncListRefs {
+		if _, skipped := skipLists[ref]; skipped {
+			continue
+		}
+		if ref == 0 || int(ref) > len(s.listSlots) {
+			continue
+		}
+		idx := ref - 1
+		slot := &s.listSlots[idx]
+		if slot.flags&listFlagHostSync == 0 || slot.host == nil {
+			continue
+		}
+		vmList := s.Lists[idx]
+		host := slot.host
+		limit := len(vmList)
+		if len(host) < limit {
+			limit = len(host)
+		}
+		for i := 0; i < limit; i++ {
+			vmList[i] = s.boxHostElem(host[i])
+		}
+	}
+	for _, ref := range s.hostSyncMapRefs {
+		if _, skipped := skipMaps[ref]; skipped {
+			continue
+		}
+		if ref == 0 || int(ref) > len(s.mapSlots) {
+			continue
+		}
+		idx := ref - 1
+		slot := &s.mapSlots[idx]
+		if slot.kind == mapKindHost || slot.host == nil {
+			continue
+		}
+		host := slot.host
+		if slot.kind == mapKindHash {
+			vmMap := s.Maps[idx]
+			for k := range vmMap {
+				if _, exists := host[k]; !exists {
+					delete(vmMap, k)
+				}
+			}
+			for k, rawV := range host {
+				vmMap[k] = s.boxHostElem(rawV)
+			}
+		} else {
+			entries := slot.entries
+			for i := len(entries) - 1; i >= 0; i-- {
+				if _, exists := host[entries[i].key]; !exists {
+					last := len(entries) - 1
+					if i != last {
+						entries[i] = entries[last]
+					}
+					entries[last] = mapEntry{}
+					entries = entries[:last]
+				}
+			}
+			slot.entries = entries
+			for k, rawV := range host {
+				_ = s.mapSetChecked(ref, k, s.boxHostElem(rawV))
+			}
+		}
+	}
 }
 
 // syncMapFromBridge propagates in-place mutations made on goMap by a legacy

@@ -300,6 +300,7 @@ type ObjectStore struct {
 	hostMapCache     map[uintptr]uint32
 	hostListCache    map[fromAnyKey]uint32
 	hostSyncListRefs []uint32
+	hostSyncMapRefs  []uint32
 	activeBridge     *bridgeSyncState
 
 	freeMaps    []map[string]Value
@@ -460,6 +461,7 @@ func (s *ObjectStore) GetMap(ref uint32) (map[string]Value, bool) {
 		s.Maps[idx] = vmMap
 		slot.kind = mapKindHash
 		slot.hostSync = true
+		s.trackHostSyncMap(ref)
 		s.markMapUnpoolable(ref)
 		for k, rawV := range host {
 			vmMap[k] = s.boxHostElem(rawV)
@@ -561,6 +563,13 @@ func (s *ObjectStore) Reset() {
 			s.hostSyncListRefs = nil
 		} else {
 			s.hostSyncListRefs = s.hostSyncListRefs[:0]
+		}
+	}
+	if len(s.hostSyncMapRefs) > 0 || cap(s.hostSyncMapRefs) > maxPooledMapSlots {
+		if cap(s.hostSyncMapRefs) > maxPooledMapSlots {
+			s.hostSyncMapRefs = nil
+		} else {
+			s.hostSyncMapRefs = s.hostSyncMapRefs[:0]
 		}
 	}
 	s.activeBridge = nil

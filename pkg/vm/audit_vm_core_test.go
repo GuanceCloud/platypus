@@ -1239,3 +1239,228 @@ func TestAuditRegistryAndBundleFixes(t *testing.T) {
 		assert.Contains(t, err.Error(), "missing ref index")
 	})
 }
+
+func TestAuditVerifierSectionAFixes(t *testing.T) {
+	t.Run("nested_bridge_list_resize_preserved", func(t *testing.T) {
+		growSpec := &FunctionSpec{
+			Name:    "grow",
+			MinArgs: 1,
+			MaxArgs: 1,
+			Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+				sl, ok := v.Objects.GetList(args[0].Ref)
+				if !ok {
+					return 0, errors.New("not a list")
+				}
+				next := append(append([]Value(nil), sl...), IntValue(9))
+				v.Objects.SetList(args[0].Ref, next)
+				dst[0] = args[0]
+				return 1, nil
+			},
+		}
+
+		for _, tc := range []struct {
+			name    string
+			profile EvalProfile
+			legSpec FunctionSpec
+		}{
+			{"v1", ProfilePipelineV1, makeLegCaptureV1Spec()},
+			{"v2", ProfileArbiterV2, makeLegCaptureV2Spec()},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				spec := tc.legSpec
+				reg := NewRegistryBuilder().MustRegister(&spec).MustRegister(growSpec).Build()
+				src := `
+x = [1]
+m = {"arr": x}
+y = leg_capture(grow(x))
+`
+				prog, err := CompileSource("bridge_resize_"+tc.name+".p", src, CompileOptions{
+					Profile:  tc.profile,
+					Registry: reg,
+				})
+				require.NoError(t, err)
+
+				v := Acquire()
+				defer Release(v)
+				require.NoError(t, v.Execute(prog, ExecOptions{}))
+
+				xVal, ok := v.LocalValue("x")
+				require.True(t, ok)
+				yVal, ok := v.LocalValue("y")
+				require.True(t, ok)
+				mVal, ok := v.LocalValue("m")
+				require.True(t, ok)
+
+				xAny, _, err := v.Objects.ToAnyChecked(xVal)
+				require.NoError(t, err)
+				yAny, _, err := v.Objects.ToAnyChecked(yVal)
+				require.NoError(t, err)
+				mAny, _, err := v.Objects.ToAnyChecked(mVal)
+				require.NoError(t, err)
+
+				assert.Equal(t, []any{int64(1), int64(9)}, xAny)
+				assert.Equal(t, []any{int64(1), int64(9)}, yAny)
+				assert.Equal(t, []any{int64(1), int64(9)}, mAny.(map[string]any)["arr"])
+			})
+		}
+	})
+
+	t.Run("overlapping_materialized_host_slices_preserve_aliasing_across_bridge", func(t *testing.T) {
+		getListSpec := &FunctionSpec{
+			Name:    "touch_getlist",
+			MinArgs: 1,
+			MaxArgs: 1,
+			Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+				sl, ok := v.Objects.GetList(args[0].Ref)
+				if !ok {
+					return 0, errors.New("not a list")
+				}
+				dst[0].SetInt(int64(len(sl)))
+				return 1, nil
+			},
+		}
+		legMutV1 := NewLegacyV1FunctionSpec("leg_mut", nil, func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
+			val, _, err := runtime.RunStmt(ctx, expr.Param[0])
+			if err != nil {
+				return err
+			}
+			sl := val.([]any)
+			sl[1] = int64(99)
+			return nil
+		}, EffectPure)
+		reg := NewRegistryBuilder().MustRegister(getListSpec).MustRegister(&legMutV1).Build()
+
+		for _, tc := range []struct {
+			name string
+			src  string
+		}{
+			{
+				name: "input_only",
+				src: `
+n1 = touch_getlist(a)
+n2 = touch_getlist(b)
+leg_mut(a)
+a1 = a[1]
+b0 = b[0]
+`,
+			},
+			{
+				name: "vm_locals",
+				src: `
+la = a
+lb = b
+n1 = touch_getlist(la)
+n2 = touch_getlist(lb)
+leg_mut(la)
+a1 = la[1]
+b0 = lb[0]
+`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				prog, err := CompileSource("bridge_host_subslice_"+tc.name+".p", tc.src, CompileOptions{
+					Profile:  ProfilePipelineV1,
+					Registry: reg,
+				})
+				require.NoError(t, err)
+
+				for trial := 0; trial < 50; trial++ {
+					host := []any{int64(1), int64(2), int64(3)}
+					a := host
+					b := host[1:]
+					v := Acquire()
+					err := v.Execute(prog, ExecOptions{
+						Input: &hostMapInput{data: map[string]any{"a": a, "b": b}},
+					})
+					require.NoError(t, err, "trial %d", trial)
+					a1, _ := v.LocalValue("a1")
+					b0, _ := v.LocalValue("b0")
+					Release(v)
+					require.Equal(t, int64(99), a1.Int(), "trial %d: a[1] clobbered", trial)
+					require.Equal(t, int64(99), b0.Int(), "trial %d: b[0] lost aliasing", trial)
+					require.Equal(t, int64(99), host[1], "trial %d: host[1] clobbered", trial)
+				}
+			})
+		}
+	})
+
+	t.Run("direct_multibuf_builtin_write_call_results_not_double_counted", func(t *testing.T) {
+		reg := NewRegistryBuilder().
+			MustRegister(&FunctionSpec{
+				Name:    "answer_write",
+				MinArgs: 0,
+				MaxArgs: 0,
+				Invoke: func(v *VM, site *CallSite, _ []Value, _ []Value) (int, error) {
+					return v.WriteCallResults(site, []Value{IntValue(42)}), nil
+				},
+			}).
+			MustRegister(&FunctionSpec{
+				Name:    "answer_set",
+				MinArgs: 0,
+				MaxArgs: 0,
+				Invoke: func(v *VM, site *CallSite, _ []Value, _ []Value) (int, error) {
+					v.SetCallResult(site, 0, IntValue(55))
+					return 1, nil
+				},
+			}).
+			Build()
+
+		prog, err := CompileSource("multibuf_api.p", `
+a, b = answer_write(), 7
+c, d = answer_set(), 8
+`, CompileOptions{Profile: ProfileArbiterV2, Registry: reg})
+		require.NoError(t, err)
+
+		v := Acquire()
+		defer Release(v)
+		require.NoError(t, v.Execute(prog, ExecOptions{}))
+		a, _ := v.LocalValue("a")
+		b, _ := v.LocalValue("b")
+		c, _ := v.LocalValue("c")
+		d, _ := v.LocalValue("d")
+		assert.Equal(t, int64(42), a.Int())
+		assert.Equal(t, int64(7), b.Int())
+		assert.Equal(t, int64(55), c.Int())
+		assert.Equal(t, int64(8), d.Int())
+	})
+
+	t.Run("reentrant_builtin_mixed_dst_and_set_call_result_after_reg_growth", func(t *testing.T) {
+		var childSrc strings.Builder
+		for i := 0; i < 120; i++ {
+			fmt.Fprintf(&childSrc, "v%d = %d\n", i, i)
+		}
+		reg := NewRegistryBuilder().
+			MustRegister(&FunctionSpec{
+				Name:    "mixed_reenter",
+				MinArgs: 0,
+				MaxArgs: 0,
+				Invoke: func(v *VM, site *CallSite, _ []Value, dst []Value) (int, error) {
+					if err := v.CallRef("child.p"); err != nil {
+						return 0, err
+					}
+					dst[0] = IntValue(42)
+					v.SetCallResult(site, 1, IntValue(99))
+					return 2, nil
+				},
+			}).
+			Build()
+
+		linked, errs := CompileBundle(map[string]string{
+			"parent.p": `if false { use("child.p") }; a, b = mixed_reenter()`,
+			"child.p":  childSrc.String(),
+		}, CompileOptions{
+			Profile:  ProfilePipelineV1,
+			Registry: reg,
+		})
+		require.Empty(t, errs)
+
+		v := &VM{regs: make([]Value, 64), frames: make([]CallFrame, 0, 8)}
+		require.NoError(t, v.Execute(linked["parent.p"], ExecOptions{}))
+		a, okA := v.LocalValue("a")
+		b, okB := v.LocalValue("b")
+		require.True(t, okA, "dst[0] must survive ensureRegs even when slot 1 used SetCallResult")
+		require.True(t, okB)
+		assert.Equal(t, int64(42), a.Int())
+		assert.Equal(t, int64(99), b.Int())
+	})
+}
