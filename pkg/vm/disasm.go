@@ -51,6 +51,18 @@ func (op OpCode) String() string {
 		return "MUL"
 	case OpMulIntImm:
 		return "MUL_INT_IMM"
+	case OpAddInt:
+		return "ADD_INT"
+	case OpSubInt:
+		return "SUB_INT"
+	case OpMulInt:
+		return "MUL_INT"
+	case OpAddFloat:
+		return "ADD_FLOAT"
+	case OpSubFloat:
+		return "SUB_FLOAT"
+	case OpMulFloat:
+		return "MUL_FLOAT"
 	case OpDiv:
 		return "DIV"
 	case OpMod:
@@ -93,6 +105,18 @@ func (op OpCode) String() string {
 		return "CMP_EQ_JF"
 	case OpCmpNeqJumpFalse:
 		return "CMP_NEQ_JF"
+	case OpCmpLtIntJumpFalse:
+		return "CMP_LT_INT_JF"
+	case OpCmpLteIntJumpFalse:
+		return "CMP_LTE_INT_JF"
+	case OpCmpGtIntJumpFalse:
+		return "CMP_GT_INT_JF"
+	case OpCmpGteIntJumpFalse:
+		return "CMP_GTE_INT_JF"
+	case OpCmpEqIntJumpFalse:
+		return "CMP_EQ_INT_JF"
+	case OpCmpNeqIntJumpFalse:
+		return "CMP_NEQ_INT_JF"
 	case OpCmpIntImmJumpFalse:
 		return "CMP_INT_IMM_JF"
 	case OpJump:
@@ -401,7 +425,8 @@ func (p *Program) FormatInst(pc uint32) string {
 		detail = fmt.Sprintf("R%d = %s | input[%d] (%s, miss=%s)", c, src, b, p.resolveKeyName(b), fallback)
 	case OpRequireBound:
 		detail = fmt.Sprintf("R%d", a)
-	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte, OpIn:
+	case OpAdd, OpSub, OpMul, OpAddInt, OpSubInt, OpMulInt, OpAddFloat, OpSubFloat, OpMulFloat,
+		OpDiv, OpMod, OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte, OpIn:
 		detail = fmt.Sprintf("R%d = R%d, R%d", a, b, c)
 	case OpAddIntImm, OpMulIntImm, OpModIntImm:
 		detail = fmt.Sprintf("R%d = R%d, %d", a, b, int16(c))
@@ -430,7 +455,8 @@ func (p *Program) FormatInst(pc uint32) string {
 			extra = fmt.Sprintf(" ; %s len=%d", cs.Kind.String(), n)
 		}
 		detail = fmt.Sprintf("R%d = R%d %s ConstSets[%d]%s", a, b, opWord, c, extra)
-	case OpCmpLtJumpFalse, OpCmpLteJumpFalse, OpCmpGtJumpFalse, OpCmpGteJumpFalse, OpCmpEqJumpFalse, OpCmpNeqJumpFalse:
+	case OpCmpLtJumpFalse, OpCmpLteJumpFalse, OpCmpGtJumpFalse, OpCmpGteJumpFalse, OpCmpEqJumpFalse, OpCmpNeqJumpFalse,
+		OpCmpLtIntJumpFalse, OpCmpLteIntJumpFalse, OpCmpGtIntJumpFalse, OpCmpGteIntJumpFalse, OpCmpEqIntJumpFalse, OpCmpNeqIntJumpFalse:
 		detail = fmt.Sprintf("R%d, R%d -> PC=%04d", a, b, c)
 	case OpCmpIntImmJumpFalse:
 		detail = fmt.Sprintf("!(R%d %s %d) -> PC=%04d", a, cmpOpSymbol(aux), int16(b), c)

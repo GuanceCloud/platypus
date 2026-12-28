@@ -342,7 +342,10 @@ func setInstB(in Inst, b uint16) Inst {
 func instHasJumpTarget(op OpCode) bool {
 	switch op {
 	case OpCmpLtJumpFalse, OpCmpLteJumpFalse, OpCmpGtJumpFalse, OpCmpGteJumpFalse,
-		OpCmpEqJumpFalse, OpCmpNeqJumpFalse, OpCmpIntImmJumpFalse,
+		OpCmpEqJumpFalse, OpCmpNeqJumpFalse,
+		OpCmpLtIntJumpFalse, OpCmpLteIntJumpFalse, OpCmpGtIntJumpFalse, OpCmpGteIntJumpFalse,
+		OpCmpEqIntJumpFalse, OpCmpNeqIntJumpFalse,
+		OpCmpIntImmJumpFalse,
 		OpJump, OpJumpIfFalse, OpJumpIfTrue,
 		OpJumpIfBoolFalse, OpJumpIfBoolTrue,
 		OpJumpIfUnbound, OpJumpIfNotNil,
@@ -371,7 +374,8 @@ func instIsPureTempWrite(inst Inst) (uint16, bool) {
 		}
 		return inst.A(), true
 	case OpLoadIntImm, OpLoadNil, OpLoadBool, OpLoadUnbound,
-		OpMove, OpNot, OpEq, OpNeq, OpInConstList, OpInConstSet:
+		OpMove, OpNot, OpEq, OpNeq, OpInConstList, OpInConstSet,
+		OpAddInt, OpSubInt, OpMulInt, OpAddFloat, OpSubFloat, OpMulFloat:
 		return inst.A(), true
 	default:
 		return 0, false
@@ -385,7 +389,9 @@ func instIsPureTempWrite(inst Inst) (uint16, bool) {
 func instCanFuseMove(op OpCode) (dstIsA bool, dstIsC bool) {
 	switch op {
 	case OpLoadConst, OpLoadIntImm, OpLoadNil, OpLoadBool, OpLoadUnbound, OpMove,
-		OpAdd, OpAddIntImm, OpConcatN, OpSub, OpMul, OpMulIntImm, OpDiv, OpMod, OpModIntImm,
+		OpAdd, OpAddIntImm, OpConcatN, OpSub, OpMul, OpMulIntImm,
+		OpAddInt, OpSubInt, OpMulInt, OpAddFloat, OpSubFloat, OpMulFloat,
+		OpDiv, OpMod, OpModIntImm,
 		OpNeg, OpPos, OpNot,
 		OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte,
 		OpIn, OpInConstList, OpInConstSet,
@@ -471,11 +477,18 @@ func isAnyLocalSlot(proto *FunctionProto, r uint16, isTopLevel bool) bool {
 }
 
 func optimizeProgram(prog *Program) {
+	optimizeProgramWithSSA(prog, nil)
+}
+
+func optimizeProgramWithSSA(prog *Program, ssaOut *string) {
 	if prog == nil || len(prog.Code) == 0 || len(prog.Functions) == 0 {
 		return
 	}
 	runOptFixpoint(prog)
 	if len(prog.Functions) > 1 && inlineSmallLeafFns(prog) {
+		runOptFixpoint(prog)
+	}
+	if optimizeProgramSSA(prog, ssaOut) {
 		runOptFixpoint(prog)
 	}
 }
@@ -730,6 +743,23 @@ func foldConstBranchesAndTypes(prog *Program) bool {
 					}
 				}
 
+			case OpCmpLtIntJumpFalse, OpCmpLteIntJumpFalse, OpCmpGtIntJumpFalse,
+				OpCmpGteIntJumpFalse, OpCmpEqIntJumpFalse, OpCmpNeqIntJumpFalse:
+				kcA, okA := lookupConst(relPC, inst.A())
+				kcB, okB := lookupConst(relPC, inst.B())
+				if okA && okB {
+					if res, okEval := evalConstCmpJump(op, kcA.val, kcB.val, prog.CompatFloatIntEq); okEval {
+						if res {
+							code[pc] = EncodeABC(OpNop, 0, 0, 0, 0)
+						} else {
+							code[pc] = EncodeABC(OpJump, 0, 0, inst.C(), 0)
+						}
+						changed = true
+						clearBB()
+						continue
+					}
+				}
+
 			case OpCmpIntImmJumpFalse:
 				if kcA, okA := lookupConst(relPC, inst.A()); okA {
 					immVal := IntValue(int64(int16(inst.B())))
@@ -891,15 +921,15 @@ func eliminateRedundantCheckTypes(prog *Program) bool {
 
 func cmpJumpOpToImmCode(op OpCode) uint8 {
 	switch op {
-	case OpCmpLtJumpFalse:
+	case OpCmpLtJumpFalse, OpCmpLtIntJumpFalse:
 		return forLoopCmpLt
-	case OpCmpLteJumpFalse:
+	case OpCmpLteJumpFalse, OpCmpLteIntJumpFalse:
 		return forLoopCmpLte
-	case OpCmpGtJumpFalse:
+	case OpCmpGtJumpFalse, OpCmpGtIntJumpFalse:
 		return forLoopCmpGt
-	case OpCmpGteJumpFalse:
+	case OpCmpGteJumpFalse, OpCmpGteIntJumpFalse:
 		return forLoopCmpGte
-	case OpCmpEqJumpFalse:
+	case OpCmpEqJumpFalse, OpCmpEqIntJumpFalse:
 		return cmpImmEq
 	default:
 		return cmpImmNeq
@@ -1102,14 +1132,17 @@ func instReadsWrites(
 		OpCheckType, OpCmpIntImmJumpFalse, OpMultiPush:
 		emitRead(inst.A())
 
-	case OpAdd, OpSub, OpMul, OpDiv, OpMod,
+	case OpAdd, OpSub, OpMul, OpAddInt, OpSubInt, OpMulInt, OpAddFloat, OpSubFloat, OpMulFloat,
+		OpDiv, OpMod,
 		OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte, OpIn, OpIndexGet:
 		emitRead(inst.B())
 		emitRead(inst.C())
 		emitWrite(inst.A())
 
 	case OpCmpLtJumpFalse, OpCmpLteJumpFalse, OpCmpGtJumpFalse,
-		OpCmpGteJumpFalse, OpCmpEqJumpFalse, OpCmpNeqJumpFalse:
+		OpCmpGteJumpFalse, OpCmpEqJumpFalse, OpCmpNeqJumpFalse,
+		OpCmpLtIntJumpFalse, OpCmpLteIntJumpFalse, OpCmpGtIntJumpFalse,
+		OpCmpGteIntJumpFalse, OpCmpEqIntJumpFalse, OpCmpNeqIntJumpFalse:
 		emitRead(inst.A())
 		emitRead(inst.B())
 
@@ -1325,7 +1358,8 @@ func rewriteInstReads(inst Inst, copyOf map[uint16]uint16) (Inst, bool) {
 			inst = setInstB(inst, rep)
 			changed = true
 		}
-	case OpAdd, OpSub, OpMul, OpDiv, OpMod,
+	case OpAdd, OpSub, OpMul, OpAddInt, OpSubInt, OpMulInt, OpAddFloat, OpSubFloat, OpMulFloat,
+		OpDiv, OpMod,
 		OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte, OpIn, OpIndexGet:
 		if rep, ok := sub(inst.B()); ok {
 			inst = setInstB(inst, rep)
@@ -1336,7 +1370,9 @@ func rewriteInstReads(inst Inst, copyOf map[uint16]uint16) (Inst, bool) {
 			changed = true
 		}
 	case OpCmpLtJumpFalse, OpCmpLteJumpFalse, OpCmpGtJumpFalse,
-		OpCmpGteJumpFalse, OpCmpEqJumpFalse, OpCmpNeqJumpFalse:
+		OpCmpGteJumpFalse, OpCmpEqJumpFalse, OpCmpNeqJumpFalse,
+		OpCmpLtIntJumpFalse, OpCmpLteIntJumpFalse, OpCmpGtIntJumpFalse,
+		OpCmpGteIntJumpFalse, OpCmpEqIntJumpFalse, OpCmpNeqIntJumpFalse:
 		if rep, ok := sub(inst.A()); ok {
 			inst = setInstA(inst, rep)
 			changed = true
@@ -1806,6 +1842,8 @@ func mapInstRegs(inst Inst, mapReg func(uint16) uint16, off uint16, sliceSpecs *
 		OpNeg, OpPos, OpNot, OpInConstList, OpInConstSet,
 		OpCmpLtJumpFalse, OpCmpLteJumpFalse, OpCmpGtJumpFalse,
 		OpCmpGteJumpFalse, OpCmpEqJumpFalse, OpCmpNeqJumpFalse,
+		OpCmpLtIntJumpFalse, OpCmpLteIntJumpFalse, OpCmpGtIntJumpFalse,
+		OpCmpGteIntJumpFalse, OpCmpEqIntJumpFalse, OpCmpNeqIntJumpFalse,
 		OpForLoopInt:
 		return setInstB(setInstA(inst, mapReg(inst.A())), mapReg(inst.B())), true
 
@@ -1815,7 +1853,8 @@ func mapInstRegs(inst Inst, mapReg func(uint16) uint16, off uint16, sliceSpecs *
 		}
 		return inst.SetC(mapReg(inst.C())), true
 
-	case OpAdd, OpSub, OpMul, OpDiv, OpMod,
+	case OpAdd, OpSub, OpMul, OpAddInt, OpSubInt, OpMulInt, OpAddFloat, OpSubFloat, OpMulFloat,
+		OpDiv, OpMod,
 		OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte, OpIn,
 		OpIndexGet, OpIndexSet:
 		return setInstB(setInstA(inst, mapReg(inst.A())), mapReg(inst.B())).SetC(mapReg(inst.C())), true

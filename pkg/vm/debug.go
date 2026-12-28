@@ -680,17 +680,7 @@ func isTrivialProgram(p *Program) bool {
 }
 
 func isJumpOpcode(op OpCode) bool {
-	switch op {
-	case OpCmpLtJumpFalse, OpCmpLteJumpFalse, OpCmpGtJumpFalse,
-		OpCmpGteJumpFalse, OpCmpEqJumpFalse, OpCmpNeqJumpFalse,
-		OpCmpIntImmJumpFalse,
-		OpJump, OpJumpIfFalse, OpJumpIfTrue, OpJumpIfBoolFalse,
-		OpJumpIfBoolTrue, OpJumpIfUnbound, OpJumpIfNotNil,
-		OpForLoopInt, OpForIterNxt, OpForIterNxtKV:
-		return true
-	default:
-		return false
-	}
+	return instHasJumpTarget(op)
 }
 
 // InstrumentForDebug clones prog (and recursively any linked Refs) and injects

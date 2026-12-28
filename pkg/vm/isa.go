@@ -55,6 +55,13 @@ const (
 	OpSub       // R[A] = R[B] - R[C]
 	OpMul       // R[A] = R[B] * R[C]
 	OpMulIntImm // R[A] = R[B] * int64(int16(C))  (fast int64 path, falls back on non-int)
+	// Type-specialized arithmetic (emitted ONLY when SSA proves exact operand types statically)
+	OpAddInt    // R[A] = R[B].Int() + R[C].Int() (proven Int + Int -> Int)
+	OpSubInt    // R[A] = R[B].Int() - R[C].Int() (proven Int - Int -> Int)
+	OpMulInt    // R[A] = R[B].Int() * R[C].Int() (proven Int * Int -> Int)
+	OpAddFloat  // R[A] = R[B].Float() + R[C].Float() (proven Float + Float -> Float)
+	OpSubFloat  // R[A] = R[B].Float() - R[C].Float() (proven Float - Float -> Float)
+	OpMulFloat  // R[A] = R[B].Float() * R[C].Float() (proven Float * Float -> Float)
 	OpDiv       // R[A] = R[B] / R[C]
 	OpMod       // R[A] = R[B] % R[C]
 	OpModIntImm // R[A] = R[B] % int64(int16(C))  (fast int64 path, falls back on non-int)
@@ -81,6 +88,13 @@ const (
 	OpCmpGteJumpFalse // if !(R[A] >= R[B]) -> PC = C
 	OpCmpEqJumpFalse  // if !(R[A] == R[B]) -> PC = C
 	OpCmpNeqJumpFalse // if !(R[A] != R[B]) -> PC = C
+	// Type-specialized tag-free Int compare-and-jump-if-false (proven Int cmp Int)
+	OpCmpLtIntJumpFalse  // if !(R[A].Int() < R[B].Int())  -> PC = C
+	OpCmpLteIntJumpFalse // if !(R[A].Int() <= R[B].Int()) -> PC = C
+	OpCmpGtIntJumpFalse  // if !(R[A].Int() > R[B].Int())  -> PC = C
+	OpCmpGteIntJumpFalse // if !(R[A].Int() >= R[B].Int()) -> PC = C
+	OpCmpEqIntJumpFalse  // if !(R[A].Int() == R[B].Int()) -> PC = C
+	OpCmpNeqIntJumpFalse // if !(R[A].Int() != R[B].Int()) -> PC = C
 	// Fused compare-with-int16-immediate-and-jump-if-false:
 	// if !(R[A] <op(Aux)> int64(int16(B))) -> PC = C
 	OpCmpIntImmJumpFalse
@@ -293,6 +307,9 @@ type Program struct {
 	// Cached dispatch tables built once at compile time when legacy bridge calls exist.
 	legacyV1Funcs map[string]runtime.FuncCall
 	legacyV2Funcs map[string]*runtimev2.Fn
+
+	// Recorded SSA optimization pass summaries (for DisassembleSSA inspection).
+	ssaPasses []string
 }
 
 // AllKeys returns the sorted deduplicated union of InputKeys and OutputKeys.
