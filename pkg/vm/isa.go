@@ -262,6 +262,20 @@ type CallSite struct {
 //     declaration order (in isolated default scope without clobbering R[0..argc-1]) and
 //     jumps directly to StartPC. MaxRegs covers both the body and all trampolines.
 //   - ParamNames lists declared parameter names in declaration order (len == NumParams for user fns).
+type localRange struct {
+	slot    uint16
+	depth   uint16
+	startPC uint32
+	endPC   uint32
+}
+
+type localLookupEntry struct {
+	single localRange
+	multi  []localRange
+}
+
+const localIndexMinLen = 8
+
 type FunctionProto struct {
 	Name              string
 	StartPC           uint32
@@ -275,6 +289,36 @@ type FunctionProto struct {
 	Locals            []LocalVarDesc
 	Scopes            []ScopeRange
 	trampolineMaxRegs uint16
+	localIndex        map[string]localLookupEntry
+}
+
+func (fp *FunctionProto) buildLocalIndex() {
+	if len(fp.Locals) <= localIndexMinLen {
+		fp.localIndex = nil
+		return
+	}
+	idx := make(map[string]localLookupEntry, len(fp.Locals))
+	for i := range fp.Locals {
+		desc := &fp.Locals[i]
+		r := localRange{
+			slot:    desc.Slot,
+			depth:   desc.Depth,
+			startPC: desc.StartPC,
+			endPC:   desc.EndPC,
+		}
+		entry, exists := idx[desc.Name]
+		if !exists {
+			idx[desc.Name] = localLookupEntry{single: r}
+			continue
+		}
+		if entry.multi == nil {
+			entry.multi = []localRange{entry.single, r}
+		} else {
+			entry.multi = append(entry.multi, r)
+		}
+		idx[desc.Name] = entry
+	}
+	fp.localIndex = idx
 }
 
 // ConstSet is an immutable compile-time hash set for O(1) constant `in` / `not in`

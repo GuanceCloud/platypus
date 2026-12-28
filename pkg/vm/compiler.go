@@ -365,6 +365,9 @@ func compileASTInternal(name string, stmts ast.Stmts, opts CompileOptions, ssaOu
 	if c.hasRawBuiltins && c.reg != nil {
 		c.prog.initLegacyDispatch(c.reg)
 	}
+	for i := range c.prog.Functions {
+		c.prog.Functions[i].buildLocalIndex()
+	}
 
 	return c.prog, nil
 }

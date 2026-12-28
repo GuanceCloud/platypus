@@ -429,6 +429,28 @@ func (v *VM) normalizeKeyName(name string) string {
 }
 
 func findActiveLocalSlot(proto *FunctionProto, curPC uint32, name string) (uint16, bool) {
+	if proto.localIndex != nil {
+		entry, ok := proto.localIndex[name]
+		if !ok {
+			return 0, false
+		}
+		if entry.multi == nil {
+			if entry.single.startPC <= curPC && curPC < entry.single.endPC {
+				return entry.single.slot, true
+			}
+			return 0, false
+		}
+		var bestSlot uint16
+		bestDepth := -1
+		for i := range entry.multi {
+			r := &entry.multi[i]
+			if r.startPC <= curPC && curPC < r.endPC && int(r.depth) >= bestDepth {
+				bestDepth = int(r.depth)
+				bestSlot = r.slot
+			}
+		}
+		return bestSlot, bestDepth >= 0
+	}
 	var bestSlot uint16
 	bestDepth := -1
 	for i := range proto.Locals {
