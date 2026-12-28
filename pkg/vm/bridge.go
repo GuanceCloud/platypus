@@ -96,7 +96,12 @@ func NewLegacyV1FunctionSpec(name string, checkFn runtime.FuncCheck, callFn runt
 		task.ResetForBridge(v.progName(), v.bridgeV1Input(), funcs, v.effectiveSignal(), v.private)
 		task.SetHost(v)
 
-		var syncState bridgeSyncState
+		syncState := bridgeSyncState{
+			getTaskVar: func(k string) (*runtime.Varb, bool) {
+				vb, err := task.GetKey(k)
+				return vb, err == nil && vb != nil
+			},
+		}
 		if err := syncState.pushVMLocals(v, func(k string, val any, dt ast.DType) {
 			_ = task.SetVarb(k, val, dt)
 		}); err != nil {
@@ -178,7 +183,12 @@ func NewLegacyV2FunctionSpec(name string, checkFn runtimev2.FnCall, callFn runti
 		task.ResetForBridge(v.progName(), funcs, v.effectiveSignalV2(), v.privateV2)
 		task.SetHost(v)
 
-		var syncState bridgeSyncState
+		syncState := bridgeSyncState{
+			getTaskVar: func(k string) (*runtime.Varb, bool) {
+				vb, err := task.GetKey(k)
+				return vb, err == nil && vb != nil
+			},
+		}
 		if err := syncState.pushVMLocals(v, func(k string, val any, dt ast.DType) {
 			task.SetVarb(k, runtimev2.V{V: val, T: dt})
 		}); err != nil {
@@ -250,18 +260,89 @@ type sliceIdentity struct {
 	length int
 }
 
+type pendingListSync struct {
+	host      []any
+	converted []any
+}
+
+type pendingMapSync struct {
+	host      map[string]any
+	converted map[string]any
+}
+
 type bridgeSyncState struct {
-	orig         map[string]syncedLocal
-	setTaskVar   func(name string, val any, dt ast.DType)
-	seenToAny    map[objKey]any
-	trackedMaps  map[uint32]map[string]any
-	trackedLists map[uint32][]any
-	mapPtrToRef  map[uintptr]uint32
-	listPtrToRef map[sliceIdentity]uint32
+	orig             map[string]syncedLocal
+	setTaskVar       func(name string, val any, dt ast.DType)
+	getTaskVar       func(name string) (*runtime.Varb, bool)
+	seenToAny        map[objKey]any
+	trackedMaps      map[uint32]map[string]any
+	trackedLists     map[uint32][]any
+	mapPtrToRef      map[uintptr]uint32
+	listPtrToRef     map[sliceIdentity]uint32
+	stagingHostSync  bool
+	pendingListSyncs []pendingListSync
+	pendingMapSyncs  []pendingMapSync
+}
+
+// sliceTrackPtr returns the backing pointer of s when s has a unique heap
+// backing array (cap > 0), excluding nil and zero-cap empty slices that share
+// Go's runtime.zerobase.
+func sliceTrackPtr(s []any) (uintptr, bool) {
+	if cap(s) == 0 {
+		return 0, false
+	}
+	ptr := reflect.ValueOf(s).Pointer()
+	if ptr == 0 {
+		return 0, false
+	}
+	return ptr, true
+}
+
+func sameSliceHeader(a, b []any) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		pa, okA := sliceTrackPtr(a)
+		pb, okB := sliceTrackPtr(b)
+		return okA && okB && pa == pb
+	}
+	return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
+}
+
+func makeTrackableListMirror(length int) []any {
+	if length == 0 {
+		return make([]any, 0, 1)
+	}
+	return make([]any, length)
+}
+
+func (s *bridgeSyncState) commitPendingHostSyncs() {
+	for _, p := range s.pendingListSyncs {
+		copy(p.host, p.converted)
+	}
+	for _, p := range s.pendingMapSyncs {
+		for k := range p.host {
+			if _, exists := p.converted[k]; !exists {
+				delete(p.host, k)
+			}
+		}
+		for k, goElem := range p.converted {
+			p.host[k] = goElem
+		}
+	}
+	s.discardPendingHostSyncs()
+}
+
+func (s *bridgeSyncState) discardPendingHostSyncs() {
+	s.pendingListSyncs = nil
+	s.pendingMapSyncs = nil
+	s.stagingHostSync = false
 }
 
 func (s *bridgeSyncState) pushVMLocals(v *VM, setVar func(name string, val any, dt ast.DType)) error {
 	s.setTaskVar = setVar
+	s.stagingHostSync = true
 	var pushErr error
 	v.rangeActiveLocals(func(name string, val Value) {
 		if pushErr != nil {
@@ -270,7 +351,7 @@ func (s *bridgeSyncState) pushVMLocals(v *VM, setVar func(name string, val any, 
 		if s.orig == nil {
 			s.orig = make(map[string]syncedLocal)
 		}
-		goVal, dt, err := s.toAnyTracked(&v.Objects, val, 0)
+		goVal, dt, err := s.toAnyTrackedRec(&v.Objects, val, 0)
 		if err != nil {
 			pushErr = err
 			return
@@ -289,8 +370,8 @@ func (s *bridgeSyncState) pushVMLocals(v *VM, setVar func(name string, val any, 
 		case ast.List:
 			if l, ok := goVal.([]any); ok && val.Flags&ValueFlagConstList == 0 {
 				entry.sliceLen = len(l)
-				if len(l) > 0 {
-					entry.ptr = reflect.ValueOf(l).Pointer()
+				if ptr, ok := sliceTrackPtr(l); ok {
+					entry.ptr = ptr
 				}
 				entry.ref = val.Ref
 				entry.tracked = true
@@ -299,7 +380,12 @@ func (s *bridgeSyncState) pushVMLocals(v *VM, setVar func(name string, val any, 
 		s.orig[name] = entry
 		setVar(name, goVal, dt)
 	})
-	return pushErr
+	if pushErr != nil {
+		s.discardPendingHostSyncs()
+		return pushErr
+	}
+	s.commitPendingHostSyncs()
+	return nil
 }
 
 func (v *VM) progName() string {
@@ -336,11 +422,11 @@ func (s *bridgeSyncState) trackList(key objKey, ref uint32, track bool, out []an
 		s.trackedLists = make(map[uint32][]any, 4)
 	}
 	s.trackedLists[ref] = out
-	if len(out) > 0 {
+	if ptr, ok := sliceTrackPtr(out); ok {
 		if s.listPtrToRef == nil {
 			s.listPtrToRef = make(map[sliceIdentity]uint32, 4)
 		}
-		s.listPtrToRef[sliceIdentity{ptr: reflect.ValueOf(out).Pointer(), length: len(out)}] = ref
+		s.listPtrToRef[sliceIdentity{ptr: ptr, length: len(out)}] = ref
 	}
 }
 
@@ -364,9 +450,9 @@ func (s *bridgeSyncState) trackMap(key objKey, ref uint32, out map[string]any) {
 func (s *bridgeSyncState) untrackList(key objKey, ref uint32, out []any) {
 	delete(s.seenToAny, key)
 	delete(s.trackedLists, ref)
-	if len(out) > 0 && s.listPtrToRef != nil {
-		id := sliceIdentity{ptr: reflect.ValueOf(out).Pointer(), length: len(out)}
-		if cur, ok := s.listPtrToRef[id]; ok && cur == ref {
+	if ptr, ok := sliceTrackPtr(out); ok && s.listPtrToRef != nil {
+		id := sliceIdentity{ptr: ptr, length: len(out)}
+		if cur, exists := s.listPtrToRef[id]; exists && cur == ref {
 			delete(s.listPtrToRef, id)
 		}
 	}
@@ -383,6 +469,20 @@ func (s *bridgeSyncState) untrackMap(key objKey, ref uint32, out map[string]any)
 }
 
 func (s *bridgeSyncState) toAnyTracked(store *ObjectStore, v Value, depth int) (any, ast.DType, error) {
+	if depth == 0 && !s.stagingHostSync {
+		s.stagingHostSync = true
+		val, dt, err := s.toAnyTrackedRec(store, v, 0)
+		if err != nil {
+			s.discardPendingHostSyncs()
+			return nil, ast.Invalid, err
+		}
+		s.commitPendingHostSyncs()
+		return val, dt, nil
+	}
+	return s.toAnyTrackedRec(store, v, depth)
+}
+
+func (s *bridgeSyncState) toAnyTrackedRec(store *ObjectStore, v Value, depth int) (any, ast.DType, error) {
 	if v.Kind != KindList && v.Kind != KindMap {
 		return store.ToAnyChecked(v)
 	}
@@ -399,29 +499,39 @@ func (s *bridgeSyncState) toAnyTracked(store *ObjectStore, v Value, depth int) (
 		mutable := v.Flags&ValueFlagConstList == 0
 		if mutable {
 			if hostList, isHost := store.isListLazyHost(v.Ref); isHost {
+				if len(hostList) == 0 && cap(hostList) == 0 {
+					out := makeTrackableListMirror(0)
+					s.trackList(key, v.Ref, true, out)
+					return out, ast.List, nil
+				}
 				s.trackList(key, v.Ref, true, hostList)
 				return hostList, ast.List, nil
 			}
 			// Preserve shared Go backing arrays for materialized host-synced slices
-			// (e.g. overlapping host subslices after GetList) without corrupting host on error.
+			// (e.g. overlapping host subslices after GetList) while staging writes
+			// so a sibling failure never leaves hostList partially mutated.
 			if hostList, vmList, isHostSync := store.listHostSyncSlice(v.Ref); isHostSync && len(vmList) == len(hostList) {
+				if len(hostList) == 0 && cap(hostList) == 0 {
+					out := makeTrackableListMirror(0)
+					s.trackList(key, v.Ref, true, out)
+					return out, ast.List, nil
+				}
 				s.trackList(key, v.Ref, true, hostList)
-				var stackBuf [16]any
-				var converted []any
-				if len(vmList) <= len(stackBuf) {
-					converted = stackBuf[:len(vmList)]
-				} else {
-					converted = make([]any, len(vmList))
-				}
-				for i := range vmList {
-					goElem, _, err := s.toAnyTracked(store, vmList[i], depth+1)
-					if err != nil {
-						s.untrackList(key, v.Ref, hostList)
-						return nil, ast.Invalid, err
+				if len(vmList) > 0 {
+					converted := make([]any, len(vmList))
+					for i := range vmList {
+						goElem, _, err := s.toAnyTrackedRec(store, vmList[i], depth+1)
+						if err != nil {
+							s.untrackList(key, v.Ref, hostList)
+							return nil, ast.Invalid, err
+						}
+						converted[i] = goElem
 					}
-					converted[i] = goElem
+					s.pendingListSyncs = append(s.pendingListSyncs, pendingListSync{
+						host:      hostList,
+						converted: converted,
+					})
 				}
-				copy(hostList, converted)
 				return hostList, ast.List, nil
 			}
 		}
@@ -429,10 +539,15 @@ func (s *bridgeSyncState) toAnyTracked(store *ObjectStore, v Value, depth int) (
 		if !ok {
 			return nil, ast.Invalid, ErrInvalidContainerRef
 		}
-		out := make([]any, len(list))
+		var out []any
+		if mutable {
+			out = makeTrackableListMirror(len(list))
+		} else {
+			out = make([]any, len(list))
+		}
 		s.trackList(key, v.Ref, mutable, out)
 		for i := range list {
-			goElem, _, err := s.toAnyTracked(store, list[i], depth+1)
+			goElem, _, err := s.toAnyTrackedRec(store, list[i], depth+1)
 			if err != nil {
 				s.untrackList(key, v.Ref, out)
 				return nil, ast.Invalid, err
@@ -451,7 +566,7 @@ func (s *bridgeSyncState) toAnyTracked(store *ObjectStore, v Value, depth int) (
 		converted := make(map[string]any, n)
 		var rangeErr error
 		store.MapRange(v.Ref, func(k string, elem Value) bool {
-			goElem, _, err := s.toAnyTracked(store, elem, depth+1)
+			goElem, _, err := s.toAnyTrackedRec(store, elem, depth+1)
 			if err != nil {
 				rangeErr = err
 				return false
@@ -463,14 +578,10 @@ func (s *bridgeSyncState) toAnyTracked(store *ObjectStore, v Value, depth int) (
 			s.untrackMap(key, v.Ref, hostMap)
 			return nil, ast.Invalid, rangeErr
 		}
-		for k := range hostMap {
-			if _, exists := converted[k]; !exists {
-				delete(hostMap, k)
-			}
-		}
-		for k, goElem := range converted {
-			hostMap[k] = goElem
-		}
+		s.pendingMapSyncs = append(s.pendingMapSyncs, pendingMapSync{
+			host:      hostMap,
+			converted: converted,
+		})
 		return hostMap, ast.Map, nil
 	}
 	n, ok := store.MapLen(v.Ref)
@@ -481,7 +592,7 @@ func (s *bridgeSyncState) toAnyTracked(store *ObjectStore, v Value, depth int) (
 	s.trackMap(key, v.Ref, out)
 	var rangeErr error
 	store.MapRange(v.Ref, func(k string, elem Value) bool {
-		goElem, _, err := s.toAnyTracked(store, elem, depth+1)
+		goElem, _, err := s.toAnyTrackedRec(store, elem, depth+1)
 		if err != nil {
 			rangeErr = err
 			return false
@@ -517,12 +628,10 @@ func (s *bridgeSyncState) fromAnyTracked(store *ObjectStore, val any, dt ast.DTy
 		if !ok {
 			return NilValue(), nil
 		}
-		if len(raw) > 0 {
-			if ptr := reflect.ValueOf(raw).Pointer(); ptr != 0 && s.listPtrToRef != nil {
-				id := sliceIdentity{ptr: ptr, length: len(raw)}
-				if ref, exists := s.listPtrToRef[id]; exists {
-					return ListRefValue(ref), nil
-				}
+		if ptr, ok := sliceTrackPtr(raw); ok && s.listPtrToRef != nil {
+			id := sliceIdentity{ptr: ptr, length: len(raw)}
+			if ref, exists := s.listPtrToRef[id]; exists {
+				return ListRefValue(ref), nil
 			}
 		}
 		return store.BoxHostList(raw), nil
@@ -535,18 +644,39 @@ func (s *bridgeSyncState) syncGoToVM(store *ObjectStore) error {
 	conv := func(val any, dt ast.DType) (Value, error) {
 		return s.fromAnyTracked(store, val, dt)
 	}
+	// Phase 1: Pull all Go container mutations into VM storage first without
+	// writing back to any slot.host, preventing stale unsynced children from
+	// clobbering nested materialized host containers in any nesting order.
 	for ref, goMap := range s.trackedMaps {
-		if err := store.syncMapFromBridge(ref, goMap, conv); err != nil {
+		if err := store.syncMapFromBridgeVM(ref, goMap, conv); err != nil {
 			return err
 		}
 	}
 	for ref, goSlice := range s.trackedLists {
-		if err := store.syncListFromBridge(ref, goSlice, conv); err != nil {
+		if err := store.syncListFromBridgeVM(ref, goSlice, conv); err != nil {
 			return err
 		}
 	}
-	if len(store.hostSyncListRefs) > 0 || len(store.hostSyncMapRefs) > 0 {
+	hasHostSync := len(store.hostSyncListRefs) > 0 || len(store.hostSyncMapRefs) > 0
+	if hasHostSync {
 		store.refreshHostSyncAfterBridge(s.trackedLists, s.trackedMaps)
+	}
+	// Phase 2: Reconcile any linked slot.host whose backing differs from the
+	// bridge mirror or that received an unlinked VM container child.
+	for ref, goMap := range s.trackedMaps {
+		if err := store.syncMapHostAfterBridge(ref, goMap); err != nil {
+			return err
+		}
+	}
+	for ref, goSlice := range s.trackedLists {
+		if err := store.syncListHostAfterBridge(ref, goSlice); err != nil {
+			return err
+		}
+	}
+	if hasHostSync {
+		if err := store.linkUntrackedHostSyncChildren(s.trackedLists, s.trackedMaps); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -555,6 +685,7 @@ func (s *bridgeSyncState) syncGoToVM(store *ObjectStore) error {
 // a nested user fn or Tier-1 builtin back into tracked Go container mirrors so
 // the enclosing legacy call (and its final pullTaskLocals) observes them.
 func (s *bridgeSyncState) syncVMToGo(store *ObjectStore) error {
+	s.stagingHostSync = true
 	// Sync lists first so resized lists replace their seenToAny / trackedLists /
 	// task-local bindings before parent lists and maps refresh element pointers.
 	if len(s.trackedLists) > 0 {
@@ -571,27 +702,32 @@ func (s *bridgeSyncState) syncVMToGo(store *ObjectStore) error {
 			goSlice := s.trackedLists[ref]
 			vmList, _, ok := store.listIterTarget(ListRefValue(ref))
 			if !ok {
+				s.discardPendingHostSyncs()
 				return ErrInvalidContainerRef
 			}
 			if len(vmList) != len(goSlice) {
 				resizedAny = true
 				key := objKey{kind: KindList, ref: ref}
-				newGoSlice := make([]any, len(vmList))
+				newGoSlice := makeTrackableListMirror(len(vmList))
 				s.untrackList(key, ref, goSlice)
 				s.trackList(key, ref, true, newGoSlice)
 				for i := range vmList {
-					goElem, _, err := s.toAnyTracked(store, vmList[i], 0)
+					goElem, _, err := s.toAnyTrackedRec(store, vmList[i], 0)
 					if err != nil {
+						s.discardPendingHostSyncs()
 						return err
 					}
 					newGoSlice[i] = goElem
 				}
-				var newPtr uintptr
-				if len(newGoSlice) > 0 {
-					newPtr = reflect.ValueOf(newGoSlice).Pointer()
-				}
+				newPtr, _ := sliceTrackPtr(newGoSlice)
 				for name, orig := range s.orig {
 					if orig.tracked && orig.dtype == ast.List && orig.ref == ref {
+						if s.getTaskVar != nil {
+							cur, exists := s.getTaskVar(name)
+							if !exists || !isUnchangedVarb(orig, cur) {
+								continue
+							}
+						}
 						orig.goVal = newGoSlice
 						orig.sliceLen = len(newGoSlice)
 						orig.ptr = newPtr
@@ -604,8 +740,9 @@ func (s *bridgeSyncState) syncVMToGo(store *ObjectStore) error {
 				continue
 			}
 			for i := range vmList {
-				goElem, _, err := s.toAnyTracked(store, vmList[i], 0)
+				goElem, _, err := s.toAnyTrackedRec(store, vmList[i], 0)
 				if err != nil {
+					s.discardPendingHostSyncs()
 					return err
 				}
 				goSlice[i] = goElem
@@ -620,11 +757,13 @@ func (s *bridgeSyncState) syncVMToGo(store *ObjectStore) error {
 				goSlice := s.trackedLists[ref]
 				vmList, _, ok := store.listIterTarget(ListRefValue(ref))
 				if !ok {
+					s.discardPendingHostSyncs()
 					return ErrInvalidContainerRef
 				}
 				for i := 0; i < len(vmList) && i < len(goSlice); i++ {
-					goElem, _, err := s.toAnyTracked(store, vmList[i], 0)
+					goElem, _, err := s.toAnyTrackedRec(store, vmList[i], 0)
 					if err != nil {
+						s.discardPendingHostSyncs()
 						return err
 					}
 					goSlice[i] = goElem
@@ -650,7 +789,7 @@ func (s *bridgeSyncState) syncVMToGo(store *ObjectStore) error {
 			}
 			var rangeErr error
 			if !store.MapRange(ref, func(k string, elem Value) bool {
-				goElem, _, err := s.toAnyTracked(store, elem, 0)
+				goElem, _, err := s.toAnyTrackedRec(store, elem, 0)
 				if err != nil {
 					rangeErr = err
 					return false
@@ -658,13 +797,16 @@ func (s *bridgeSyncState) syncVMToGo(store *ObjectStore) error {
 				goMap[k] = goElem
 				return true
 			}) {
+				s.discardPendingHostSyncs()
 				return ErrInvalidContainerRef
 			}
 			if rangeErr != nil {
+				s.discardPendingHostSyncs()
 				return rangeErr
 			}
 		}
 	}
+	s.commitPendingHostSyncs()
 	return nil
 }
 
@@ -727,7 +869,11 @@ func isUnchangedVarb(orig syncedLocal, cur *runtime.Varb) bool {
 		if !ok || len(l) != orig.sliceLen {
 			return false
 		}
-		return len(l) == 0 || reflect.ValueOf(l).Pointer() == orig.ptr
+		if orig.ptr != 0 {
+			ptr, ok := sliceTrackPtr(l)
+			return ok && ptr == orig.ptr
+		}
+		return len(l) == 0 && cap(l) == 0
 	default:
 		return false
 	}
@@ -966,15 +1112,18 @@ func invokeTier1FromBridge(v *VM, spec *FunctionSpec, expr *ast.CallExpr, args [
 		ConstData: expr.PrivateData,
 	}
 	prevSite := v.activeBuiltinSite
+	prevDst := v.activeBuiltinDst
 	prevWroteMask := v.activeBuiltinWroteMask
 	prevWroteAll := v.activeBuiltinWroteAll
 	prevWroteHi := v.activeBuiltinWroteHi
 	v.activeBuiltinSite = &site
+	v.activeBuiltinDst = dst
 	v.activeBuiltinWroteMask = 0
 	v.activeBuiltinWroteAll = false
 	v.activeBuiltinWroteHi = nil
 	defer func() {
 		v.activeBuiltinSite = prevSite
+		v.activeBuiltinDst = prevDst
 		v.activeBuiltinWroteMask = prevWroteMask
 		v.activeBuiltinWroteAll = prevWroteAll
 		v.activeBuiltinWroteHi = prevWroteHi
@@ -986,6 +1135,9 @@ func invokeTier1FromBridge(v *VM, spec *FunctionSpec, expr *ast.CallExpr, args [
 
 	nRet, err := spec.Invoke(v, &site, args, dst)
 	wroteViaAPI := v.activeBuiltinWroteAll
+	finalDst := v.activeBuiltinDst
+	wroteMask := v.activeBuiltinWroteMask
+	wroteHi := v.activeBuiltinWroteHi
 	var rets []Value
 	if wroteViaAPI && len(v.multiBuf) > mark {
 		rets = make([]Value, len(v.multiBuf)-mark)
@@ -1000,11 +1152,12 @@ func invokeTier1FromBridge(v *VM, spec *FunctionSpec, expr *ast.CallExpr, args [
 		return nil, fmt.Errorf("builtin %q returned negative count %d", spec.FullName(), nRet)
 	}
 	if !wroteViaAPI && nRet > 0 {
-		if nRet > len(dst) {
-			return nil, fmt.Errorf("builtin %q returned %d values, exceeding bridge buffer capacity %d", spec.FullName(), nRet, len(dst))
+		if nRet > len(finalDst) {
+			return nil, fmt.Errorf("builtin %q returned %d values, exceeding bridge buffer capacity %d", spec.FullName(), nRet, len(finalDst))
 		}
+		mergeUnwrittenBuiltinDst(finalDst, dst, nRet, wroteMask, wroteHi)
 		rets = make([]Value, nRet)
-		copy(rets, dst[:nRet])
+		copy(rets, finalDst[:nRet])
 	}
 	if s != nil {
 		if err := s.syncVMToGo(&v.Objects); err != nil {

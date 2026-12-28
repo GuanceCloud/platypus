@@ -206,6 +206,7 @@ type VM struct {
 	batchOptsDirty    bool
 
 	activeBuiltinSite      *CallSite
+	activeBuiltinDst       []Value
 	activeBuiltinWroteMask uint64 // bit i marks direct slot i written via SetCallResult/WriteCallResults (i < 64)
 	activeBuiltinWroteAll  bool   // true when MultiBufRetCount wrote to v.multiBuf via SetCallResult/WriteCallResults
 	activeBuiltinWroteHi   map[int]struct{}
@@ -641,12 +642,55 @@ func (v *VM) markActiveBuiltinSlot(idx int) {
 	v.hasColdState = true
 }
 
+func mergeUnwrittenBuiltinDst(target, orig []Value, n int, wroteMask uint64, wroteHi map[int]struct{}) {
+	if len(target) == 0 || len(orig) == 0 || &target[0] == &orig[0] || n <= 0 {
+		return
+	}
+	limit := n
+	if len(orig) < limit {
+		limit = len(orig)
+	}
+	if len(target) < limit {
+		limit = len(target)
+	}
+	if wroteMask == 0 && wroteHi == nil {
+		copy(target[:limit], orig[:limit])
+		return
+	}
+	for i := 0; i < limit; i++ {
+		if i < 64 {
+			if wroteMask&(uint64(1)<<uint(i)) != 0 {
+				continue
+			}
+		} else if wroteHi != nil {
+			if _, ok := wroteHi[i]; ok {
+				continue
+			}
+		}
+		target[i] = orig[i]
+	}
+}
+
 // SetCallResult writes val into result slot idx for a RawBuiltinFunc call site.
 func (v *VM) SetCallResult(site *CallSite, idx int, val Value) bool {
 	if site == nil || idx < 0 || len(v.frames) == 0 {
 		return false
 	}
 	if site.RetCount == MultiBufRetCount {
+		if site == v.activeBuiltinSite && !v.activeBuiltinWroteAll {
+			if idx >= len(v.activeBuiltinDst) {
+				newCap := len(v.activeBuiltinDst) * 2
+				if newCap <= idx {
+					newCap = idx + 1
+				}
+				next := make([]Value, newCap)
+				copy(next, v.activeBuiltinDst)
+				v.activeBuiltinDst = next
+			}
+			v.activeBuiltinDst[idx] = val
+			v.markActiveBuiltinSlot(idx)
+			return true
+		}
 		v.multiBuf = append(v.multiBuf, val)
 		v.hasColdState = true
 		if site == v.activeBuiltinSite {
@@ -1049,6 +1093,7 @@ func (v *VM) Reset() {
 	v.inHostCall = false
 	v.hostCallPC = 0
 	v.activeBuiltinSite = nil
+	v.activeBuiltinDst = nil
 	v.activeBuiltinWroteMask = 0
 	v.activeBuiltinWroteAll = false
 	v.activeBuiltinWroteHi = nil
@@ -1406,6 +1451,7 @@ func (v *VM) runLoopRecover(minDepth int) (runErr error) {
 	prevHostCallPC := v.hostCallPC
 	prevScratchBusy := v.multiScratchBusy
 	prevBuiltinSite := v.activeBuiltinSite
+	prevBuiltinDst := v.activeBuiltinDst
 	prevBuiltinWroteMask := v.activeBuiltinWroteMask
 	prevBuiltinWroteAll := v.activeBuiltinWroteAll
 	prevBuiltinWroteHi := v.activeBuiltinWroteHi
@@ -1419,6 +1465,7 @@ func (v *VM) runLoopRecover(minDepth int) (runErr error) {
 		v.hostCallPC = prevHostCallPC
 		v.multiScratchBusy = prevScratchBusy
 		v.activeBuiltinSite = prevBuiltinSite
+		v.activeBuiltinDst = prevBuiltinDst
 		v.activeBuiltinWroteMask = prevBuiltinWroteMask
 		v.activeBuiltinWroteAll = prevBuiltinWroteAll
 		v.activeBuiltinWroteHi = prevBuiltinWroteHi
@@ -2571,12 +2618,16 @@ reloadFrame:
 			}
 			oldRegs := regs
 			prevSite := v.activeBuiltinSite
+			prevDst := v.activeBuiltinDst
 			prevWroteMask := v.activeBuiltinWroteMask
 			prevWroteAll := v.activeBuiltinWroteAll
 			prevWroteHi := v.activeBuiltinWroteHi
 			trackBuiltinAPI := isMultiBuf || len(dst) > 0
 			if trackBuiltinAPI {
 				v.activeBuiltinSite = site
+				if isMultiBuf {
+					v.activeBuiltinDst = dst
+				}
 				v.activeBuiltinWroteMask = 0
 				v.activeBuiltinWroteAll = false
 				v.activeBuiltinWroteHi = nil
@@ -2588,11 +2639,16 @@ reloadFrame:
 			var wroteMask uint64
 			var wroteAll bool
 			var wroteHi map[int]struct{}
+			finalDst := dst
 			if trackBuiltinAPI {
 				wroteMask = v.activeBuiltinWroteMask
 				wroteAll = v.activeBuiltinWroteAll
 				wroteHi = v.activeBuiltinWroteHi
+				if isMultiBuf {
+					finalDst = v.activeBuiltinDst
+				}
 				v.activeBuiltinSite = prevSite
+				v.activeBuiltinDst = prevDst
 				v.activeBuiltinWroteMask = prevWroteMask
 				v.activeBuiltinWroteAll = prevWroteAll
 				v.activeBuiltinWroteHi = prevWroteHi
@@ -2623,27 +2679,8 @@ reloadFrame:
 			// If a reentrant builtin (e.g., via v.CallRef) grew v.regs via ensureRegs,
 			// dst pointed into the old backing array; copy unwritten slots into the new v.regs.
 			if !isMultiBuf && len(dst) > 0 && nRet > 0 && len(regs) > 0 && len(oldRegs) > 0 && &regs[0] != &oldRegs[0] {
-				copyN := nRet
-				if copyN > len(dst) {
-					copyN = len(dst)
-				}
-				if wroteMask == 0 && wroteHi == nil {
-					if int(dstRegBase)+copyN <= len(regs) {
-						copy(regs[dstRegBase:dstRegBase+uint32(copyN)], dst[:copyN])
-					}
-				} else {
-					for i := 0; i < copyN && int(dstRegBase)+i < len(regs); i++ {
-						if i < 64 {
-							if wroteMask&(uint64(1)<<uint(i)) != 0 {
-								continue
-							}
-						} else if wroteHi != nil {
-							if _, ok := wroteHi[i]; ok {
-								continue
-							}
-						}
-						regs[dstRegBase+uint32(i)] = dst[i]
-					}
+				if int(dstRegBase) < len(regs) {
+					mergeUnwrittenBuiltinDst(regs[dstRegBase:], dst, nRet, wroteMask, wroteHi)
 				}
 			}
 			if isMultiBuf {
@@ -2654,10 +2691,11 @@ reloadFrame:
 				if !wroteAll {
 					if nRet > 0 {
 						copyN := nRet
-						if copyN > len(dst) {
-							copyN = len(dst)
+						if copyN > len(finalDst) {
+							copyN = len(finalDst)
 						}
-						v.multiBuf = append(v.multiBuf, dst[:copyN]...)
+						mergeUnwrittenBuiltinDst(finalDst, dst, copyN, wroteMask, wroteHi)
+						v.multiBuf = append(v.multiBuf, finalDst[:copyN]...)
 					} else {
 						v.multiBuf = append(v.multiBuf, NilValue())
 					}

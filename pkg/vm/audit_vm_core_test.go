@@ -1464,3 +1464,486 @@ c, d = answer_set(), 8
 		assert.Equal(t, int64(99), b.Int())
 	})
 }
+
+func TestAuditVerifierDeltaAuditFixes(t *testing.T) {
+	growSpec := &FunctionSpec{
+		Name:    "grow",
+		MinArgs: 1,
+		MaxArgs: 1,
+		Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+			sl, ok := v.Objects.GetList(args[0].Ref)
+			if !ok {
+				return 0, errors.New("not a list")
+			}
+			next := append(append([]Value(nil), sl...), IntValue(9))
+			v.Objects.SetList(args[0].Ref, next)
+			dst[0] = args[0]
+			return 1, nil
+		},
+	}
+	shrinkSpec := &FunctionSpec{
+		Name:    "shrink",
+		MinArgs: 1,
+		MaxArgs: 1,
+		Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+			v.Objects.SetList(args[0].Ref, []Value{})
+			dst[0] = args[0]
+			return 1, nil
+		},
+	}
+
+	t.Run("D1_growing_empty_list_preserves_vm_identity", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			profile EvalProfile
+			legSpec FunctionSpec
+		}{
+			{"v1", ProfilePipelineV1, makeLegCaptureV1Spec()},
+			{"v2", ProfileArbiterV2, makeLegCaptureV2Spec()},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				spec := tc.legSpec
+				reg := NewRegistryBuilder().
+					MustRegister(&spec).
+					MustRegister(growSpec).
+					MustRegister(shrinkSpec).
+					Build()
+
+				src := `
+x = []
+other_empty = []
+m = {"arr": x}
+y = leg_capture(grow(x))
+y[0] = 42
+
+s = [1]
+ms = {"arr": s}
+ys = leg_capture(grow(shrink(s)))
+
+nested = {"arr": []}
+yn = leg_capture(grow(nested["arr"]))
+`
+				prog, err := CompileSource("d1_empty_grow_"+tc.name+".p", src, CompileOptions{
+					Profile:  tc.profile,
+					Registry: reg,
+				})
+				require.NoError(t, err)
+
+				v := Acquire()
+				defer Release(v)
+				require.NoError(t, v.Execute(prog, ExecOptions{}))
+
+				getAny := func(name string) any {
+					val, ok := v.LocalValue(name)
+					require.True(t, ok, "missing local %s", name)
+					out, _, err := v.Objects.ToAnyChecked(val)
+					require.NoError(t, err)
+					return out
+				}
+
+				assert.Equal(t, []any{int64(42)}, getAny("x"))
+				assert.Equal(t, []any{int64(42)}, getAny("y"))
+				assert.Equal(t, []any{int64(42)}, getAny("m").(map[string]any)["arr"])
+				assert.Equal(t, []any{}, getAny("other_empty"), "unrelated empty list must not alias x")
+
+				assert.Equal(t, []any{int64(9)}, getAny("s"))
+				assert.Equal(t, []any{int64(9)}, getAny("ys"))
+				assert.Equal(t, []any{int64(9)}, getAny("ms").(map[string]any)["arr"])
+
+				assert.Equal(t, []any{int64(9)}, getAny("yn"))
+				assert.Equal(t, []any{int64(9)}, getAny("nested").(map[string]any)["arr"])
+			})
+		}
+	})
+
+	t.Run("D2_materialized_nested_host_containers_survive_sync_go_to_vm", func(t *testing.T) {
+		touchMapSpec := &FunctionSpec{
+			Name:    "touch_getmap",
+			MinArgs: 1,
+			MaxArgs: 1,
+			Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+				m, ok := v.Objects.GetMap(args[0].Ref)
+				if !ok {
+					return 0, errors.New("not a map")
+				}
+				dst[0].SetInt(int64(len(m)))
+				return 1, nil
+			},
+		}
+		touchListSpec := &FunctionSpec{
+			Name:    "touch_getlist",
+			MinArgs: 1,
+			MaxArgs: 1,
+			Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+				sl, ok := v.Objects.GetList(args[0].Ref)
+				if !ok {
+					return 0, errors.New("not a list")
+				}
+				dst[0].SetInt(int64(len(sl)))
+				return 1, nil
+			},
+		}
+		legMutMapListV1 := NewLegacyV1FunctionSpec("leg_mut_map_list", nil, func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
+			val, _, err := runtime.RunStmt(ctx, expr.Param[0])
+			if err != nil {
+				return err
+			}
+			m := val.(map[string]any)
+			m["a"].([]any)[0] = int64(99)
+			return nil
+		}, EffectPure)
+		legMutListMapV1 := NewLegacyV1FunctionSpec("leg_mut_list_map", nil, func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
+			val, _, err := runtime.RunStmt(ctx, expr.Param[0])
+			if err != nil {
+				return err
+			}
+			sl := val.([]any)
+			sl[0].(map[string]any)["k"] = int64(99)
+			return nil
+		}, EffectPure)
+		legAttachV1 := NewLegacyV1FunctionSpec("leg_attach", nil, func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
+			mVal, _, err := runtime.RunStmt(ctx, expr.Param[0])
+			if err != nil {
+				return err
+			}
+			lVal, _, err := runtime.RunStmt(ctx, expr.Param[1])
+			if err != nil {
+				return err
+			}
+			mVal.(map[string]any)["v"] = lVal
+			return nil
+		}, EffectPure)
+
+		reg := NewRegistryBuilder().
+			MustRegister(touchMapSpec).
+			MustRegister(touchListSpec).
+			MustRegister(&legMutMapListV1).
+			MustRegister(&legMutListMapV1).
+			MustRegister(&legAttachV1).
+			Build()
+
+		// 1. Materialized host map containing materialized host list (both tracked & untracked child).
+		for _, tc := range []struct {
+			name string
+			src  string
+		}{
+			{
+				name: "tracked_map_and_list",
+				src: `
+lm = m
+ll = lm["a"]
+n1 = touch_getmap(lm)
+n2 = touch_getlist(ll)
+leg_mut_map_list(lm)
+v_map = lm["a"][0]
+v_list = ll[0]
+`,
+			},
+			{
+				name: "tracked_map_untracked_list",
+				src: `
+lm = m
+n1 = touch_getmap(lm)
+n2 = touch_getlist(lm["a"])
+leg_mut_map_list(lm)
+v_map = lm["a"][0]
+v_list = lm["a"][0]
+`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				prog, err := CompileSource("d2_"+tc.name+".p", tc.src, CompileOptions{
+					Profile:  ProfilePipelineV1,
+					Registry: reg,
+				})
+				require.NoError(t, err)
+				for trial := 0; trial < 40; trial++ {
+					hm := map[string]any{"a": []any{int64(1)}}
+					v := Acquire()
+					err := v.Execute(prog, ExecOptions{
+						Input: &hostMapInput{data: map[string]any{"m": hm}},
+					})
+					require.NoError(t, err, "trial %d", trial)
+					vmMapVal, _ := v.LocalValue("v_map")
+					vmListVal, _ := v.LocalValue("v_list")
+					Release(v)
+					require.Equal(t, int64(99), hm["a"].([]any)[0], "trial %d: host list clobbered", trial)
+					require.Equal(t, int64(99), vmMapVal.Int(), "trial %d: vm map view stale", trial)
+					require.Equal(t, int64(99), vmListVal.Int(), "trial %d: vm list view stale", trial)
+				}
+			})
+		}
+
+		// 2. Reverse: materialized host list containing materialized host map.
+		t.Run("tracked_list_and_map", func(t *testing.T) {
+			prog, err := CompileSource("d2_list_map.p", `
+ll = l
+lm = ll[0]
+n1 = touch_getlist(ll)
+n2 = touch_getmap(lm)
+leg_mut_list_map(ll)
+v_list = ll[0]["k"]
+v_map = lm["k"]
+`, CompileOptions{Profile: ProfilePipelineV1, Registry: reg})
+			require.NoError(t, err)
+			for trial := 0; trial < 40; trial++ {
+				hl := []any{map[string]any{"k": int64(1)}}
+				v := Acquire()
+				err := v.Execute(prog, ExecOptions{
+					Input: &hostMapInput{data: map[string]any{"l": hl}},
+				})
+				require.NoError(t, err, "trial %d", trial)
+				vList, _ := v.LocalValue("v_list")
+				vMap, _ := v.LocalValue("v_map")
+				Release(v)
+				require.Equal(t, int64(99), hl[0].(map[string]any)["k"], "trial %d: host map clobbered", trial)
+				require.Equal(t, int64(99), vList.Int(), "trial %d", trial)
+				require.Equal(t, int64(99), vMap.Int(), "trial %d", trial)
+			}
+		})
+
+		// 3. Unlinked VM list inserted into materialized host map inside legacy remains write-through linked.
+		t.Run("unlinked_vm_child_gets_host_linked_after_bridge", func(t *testing.T) {
+			prog, err := CompileSource("d2_link_child.p", `
+lm = m
+vl = [10]
+n1 = touch_getmap(lm)
+leg_attach(lm, vl)
+vl[0] = 555
+res = lm["v"][0]
+`, CompileOptions{Profile: ProfilePipelineV1, Registry: reg})
+			require.NoError(t, err)
+			hm := map[string]any{"a": int64(1)}
+			v := Acquire()
+			defer Release(v)
+			require.NoError(t, v.Execute(prog, ExecOptions{
+				Input: &hostMapInput{data: map[string]any{"m": hm}},
+			}))
+			res, _ := v.LocalValue("res")
+			assert.Equal(t, int64(555), res.Int())
+			assert.Equal(t, int64(555), hm["v"].([]any)[0])
+		})
+	})
+
+	t.Run("D3_multibuf_mixed_dst_and_set_call_result", func(t *testing.T) {
+		legSumAllV2 := NewLegacyV2FunctionSpec("leg_sum_rets", nil, func(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
+			if err := runtimev2.RunExpr(ctx, expr.Param[0]); err != nil {
+				return err
+			}
+			var total int64
+			for _, rv := range ctx.Regs.Val {
+				if n, ok := rv.V.(int64); ok {
+					total += n
+				}
+			}
+			cnt := int64(len(ctx.Regs.Val))
+			ctx.Regs.Reset()
+			ctx.Regs.ReturnAppend(runtimev2.V{V: cnt, T: ast.Int}, runtimev2.V{V: total, T: ast.Int})
+			return nil
+		}, EffectPure)
+
+		reg := NewRegistryBuilder().
+			MustRegister(&legSumAllV2).
+			MustRegister(&FunctionSpec{
+				Name:    "mixed",
+				MinArgs: 0,
+				MaxArgs: 0,
+				Invoke: func(v *VM, site *CallSite, _ []Value, dst []Value) (int, error) {
+					dst[0] = IntValue(42)
+					v.SetCallResult(site, 1, IntValue(99))
+					return 2, nil
+				},
+			}).
+			MustRegister(&FunctionSpec{
+				Name:    "mixed_rev",
+				MinArgs: 0,
+				MaxArgs: 0,
+				Invoke: func(v *VM, site *CallSite, _ []Value, dst []Value) (int, error) {
+					v.SetCallResult(site, 1, IntValue(99))
+					dst[0] = IntValue(42)
+					return 2, nil
+				},
+			}).
+			MustRegister(&FunctionSpec{
+				Name:    "mixed_grow",
+				MinArgs: 0,
+				MaxArgs: 0,
+				Invoke: func(v *VM, site *CallSite, _ []Value, dst []Value) (int, error) {
+					v.SetCallResult(site, 16, IntValue(17))
+					for i := 0; i < 16; i++ {
+						dst[i] = IntValue(int64(i + 1))
+					}
+					return 17, nil
+				},
+			}).
+			Build()
+
+		prog, err := CompileSource("d3_mixed_multibuf.p", `
+a, b, c = mixed(), 7
+d, e, f = mixed_rev(), 8
+bc, bs = leg_sum_rets(mixed())
+gc, gs = leg_sum_rets(mixed_grow())
+`, CompileOptions{Profile: ProfileArbiterV2, Registry: reg})
+		require.NoError(t, err)
+
+		v := Acquire()
+		defer Release(v)
+		require.NoError(t, v.Execute(prog, ExecOptions{}))
+
+		for name, want := range map[string]int64{
+			"a":  42,
+			"b":  99,
+			"c":  7,
+			"d":  42,
+			"e":  99,
+			"f":  8,
+			"bc": 2,
+			"bs": 141,
+			"gc": 17,
+			"gs": 153,
+		} {
+			got, ok := v.LocalValue(name)
+			require.True(t, ok, "missing local %s", name)
+			assert.Equal(t, want, got.Int(), "local %s mismatch", name)
+		}
+	})
+
+	t.Run("D4_list_resize_does_not_overwrite_reassigned_task_var", func(t *testing.T) {
+		legReassignV1 := NewLegacyV1FunctionSpec("leg_reassign", nil, func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
+			_ = ctx.SetVarb("x", []any{int64(77)}, ast.List)
+			val, dt, err := runtime.RunStmt(ctx, expr.Param[0])
+			if err != nil {
+				return err
+			}
+			ctx.Regs.ReturnAppend(val, dt)
+			return nil
+		}, EffectPure)
+		legReassignV2 := NewLegacyV2FunctionSpec("leg_reassign", nil, func(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
+			ctx.SetVarb("x", runtimev2.V{V: []any{int64(77)}, T: ast.List})
+			if err := runtimev2.RunExpr(ctx, expr.Param[0]); err != nil {
+				return err
+			}
+			rv, errReg := ctx.Regs.GetRet()
+			if errReg != nil {
+				return runtimev2.NewRunError(ctx, errReg.Error(), expr.NamePos)
+			}
+			ctx.Regs.ReturnAppend(rv)
+			return nil
+		}, EffectPure)
+
+		for _, tc := range []struct {
+			name    string
+			profile EvalProfile
+			legSpec FunctionSpec
+		}{
+			{"v1", ProfilePipelineV1, legReassignV1},
+			{"v2", ProfileArbiterV2, legReassignV2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				spec := tc.legSpec
+				reg := NewRegistryBuilder().MustRegister(&spec).MustRegister(growSpec).Build()
+				prog, err := CompileSource("d4_reassign_"+tc.name+".p", `
+x = [1]
+alias = x
+y = leg_reassign(grow(alias))
+`, CompileOptions{Profile: tc.profile, Registry: reg})
+				require.NoError(t, err)
+
+				v := Acquire()
+				defer Release(v)
+				require.NoError(t, v.Execute(prog, ExecOptions{}))
+
+				getAny := func(name string) any {
+					val, ok := v.LocalValue(name)
+					require.True(t, ok)
+					out, _, err := v.Objects.ToAnyChecked(val)
+					require.NoError(t, err)
+					return out
+				}
+				assert.Equal(t, []any{int64(77)}, getAny("x"), "reassigned x must not be clobbered by alias resize")
+				assert.Equal(t, []any{int64(1), int64(9)}, getAny("alias"))
+				assert.Equal(t, []any{int64(1), int64(9)}, getAny("y"))
+			})
+		}
+	})
+
+	t.Run("D5_refresh_host_sync_reuses_empty_list_slots", func(t *testing.T) {
+		var store ObjectStore
+		hm := map[string]any{
+			"a": []any{},
+			"b": ([]any)(nil),
+			"c": (map[string]any)(nil),
+		}
+		mVal := store.BoxHostMap(hm)
+		_, ok := store.GetMap(mVal.Ref)
+		require.True(t, ok)
+
+		hl := []any{[]any{}}
+		lVal := store.BoxHostList(hl)
+		_, ok = store.GetList(lVal.Ref)
+		require.True(t, ok)
+
+		// Also attach a flat host-synced map containing an empty list.
+		flatRef := store.AllocSmallMap(1)
+		require.True(t, store.MapSet(flatRef, "e", store.BoxHostList([]any{})))
+		_, err := store.toAnyForHostWrite(MapRefValue(flatRef), 0, nil)
+		require.NoError(t, err)
+
+		listsBefore := len(store.Lists)
+		mapsBefore := len(store.Maps)
+		for i := 0; i < 1000; i++ {
+			store.refreshHostSyncAfterBridge(nil, nil)
+		}
+		assert.Equal(t, listsBefore, len(store.Lists), "repeated refreshHostSyncAfterBridge must not leak empty-list slots")
+		assert.Equal(t, mapsBefore, len(store.Maps), "repeated refreshHostSyncAfterBridge must not leak nil-map slots")
+	})
+
+	t.Run("D6_failed_to_any_tracked_leaves_nested_host_containers_unmodified", func(t *testing.T) {
+		var store ObjectStore
+
+		// Materialize host-synced list & map and diverge their VM slots from host.
+		hl := []any{int64(1)}
+		hlVal := store.BoxHostList(hl)
+		vmL, ok := store.GetList(hlVal.Ref)
+		require.True(t, ok)
+		vmL[0] = IntValue(999)
+
+		hm := map[string]any{"k": int64(2), "keep": int64(3)}
+		hmVal := store.BoxHostMap(hm)
+		vmM, ok := store.GetMap(hmVal.Ref)
+		require.True(t, ok)
+		vmM["k"] = IntValue(888)
+		delete(vmM, "keep")
+		vmM["added"] = IntValue(777)
+
+		// Build a 513-deep VM list to force ErrContainerDepthExceeded on sibling.
+		vm513 := IntValue(42)
+		for i := 0; i < maxContainerDepth+1; i++ {
+			vm513 = ListRefValue(store.PutList([]Value{vm513}))
+		}
+
+		// Case 1: Sibling fails with ErrInvalidContainerRef.
+		parentBadRef := ListRefValue(store.PutList([]Value{hlVal, hmVal, ListRefValue(9999)}))
+		var ss1 bridgeSyncState
+		_, _, err := ss1.toAnyTracked(&store, parentBadRef, 0)
+		require.ErrorIs(t, err, ErrInvalidContainerRef)
+		assert.Equal(t, []any{int64(1)}, hl, "host list must remain untouched on sibling invalid-ref error")
+		assert.Equal(t, map[string]any{"k": int64(2), "keep": int64(3)}, hm, "host map must remain untouched on sibling invalid-ref error")
+
+		// Case 2: Sibling fails with ErrContainerDepthExceeded.
+		parentDeep := ListRefValue(store.PutList([]Value{hlVal, hmVal, vm513}))
+		var ss2 bridgeSyncState
+		_, _, err = ss2.toAnyTracked(&store, parentDeep, 0)
+		require.ErrorIs(t, err, ErrContainerDepthExceeded)
+		assert.Equal(t, []any{int64(1)}, hl, "host list must remain untouched on sibling depth error")
+		assert.Equal(t, map[string]any{"k": int64(2), "keep": int64(3)}, hm, "host map must remain untouched on sibling depth error")
+
+		// Case 3: Success commits the staged host-sync writes cleanly.
+		parentOK := ListRefValue(store.PutList([]Value{hlVal, hmVal}))
+		var ss3 bridgeSyncState
+		_, _, err = ss3.toAnyTracked(&store, parentOK, 0)
+		require.NoError(t, err)
+		assert.Equal(t, []any{int64(999)}, hl)
+		assert.Equal(t, map[string]any{"k": int64(888), "added": int64(777)}, hm)
+	})
+}
