@@ -21,6 +21,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func startAuditDAPSession(t *testing.T) (*dapTestClient, <-chan error, *io.PipeReader) {
+	t.Helper()
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(func() {
+		cancel()
+		_ = c2sW.Close()
+		_ = s2cR.Close()
+	})
+	srv := NewServer(c2sR, s2cW, ServerConfig{
+		DefaultProfile: vm.ProfileArbiterV2,
+		LanguageABI:    parser.LanguageABIWave1,
+	})
+	srvDone := make(chan error, 1)
+	go func() {
+		defer func() { _ = s2cW.Close() }()
+		srvDone <- srv.Serve(ctx)
+	}()
+	client := newDAPTestClient(t, s2cR, c2sW)
+	initSeq := client.sendRequest("initialize", nil)
+	require.Equal(t, true, client.waitResponse(initSeq)["success"])
+	client.waitEvent("initialized")
+	return client, srvDone, s2cR
+}
+
 func TestAuditDAPSliceVariablesAndStackTraceOverflowSafe(t *testing.T) {
 	// Direct unit test on sliceVariables with math.MaxInt count.
 	vars := []Variable{{Name: "a", Value: "1"}, {Name: "b", Value: "2"}}
@@ -32,30 +58,7 @@ func TestAuditDAPSliceVariablesAndStackTraceOverflowSafe(t *testing.T) {
 	assert.Empty(t, gotEmpty)
 
 	// End-to-end DAP stackTrace with startFrame=1, levels=math.MaxInt must not panic.
-	c2sR, c2sW := io.Pipe()
-	s2cR, s2cW := io.Pipe()
-	defer func() {
-		_ = c2sW.Close()
-		_ = s2cR.Close()
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	srv := NewServer(c2sR, s2cW, ServerConfig{
-		DefaultProfile: vm.ProfileArbiterV2,
-		LanguageABI:    parser.LanguageABIWave1,
-	})
-	srvDone := make(chan error, 1)
-	go func() {
-		defer func() { _ = s2cW.Close() }()
-		srvDone <- srv.Serve(ctx)
-	}()
-
-	client := newDAPTestClient(t, s2cR, c2sW)
-	initSeq := client.sendRequest("initialize", nil)
-	require.Equal(t, true, client.waitResponse(initSeq)["success"])
-	client.waitEvent("initialized")
+	client, srvDone, _ := startAuditDAPSession(t)
 
 	launchSeq := client.sendRequest("launch", LaunchArguments{
 		Program:     "overflow.p",
@@ -85,36 +88,13 @@ func TestAuditDAPSliceVariablesAndStackTraceOverflowSafe(t *testing.T) {
 }
 
 func TestAuditDAPPipelinedNextNoDeadlock(t *testing.T) {
-	c2sR, c2sW := io.Pipe()
-	s2cR, s2cW := io.Pipe()
-	defer func() {
-		_ = c2sW.Close()
-		_ = s2cR.Close()
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	srv := NewServer(c2sR, s2cW, ServerConfig{
-		DefaultProfile: vm.ProfileArbiterV2,
-		LanguageABI:    parser.LanguageABIWave1,
-	})
-	srvDone := make(chan error, 1)
-	go func() {
-		defer func() { _ = s2cW.Close() }()
-		srvDone <- srv.Serve(ctx)
-	}()
+	client, srvDone, s2cR := startAuditDAPSession(t)
 
 	var src strings.Builder
 	src.WriteString("x = 0\n")
 	for i := 0; i < 20; i++ {
 		src.WriteString("x = x + 1\n")
 	}
-
-	client := newDAPTestClient(t, s2cR, c2sW)
-	initSeq := client.sendRequest("initialize", nil)
-	require.Equal(t, true, client.waitResponse(initSeq)["success"])
-	client.waitEvent("initialized")
 
 	launchSeq := client.sendRequest("launch", LaunchArguments{
 		Program:     "pipe.p",
@@ -233,31 +213,7 @@ func TestAuditDAPReadMessageTruncatedBodyAndDuplicateContentLength(t *testing.T)
 }
 
 func TestAuditDAPPreLaunchBreakpointsTruthfulAndChangedEvents(t *testing.T) {
-	c2sR, c2sW := io.Pipe()
-	s2cR, s2cW := io.Pipe()
-	defer func() {
-		_ = c2sW.Close()
-		_ = s2cR.Close()
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	srv := NewServer(c2sR, s2cW, ServerConfig{
-		DefaultProfile: vm.ProfileArbiterV2,
-		LanguageABI:    parser.LanguageABIWave1,
-	})
-	srvDone := make(chan error, 1)
-	go func() {
-		defer func() { _ = s2cW.Close() }()
-		srvDone <- srv.Serve(ctx)
-	}()
-
-	client := newDAPTestClient(t, s2cR, c2sW)
-
-	initSeq := client.sendRequest("initialize", nil)
-	require.Equal(t, true, client.waitResponse(initSeq)["success"])
-	client.waitEvent("initialized")
+	client, srvDone, _ := startAuditDAPSession(t)
 
 	// 1. Set breakpoints BEFORE launch on both a real script and an unloaded script.
 	bpSeq1 := client.sendRequest("setBreakpoints", SetBreakpointsArguments{
@@ -332,30 +288,7 @@ func TestAuditDAPPreLaunchBreakpointsTruthfulAndChangedEvents(t *testing.T) {
 }
 
 func TestAuditDAPConditionRuntimeErrorEmitsOutputEvent(t *testing.T) {
-	c2sR, c2sW := io.Pipe()
-	s2cR, s2cW := io.Pipe()
-	defer func() {
-		_ = c2sW.Close()
-		_ = s2cR.Close()
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	srv := NewServer(c2sR, s2cW, ServerConfig{
-		DefaultProfile: vm.ProfileArbiterV2,
-		LanguageABI:    parser.LanguageABIWave1,
-	})
-	srvDone := make(chan error, 1)
-	go func() {
-		defer func() { _ = s2cW.Close() }()
-		srvDone <- srv.Serve(ctx)
-	}()
-
-	client := newDAPTestClient(t, s2cR, c2sW)
-	initSeq := client.sendRequest("initialize", nil)
-	require.Equal(t, true, client.waitResponse(initSeq)["success"])
-	client.waitEvent("initialized")
+	client, srvDone, _ := startAuditDAPSession(t)
 
 	launchSeq := client.sendRequest("launch", LaunchArguments{
 		Program: "cond_out.p",

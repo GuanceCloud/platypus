@@ -583,7 +583,7 @@ func TestAuditSectionCDebugAndTraceFixes(t *testing.T) {
 			}
 			wg.Wait()
 			_ = dbg.Stop()
-			_ = <-done
+			<-done
 			_ = dbg.Close()
 		}
 

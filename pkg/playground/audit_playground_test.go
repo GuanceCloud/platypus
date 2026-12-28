@@ -128,7 +128,9 @@ func TestAuditHTTPEdgeBugsH3ToH6(t *testing.T) {
 		panicking.ServeHTTP(rec, req)
 
 		assert.Equal(t, http.StatusInternalServerError, rec.Code)
-		raw, err := io.ReadAll(rec.Result().Body)
+		resp := rec.Result()
+		defer func() { _ = resp.Body.Close() }()
+		raw, err := io.ReadAll(resp.Body)
 		require.NoError(t, err)
 		var decoded map[string]any
 		require.NoError(t, json.Unmarshal(raw, &decoded), "response must be valid JSON, got %q", string(raw))

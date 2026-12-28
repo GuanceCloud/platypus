@@ -581,19 +581,7 @@ func TestAuditContainersAndDepthSafety(t *testing.T) {
 
 	t.Run("getlist_detach_mid_for_in_sees_live_mutations", func(t *testing.T) {
 		reg := NewRegistryBuilder().
-			MustRegister(&FunctionSpec{
-				Name:    "len_getlist",
-				MinArgs: 1,
-				MaxArgs: 1,
-				Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
-					sl, ok := v.Objects.GetList(args[0].Ref)
-					if !ok {
-						return 0, errors.New("not a list")
-					}
-					dst[0].SetInt(int64(len(sl)))
-					return 1, nil
-				},
-			}).
+			MustRegister(makeTestTouchListSpec("len_getlist")).
 			Build()
 
 		src := `
@@ -638,19 +626,7 @@ for i, v in arr2 {
 		s3 := backing[1:3]
 
 		reg := NewRegistryBuilder().
-			MustRegister(&FunctionSpec{
-				Name:    "len_getlist",
-				MinArgs: 1,
-				MaxArgs: 1,
-				Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
-					sl, ok := v.Objects.GetList(args[0].Ref)
-					if !ok {
-						return 0, errors.New("not a list")
-					}
-					dst[0].SetInt(int64(len(sl)))
-					return 1, nil
-				},
-			}).
+			MustRegister(makeTestTouchListSpec("len_getlist")).
 			Build()
 
 		src := `
@@ -910,21 +886,7 @@ func TestAuditTier2LegacyBridgeFixes(t *testing.T) {
 	t.Run("tier1_bridge_adapters_handle_many_return_values", func(t *testing.T) {
 		// Legacy V2 wrapper calling a Tier-1 builtin that returns 12 values via dst[]
 		// and another that returns 260 values via WriteCallResults!
-		legSumAllV2 := NewLegacyV2FunctionSpec("leg_sum_rets", nil, func(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
-			if err := runtimev2.RunExpr(ctx, expr.Param[0]); err != nil {
-				return err
-			}
-			var total int64
-			for _, rv := range ctx.Regs.Val {
-				if n, ok := rv.V.(int64); ok {
-					total += n
-				}
-			}
-			cnt := int64(len(ctx.Regs.Val))
-			ctx.Regs.Reset()
-			ctx.Regs.ReturnAppend(runtimev2.V{V: cnt, T: ast.Int}, runtimev2.V{V: total, T: ast.Int})
-			return nil
-		}, EffectPure)
+		legSumAllV2 := makeLegSumRetsV2Spec()
 
 		regV2 := NewRegistryBuilder().
 			MustRegister(&legSumAllV2).
@@ -1240,23 +1202,95 @@ func TestAuditRegistryAndBundleFixes(t *testing.T) {
 	})
 }
 
+func makeTestTouchListSpec(name string) *FunctionSpec {
+	return &FunctionSpec{
+		Name:    name,
+		MinArgs: 1,
+		MaxArgs: 1,
+		Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+			sl, ok := v.Objects.GetList(args[0].Ref)
+			if !ok {
+				return 0, errors.New("not a list")
+			}
+			dst[0].SetInt(int64(len(sl)))
+			return 1, nil
+		},
+	}
+}
+
+func makeTestTouchMapSpec(name string) *FunctionSpec {
+	return &FunctionSpec{
+		Name:    name,
+		MinArgs: 1,
+		MaxArgs: 1,
+		Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+			m, ok := v.Objects.GetMap(args[0].Ref)
+			if !ok {
+				return 0, errors.New("not a map")
+			}
+			dst[0].SetInt(int64(len(m)))
+			return 1, nil
+		},
+	}
+}
+
+func makeTestGrowSpec() *FunctionSpec {
+	return &FunctionSpec{
+		Name:    "grow",
+		MinArgs: 1,
+		MaxArgs: 1,
+		Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
+			sl, ok := v.Objects.GetList(args[0].Ref)
+			if !ok {
+				return 0, errors.New("not a list")
+			}
+			next := append(append([]Value(nil), sl...), IntValue(9))
+			v.Objects.SetList(args[0].Ref, next)
+			dst[0] = args[0]
+			return 1, nil
+		},
+	}
+}
+
+func makeLegSumRetsV2Spec() FunctionSpec {
+	return NewLegacyV2FunctionSpec("leg_sum_rets", nil, func(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
+		if err := runtimev2.RunExpr(ctx, expr.Param[0]); err != nil {
+			return err
+		}
+		var total int64
+		for _, rv := range ctx.Regs.Val {
+			if n, ok := rv.V.(int64); ok {
+				total += n
+			}
+		}
+		cnt := int64(len(ctx.Regs.Val))
+		ctx.Regs.Reset()
+		ctx.Regs.ReturnAppend(runtimev2.V{V: cnt, T: ast.Int}, runtimev2.V{V: total, T: ast.Int})
+		return nil
+	}, EffectPure)
+}
+
+func setupDivergedHostSyncPair(t *testing.T, store *ObjectStore) ([]any, Value, map[string]any, Value) {
+	t.Helper()
+	hl := []any{int64(1)}
+	hlVal := store.BoxHostList(hl)
+	vmL, ok := store.GetList(hlVal.Ref)
+	require.True(t, ok)
+	vmL[0] = IntValue(999)
+
+	hm := map[string]any{"k": int64(2), "keep": int64(3)}
+	hmVal := store.BoxHostMap(hm)
+	vmM, ok := store.GetMap(hmVal.Ref)
+	require.True(t, ok)
+	vmM["k"] = IntValue(888)
+	delete(vmM, "keep")
+	vmM["added"] = IntValue(777)
+	return hl, hlVal, hm, hmVal
+}
+
 func TestAuditVerifierSectionAFixes(t *testing.T) {
 	t.Run("nested_bridge_list_resize_preserved", func(t *testing.T) {
-		growSpec := &FunctionSpec{
-			Name:    "grow",
-			MinArgs: 1,
-			MaxArgs: 1,
-			Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
-				sl, ok := v.Objects.GetList(args[0].Ref)
-				if !ok {
-					return 0, errors.New("not a list")
-				}
-				next := append(append([]Value(nil), sl...), IntValue(9))
-				v.Objects.SetList(args[0].Ref, next)
-				dst[0] = args[0]
-				return 1, nil
-			},
-		}
+		growSpec := makeTestGrowSpec()
 
 		for _, tc := range []struct {
 			name    string
@@ -1466,21 +1500,7 @@ c, d = answer_set(), 8
 }
 
 func TestAuditVerifierDeltaAuditFixes(t *testing.T) {
-	growSpec := &FunctionSpec{
-		Name:    "grow",
-		MinArgs: 1,
-		MaxArgs: 1,
-		Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
-			sl, ok := v.Objects.GetList(args[0].Ref)
-			if !ok {
-				return 0, errors.New("not a list")
-			}
-			next := append(append([]Value(nil), sl...), IntValue(9))
-			v.Objects.SetList(args[0].Ref, next)
-			dst[0] = args[0]
-			return 1, nil
-		},
-	}
+	growSpec := makeTestGrowSpec()
 	shrinkSpec := &FunctionSpec{
 		Name:    "shrink",
 		MinArgs: 1,
@@ -1557,32 +1577,8 @@ yn = leg_capture(grow(nested["arr"]))
 	})
 
 	t.Run("D2_materialized_nested_host_containers_survive_sync_go_to_vm", func(t *testing.T) {
-		touchMapSpec := &FunctionSpec{
-			Name:    "touch_getmap",
-			MinArgs: 1,
-			MaxArgs: 1,
-			Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
-				m, ok := v.Objects.GetMap(args[0].Ref)
-				if !ok {
-					return 0, errors.New("not a map")
-				}
-				dst[0].SetInt(int64(len(m)))
-				return 1, nil
-			},
-		}
-		touchListSpec := &FunctionSpec{
-			Name:    "touch_getlist",
-			MinArgs: 1,
-			MaxArgs: 1,
-			Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
-				sl, ok := v.Objects.GetList(args[0].Ref)
-				if !ok {
-					return 0, errors.New("not a list")
-				}
-				dst[0].SetInt(int64(len(sl)))
-				return 1, nil
-			},
-		}
+		touchMapSpec := makeTestTouchMapSpec("touch_getmap")
+		touchListSpec := makeTestTouchListSpec("touch_getlist")
 		legMutMapListV1 := NewLegacyV1FunctionSpec("leg_mut_map_list", nil, func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
 			val, _, err := runtime.RunStmt(ctx, expr.Param[0])
 			if err != nil {
@@ -1726,21 +1722,7 @@ res = lm["v"][0]
 	})
 
 	t.Run("D3_multibuf_mixed_dst_and_set_call_result", func(t *testing.T) {
-		legSumAllV2 := NewLegacyV2FunctionSpec("leg_sum_rets", nil, func(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
-			if err := runtimev2.RunExpr(ctx, expr.Param[0]); err != nil {
-				return err
-			}
-			var total int64
-			for _, rv := range ctx.Regs.Val {
-				if n, ok := rv.V.(int64); ok {
-					total += n
-				}
-			}
-			cnt := int64(len(ctx.Regs.Val))
-			ctx.Regs.Reset()
-			ctx.Regs.ReturnAppend(runtimev2.V{V: cnt, T: ast.Int}, runtimev2.V{V: total, T: ast.Int})
-			return nil
-		}, EffectPure)
+		legSumAllV2 := makeLegSumRetsV2Spec()
 
 		reg := NewRegistryBuilder().
 			MustRegister(&legSumAllV2).
@@ -1900,21 +1882,7 @@ y = leg_reassign(grow(alias))
 
 	t.Run("D6_failed_to_any_tracked_leaves_nested_host_containers_unmodified", func(t *testing.T) {
 		var store ObjectStore
-
-		// Materialize host-synced list & map and diverge their VM slots from host.
-		hl := []any{int64(1)}
-		hlVal := store.BoxHostList(hl)
-		vmL, ok := store.GetList(hlVal.Ref)
-		require.True(t, ok)
-		vmL[0] = IntValue(999)
-
-		hm := map[string]any{"k": int64(2), "keep": int64(3)}
-		hmVal := store.BoxHostMap(hm)
-		vmM, ok := store.GetMap(hmVal.Ref)
-		require.True(t, ok)
-		vmM["k"] = IntValue(888)
-		delete(vmM, "keep")
-		vmM["added"] = IntValue(777)
+		hl, hlVal, hm, hmVal := setupDivergedHostSyncPair(t, &store)
 
 		// Build a 513-deep VM list to force ErrContainerDepthExceeded on sibling.
 		vm513 := IntValue(42)
@@ -1952,21 +1920,7 @@ y = leg_reassign(grow(alias))
 
 		// Pre-existing container synced cleanly in an earlier call on the same sync state.
 		existingList := ListRefValue(store.PutList([]Value{IntValue(10)}))
-
-		// Materialized host-synced list & map whose VM slots diverge from host.
-		hl := []any{int64(1)}
-		hlVal := store.BoxHostList(hl)
-		vmL, ok := store.GetList(hlVal.Ref)
-		require.True(t, ok)
-		vmL[0] = IntValue(999)
-
-		hm := map[string]any{"k": int64(2), "keep": int64(3)}
-		hmVal := store.BoxHostMap(hm)
-		vmM, ok := store.GetMap(hmVal.Ref)
-		require.True(t, ok)
-		vmM["k"] = IntValue(888)
-		delete(vmM, "keep")
-		vmM["added"] = IntValue(777)
+		hl, hlVal, hm, hmVal := setupDivergedHostSyncPair(t, &store)
 
 		var ss bridgeSyncState
 		prevGo, _, err := ss.toAnyTracked(&store, existingList, 0)
@@ -1992,32 +1946,8 @@ y = leg_reassign(grow(alias))
 	})
 
 	t.Run("D2_shared_unlinked_vm_child_aliases_all_stay_host_linked", func(t *testing.T) {
-		touchMapSpec := &FunctionSpec{
-			Name:    "touch_getmap",
-			MinArgs: 1,
-			MaxArgs: 1,
-			Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
-				m, ok := v.Objects.GetMap(args[0].Ref)
-				if !ok {
-					return 0, errors.New("not a map")
-				}
-				dst[0].SetInt(int64(len(m)))
-				return 1, nil
-			},
-		}
-		touchListSpec := &FunctionSpec{
-			Name:    "touch_getlist",
-			MinArgs: 1,
-			MaxArgs: 1,
-			Invoke: func(v *VM, _ *CallSite, args []Value, dst []Value) (int, error) {
-				sl, ok := v.Objects.GetList(args[0].Ref)
-				if !ok {
-					return 0, errors.New("not a list")
-				}
-				dst[0].SetInt(int64(len(sl)))
-				return 1, nil
-			},
-		}
+		touchMapSpec := makeTestTouchMapSpec("touch_getmap")
+		touchListSpec := makeTestTouchListSpec("touch_getlist")
 		legAttachBothMap := NewLegacyV1FunctionSpec("leg_attach_map_both", nil, func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
 			mVal, _, err := runtime.RunStmt(ctx, expr.Param[0])
 			if err != nil {
@@ -2085,21 +2015,7 @@ vm["x"] = 666
 	})
 
 	t.Run("D3_multibuf_mixed_set_call_result_and_write_call_results", func(t *testing.T) {
-		legSumAllV2 := NewLegacyV2FunctionSpec("leg_sum_rets", nil, func(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
-			if err := runtimev2.RunExpr(ctx, expr.Param[0]); err != nil {
-				return err
-			}
-			var total int64
-			for _, rv := range ctx.Regs.Val {
-				if n, ok := rv.V.(int64); ok {
-					total += n
-				}
-			}
-			cnt := int64(len(ctx.Regs.Val))
-			ctx.Regs.Reset()
-			ctx.Regs.ReturnAppend(runtimev2.V{V: cnt, T: ast.Int}, runtimev2.V{V: total, T: ast.Int})
-			return nil
-		}, EffectPure)
+		legSumAllV2 := makeLegSumRetsV2Spec()
 
 		reg := NewRegistryBuilder().
 			MustRegister(&legSumAllV2).
