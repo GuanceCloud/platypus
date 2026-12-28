@@ -1353,7 +1353,9 @@ func (f *SSAFunc) runLICM() int {
 					if !invariant {
 						continue
 					}
-					if f.budgetExceeded || len(f.Values) >= maxSSAValues-1 || len(f.Blocks) >= maxSSABlocks-1 {
+					if f.budgetExceeded ||
+						len(f.Values)+len(f.Blocks[loop.header].Phis) >= maxSSAValues-1 ||
+						len(f.Blocks) >= maxSSABlocks-1 {
 						return totalHoisted
 					}
 

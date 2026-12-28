@@ -299,6 +299,7 @@ func buildSSAFunc(prog *Program, fnIdx int) *SSAFunc {
 	// Ensure numRegs covers any register referenced in bytecode or locals,
 	// and estimate SSA value budget up front to prevent compile-time OOM DoS
 	// on pathological N-local × N-call functions.
+	origNumRegs := numRegs
 	estValues := numRegs + int(fnEnd-fnStart)
 	activeLocalsCap := len(proto.Locals)
 	for pc := fnStart; pc < fnEnd; pc++ {
@@ -308,6 +309,9 @@ func buildSSAFunc(prog *Program, fnIdx int) *SSAFunc {
 			estValues += activeLocalsCap + 2
 		case OpCallFn:
 			estValues += numRegs + 2
+		}
+		if estValues > maxSSAValues {
+			return nil
 		}
 		instReadsWrites(prog, proto, pc, raw, isTop,
 			func(r uint16) {
@@ -329,6 +333,9 @@ func buildSSAFunc(prog *Program, fnIdx int) *SSAFunc {
 	}
 	if isTop && len(proto.LocalNames) > numRegs {
 		numRegs = len(proto.LocalNames)
+	}
+	if numRegs > origNumRegs {
+		estValues += numRegs - origNumRegs
 	}
 	if estValues > maxSSAValues {
 		return nil
@@ -392,6 +399,9 @@ func buildSSAFunc(prog *Program, fnIdx int) *SSAFunc {
 		return nil
 	}
 	f.insertIterFallthroughDefs()
+	if len(f.Blocks) > maxSSABlocks {
+		return nil
+	}
 	f.pruneUnreachableBlocks()
 	f.computeDominators()
 	f.insertPhis()

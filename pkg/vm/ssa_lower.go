@@ -830,13 +830,10 @@ func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 
 	// Stage CallSite RetBase updates and new SliceSpecs locally so lowering never
 	// mutates f.Prog unless optimizeProgramSSA commits the lowered function.
-	// Start from program-wide CallSite reference counts so sites shared across
-	// functions are cloned rather than mutated in place.
-	siteRefCount := make(map[uint16]int, len(progSiteRefCount))
-	for k, cnt := range progSiteRefCount {
-		siteRefCount[k] = cnt
-	}
+	// Read program-wide CallSite reference counts without copying the map per function
+	// (sparse localSiteDelta tracks decrements from clones within this function).
 	baseSiteCount := len(f.Prog.CallSites)
+	var localSiteDelta map[uint16]int
 	var siteUpdates []siteRetBaseUpdate
 	var extraSites []CallSite
 	stagedRetBase := make(map[uint16]uint16)
@@ -855,7 +852,11 @@ func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 		if curRetBase == newRetBase {
 			return siteID, true
 		}
-		if siteRefCount[siteID] <= 1 {
+		refs := 1
+		if int(siteID) < baseSiteCount {
+			refs = progSiteRefCount[siteID] + localSiteDelta[siteID]
+		}
+		if refs <= 1 {
 			stagedRetBase[siteID] = newRetBase
 			siteUpdates = append(siteUpdates, siteRetBaseUpdate{siteID: siteID, retBase: newRetBase})
 			return siteID, true
@@ -874,8 +875,12 @@ func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 		newID := uint16(totalSites)
 		extraSites = append(extraSites, cp)
 		stagedRetBase[newID] = newRetBase
-		siteRefCount[siteID]--
-		siteRefCount[newID] = 1
+		if int(siteID) < baseSiteCount {
+			if localSiteDelta == nil {
+				localSiteDelta = make(map[uint16]int, 4)
+			}
+			localSiteDelta[siteID]--
+		}
 		return newID, true
 	}
 
@@ -1013,7 +1018,12 @@ func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 				}
 			}
 			if len(entryCopies) > 0 {
-				busy := make(map[uint16]bool, len(entryCopies)*2)
+				busy := make(map[uint16]bool, len(entryCopies)*2+len(f.EntryDefs))
+				for _, ed := range f.EntryDefs {
+					if ed >= 0 && phys[ed] != NoReg {
+						busy[phys[ed]] = true
+					}
+				}
 				for _, cp := range entryCopies {
 					busy[cp.dst] = true
 					busy[cp.src] = true
@@ -1120,7 +1130,7 @@ func (f *SSAFunc) lower(progSiteRefCount map[uint16]int) loweredFunc {
 		}
 		pcMap[i] = nextKnown
 	}
-	if f.Blocks[f.EntryID].Synthetic && origLen > 0 {
+	if origLen > 0 {
 		pcMap[0] = 0
 	}
 
@@ -1635,7 +1645,6 @@ func (f *SSAFunc) emitLoweredCallFn(
 		calleeMax = uint32(f.Prog.Functions[inst.ImmB].MaxRegs)
 	}
 	guaranteedWipeEnd := uint32(inst.ImmA) + calleeMax
-	newWipeEnd := uint32(argBase) + calleeMax
 	for _, cid := range inst.ClobDefs {
 		if cid < 0 || f.Values[cid].Dead {
 			continue
@@ -1651,12 +1660,13 @@ func (f *SSAFunc) emitLoweredCallFn(
 			}
 			continue
 		}
+		// Unconditionally emit OpLoadUnbound rather than relying on pre-SSA calleeMax,
+		// because the callee may compact its own MaxRegs in the same SSA pass.
 		cr := phys[cid]
-		if cr != NoReg && (uint32(cr) < uint32(argBase) || uint32(cr) >= newWipeEnd) {
+		if cr != NoReg {
 			emit(EncodeABC(OpLoadUnbound, cr, 0, 0, 0), token.InvalidLnColPos)
 		}
-		if f.Values[cid].Pinned && origReg != cr &&
-			(uint32(origReg) < uint32(argBase) || uint32(origReg) >= newWipeEnd) {
+		if f.Values[cid].Pinned && origReg != cr {
 			emit(EncodeABC(OpLoadUnbound, origReg, 0, 0, 0), token.InvalidLnColPos)
 		}
 	}

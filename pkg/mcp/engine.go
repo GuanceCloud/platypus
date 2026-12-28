@@ -537,6 +537,9 @@ func (e *Engine) RunTrace(req RunTraceRequest) RunTraceResult {
 		}
 		if req.IncludeSSA {
 			res.SSAIR = dis.SSAIR
+			if !req.IncludeDisasm && !dis.OK {
+				res.Diagnostics = append(res.Diagnostics, dis.Diagnostics...)
+			}
 		}
 	}
 
