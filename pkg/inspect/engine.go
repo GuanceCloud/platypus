@@ -732,7 +732,7 @@ func computeFuelUsed(fuelLimit int64, trace *vm.ExecutionTrace, execErr error) i
 	if fuelLimit <= 0 {
 		return 0
 	}
-	if errors.Is(execErr, vm.ErrFuelExhausted) || (execErr != nil && strings.Contains(execErr.Error(), vm.ErrFuelExhausted.Error())) {
+	if errors.Is(execErr, vm.ErrFuelExhausted) {
 		return fuelLimit
 	}
 	if trace == nil {
@@ -991,15 +991,9 @@ func isSandboxLimitError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, vm.ErrFuelExhausted) ||
+	return errors.Is(err, vm.ErrFuelExhausted) ||
 		errors.Is(err, vm.ErrMemoryLimitExceeded) ||
-		errors.Is(err, vm.ErrCallDepthExceeded) {
-		return true
-	}
-	msg := err.Error()
-	return strings.Contains(msg, vm.ErrFuelExhausted.Error()) ||
-		strings.Contains(msg, vm.ErrMemoryLimitExceeded.Error()) ||
-		strings.Contains(msg, vm.ErrCallDepthExceeded.Error())
+		errors.Is(err, vm.ErrCallDepthExceeded)
 }
 
 func executeLegacySandboxed(

@@ -1437,11 +1437,43 @@ func (v *VM) callUserFn(fnID uint32, args []Value) ([]Value, error) {
 	}
 
 	fnProto := v.prog.Functions[fnID]
-	// NOTE: Post-merge hook (#156 #8) — once FunctionProto.DefaultEntryPCs lands
-	// from fix/audit-compiler-ssa, allow len(args) in [MinParams, NumParams]
-	// and dispatch into DefaultEntryPCs[len(args)-MinParams] here.
-	if len(args) != int(fnProto.NumParams) {
-		return nil, fmt.Errorf("fn `%s` expects %d args, got %d", fnProto.Name, fnProto.NumParams, len(args))
+	numParams := int(fnProto.NumParams)
+	hasDefaults := len(fnProto.DefaultEntryPCs) > 0 &&
+		int(fnProto.MinParams) < numParams &&
+		len(fnProto.DefaultEntryPCs) == numParams-int(fnProto.MinParams)
+	minParams := numParams
+	if hasDefaults {
+		minParams = int(fnProto.MinParams)
+	}
+	if len(args) < minParams || len(args) > numParams {
+		if minParams == numParams {
+			return nil, fmt.Errorf("fn `%s` expects %d args, got %d", fnProto.Name, numParams, len(args))
+		}
+		return nil, fmt.Errorf("fn `%s` expects %d..%d args, got %d", fnProto.Name, minParams, numParams, len(args))
+	}
+	for i := 0; i < minParams; i++ {
+		if args[i].Kind == KindUnbound {
+			paramName := fmt.Sprintf("#%d", i)
+			if i < len(fnProto.ParamNames) && fnProto.ParamNames[i] != "" {
+				paramName = fnProto.ParamNames[i]
+			}
+			return nil, fmt.Errorf("fn `%s` missing required argument `%s`", fnProto.Name, paramName)
+		}
+	}
+
+	firstOmitted := len(args)
+	for i := minParams; i < len(args); i++ {
+		if args[i].Kind == KindUnbound {
+			firstOmitted = i
+			break
+		}
+	}
+	entryPC := fnProto.StartPC
+	if firstOmitted < numParams {
+		if !hasDefaults {
+			return nil, fmt.Errorf("fn `%s` expects %d args, got %d", fnProto.Name, numParams, len(args))
+		}
+		entryPC = fnProto.DefaultEntryPCs[firstOmitted-minParams]
 	}
 
 	entryDepth := len(v.frames)
@@ -1464,12 +1496,15 @@ func (v *VM) callUserFn(fnID uint32, args []Value) ([]Value, error) {
 	if len(args) > 0 {
 		copy(v.regs[calleeBase:calleeBase+uint32(len(args))], args)
 	}
+	for i := len(args); i < numParams; i++ {
+		v.regs[calleeBase+uint32(i)].SetUnbound()
+	}
 
 	mark := len(v.multiBuf)
 	v.hasColdState = true
 	v.frames = append(v.frames, CallFrame{
 		FnID:      fnID,
-		PC:        fnProto.StartPC,
+		PC:        entryPC,
 		Base:      calleeBase,
 		SavedHigh: savedHigh,
 		IterBase:  uint16(calleeIterBase),
@@ -2186,6 +2221,9 @@ reloadFrame:
 			}
 
 		case OpCheckFuel:
+			if depthDelta := int(inst.A()); depthDelta > 0 && len(v.frames)+depthDelta > v.maxCallDepth {
+				return v.runErrCause(curPC, ErrCallDepthExceeded)
+			}
 			if hasGuard {
 				if fuelEnabled {
 					v.fuel--

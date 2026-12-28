@@ -878,23 +878,68 @@ func invokeTier1FromBridge(v *VM, spec *FunctionSpec, expr *ast.CallExpr, args [
 	return rets, nil
 }
 
-func makeV1BridgeAdapter(label string, invoke func(v *VM, expr *ast.CallExpr, args []Value) ([]Value, error)) runtime.FuncCall {
+// resolveBridgedUserFnArgs parses positional and named (k=v) arguments for a
+// bridged Wave 1 user fn call without evaluating named-argument LHS identifiers
+// as assignments in the caller's legacy task scope.
+func resolveBridgedUserFnArgs(v *VM, fnID uint32, expr *ast.CallExpr) ([]*ast.Node, []int, token.LnColPos, error) {
+	if v.prog == nil || int(fnID) >= len(v.prog.Functions) || fnID == 0 {
+		return nil, nil, expr.NamePos, fmt.Errorf("user function %d not found", fnID)
+	}
+	fnProto := &v.prog.Functions[fnID]
+	totalParams := int(fnProto.NumParams)
+	minParams := totalParams
+	if len(fnProto.DefaultEntryPCs) > 0 {
+		minParams = int(fnProto.MinParams)
+	}
+	return bindUserFnCallArgs(
+		fnProto.Name,
+		fnProto.ParamNames,
+		totalParams,
+		minParams,
+		func(slot int) bool { return slot >= minParams },
+		v.normalizeKeyName,
+		expr,
+	)
+}
+
+func makeV1BridgeAdapter(label string, userFnID uint32, invoke func(v *VM, expr *ast.CallExpr, args []Value) ([]Value, error)) runtime.FuncCall {
 	return func(ctx *runtime.Task, expr *ast.CallExpr) *errchain.PlError {
 		v, ok := ctx.Host().(*VM)
 		if !ok || v == nil {
 			return runtime.NewRunError(ctx, "missing vm host for bridged call", expr.NamePos)
 		}
-		args := make([]Value, len(expr.Param))
-		for i, param := range expr.Param {
-			val, dt, err := runtime.RunStmt(ctx, param)
+		var args []Value
+		if userFnID != 0 {
+			boundExpr, evalOrder, errPos, err := resolveBridgedUserFnArgs(v, userFnID, expr)
 			if err != nil {
-				return err
+				return wrapBridgeErrV1(ctx, errPos, err)
 			}
-			argVal, convErr := bridgeArgToVM(v, val, dt)
-			if convErr != nil {
-				return wrapBridgeErrV1(ctx, param.StartPos(), convErr)
+			args = make([]Value, len(boundExpr))
+			for _, slot := range evalOrder {
+				param := boundExpr[slot]
+				val, dt, err := runtime.RunStmt(ctx, param)
+				if err != nil {
+					return err
+				}
+				argVal, convErr := bridgeArgToVM(v, val, dt)
+				if convErr != nil {
+					return wrapBridgeErrV1(ctx, param.StartPos(), convErr)
+				}
+				args[slot] = argVal
 			}
-			args[i] = argVal
+		} else {
+			args = make([]Value, len(expr.Param))
+			for i, param := range expr.Param {
+				val, dt, err := runtime.RunStmt(ctx, param)
+				if err != nil {
+					return err
+				}
+				argVal, convErr := bridgeArgToVM(v, val, dt)
+				if convErr != nil {
+					return wrapBridgeErrV1(ctx, param.StartPos(), convErr)
+				}
+				args[i] = argVal
+			}
 		}
 		rets, err := invoke(v, expr, args)
 		if err != nil {
@@ -913,26 +958,49 @@ func makeV1BridgeAdapter(label string, invoke func(v *VM, expr *ast.CallExpr, ar
 	}
 }
 
-func makeV2BridgeAdapter(invoke func(v *VM, expr *ast.CallExpr, args []Value) ([]Value, error)) runtimev2.FnCall {
+func makeV2BridgeAdapter(userFnID uint32, invoke func(v *VM, expr *ast.CallExpr, args []Value) ([]Value, error)) runtimev2.FnCall {
 	return func(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 		v, ok := ctx.Host().(*VM)
 		if !ok || v == nil {
 			return runtimev2.NewRunError(ctx, "missing vm host for bridged call", expr.NamePos)
 		}
-		args := make([]Value, len(expr.Param))
-		for i, param := range expr.Param {
+		evalParam := func(param *ast.Node) (Value, *errchain.PlError) {
 			if err := runtimev2.RunExpr(ctx, param); err != nil {
-				return err
+				return Value{}, err
 			}
 			rv, errReg := ctx.Regs.GetRet()
 			if errReg != nil {
-				return runtimev2.NewRunError(ctx, errReg.Error(), param.StartPos())
+				return Value{}, runtimev2.NewRunError(ctx, errReg.Error(), param.StartPos())
 			}
 			argVal, convErr := bridgeArgToVM(v, rv.V, rv.T)
 			if convErr != nil {
-				return wrapBridgeErrV2(ctx, param.StartPos(), convErr)
+				return Value{}, wrapBridgeErrV2(ctx, param.StartPos(), convErr)
 			}
-			args[i] = argVal
+			return argVal, nil
+		}
+		var args []Value
+		if userFnID != 0 {
+			boundExpr, evalOrder, errPos, err := resolveBridgedUserFnArgs(v, userFnID, expr)
+			if err != nil {
+				return wrapBridgeErrV2(ctx, errPos, err)
+			}
+			args = make([]Value, len(boundExpr))
+			for _, slot := range evalOrder {
+				argVal, err := evalParam(boundExpr[slot])
+				if err != nil {
+					return err
+				}
+				args[slot] = argVal
+			}
+		} else {
+			args = make([]Value, len(expr.Param))
+			for i, param := range expr.Param {
+				argVal, err := evalParam(param)
+				if err != nil {
+					return err
+				}
+				args[i] = argVal
+			}
 		}
 		rets, err := invoke(v, expr, args)
 		if err != nil {
@@ -956,25 +1024,25 @@ func makeV2BridgeAdapter(invoke func(v *VM, expr *ast.CallExpr, args []Value) ([
 }
 
 func makeUserFnToV1Adapter(fnID uint32) runtime.FuncCall {
-	return makeV1BridgeAdapter("user fn", func(v *VM, _ *ast.CallExpr, args []Value) ([]Value, error) {
+	return makeV1BridgeAdapter("user fn", fnID, func(v *VM, _ *ast.CallExpr, args []Value) ([]Value, error) {
 		return invokeUserFnFromBridge(v, fnID, args)
 	})
 }
 
 func makeUserFnToV2Adapter(fnID uint32) runtimev2.FnCall {
-	return makeV2BridgeAdapter(func(v *VM, _ *ast.CallExpr, args []Value) ([]Value, error) {
+	return makeV2BridgeAdapter(fnID, func(v *VM, _ *ast.CallExpr, args []Value) ([]Value, error) {
 		return invokeUserFnFromBridge(v, fnID, args)
 	})
 }
 
 func makeTier1ToV1Adapter(spec *FunctionSpec) runtime.FuncCall {
-	return makeV1BridgeAdapter(fmt.Sprintf("builtin %q", spec.FullName()), func(v *VM, expr *ast.CallExpr, args []Value) ([]Value, error) {
+	return makeV1BridgeAdapter(fmt.Sprintf("builtin %q", spec.FullName()), 0, func(v *VM, expr *ast.CallExpr, args []Value) ([]Value, error) {
 		return invokeTier1FromBridge(v, spec, expr, args)
 	})
 }
 
 func makeTier1ToV2Adapter(spec *FunctionSpec) runtimev2.FnCall {
-	return makeV2BridgeAdapter(func(v *VM, expr *ast.CallExpr, args []Value) ([]Value, error) {
+	return makeV2BridgeAdapter(0, func(v *VM, expr *ast.CallExpr, args []Value) ([]Value, error) {
 		return invokeTier1FromBridge(v, spec, expr, args)
 	})
 }

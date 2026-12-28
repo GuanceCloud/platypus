@@ -485,10 +485,22 @@ func (c *compiler) compileFnDecl(info *userFnInfo) (FunctionProto, error) {
 		defaultEntryPCs = make([]uint32, len(decl.Params)-info.minArgs)
 		for i := info.minArgs; i < len(decl.Params); i++ {
 			defaultEntryPCs[i-info.minArgs] = uint32(len(c.prog.Code))
+			// Guard each default slot on KindUnbound so bridged calls that pass
+			// named arguments while omitting middle defaults (e.g. score(10, bonus=5))
+			// evaluate only the omitted defaults without clobbering supplied values
+			// (including explicit nil) or running skipped default side effects.
+			evalDefaultJmp := c.emit(EncodeABC(OpJumpIfUnbound, uint16(i), 0, 0, 0), decl.Params[i].NamePos)
+			skipDefaultJmp := c.emit(EncodeABC(OpJump, 0, 0, 0, 0), decl.Params[i].NamePos)
+			if err := c.patchJump(evalDefaultJmp, len(c.prog.Code), decl.Params[i].NamePos); err != nil {
+				return FunctionProto{}, err
+			}
 			if err := c.compileDefaultParam(info, i, uint16(i), decl.Params[i].NamePos); err != nil {
 				return FunctionProto{}, err
 			}
 			c.nextReg = nParams
+			if err := c.patchJump(skipDefaultJmp, len(c.prog.Code), decl.Params[i].NamePos); err != nil {
+				return FunctionProto{}, err
+			}
 		}
 		if startPC > math.MaxUint16 {
 			return FunctionProto{}, c.compileErr(decl.FnPos, "jump target out of range: %d", startPC)
@@ -3193,15 +3205,38 @@ func (c *compiler) compileExpr(node *ast.Node, dst uint16) error {
 	}
 }
 
-// resolveUserFnArgs validates positional and named arguments for a Wave 1 user
-// fn call, returning boundExpr (indexed by parameter slot; nil means omitted
-// default parameter) and evalOrder (target parameter slots in exact left-to-right
-// source evaluation order).
-func (c *compiler) resolveUserFnArgs(info *userFnInfo, expr *ast.CallExpr) ([]*ast.Node, []int, error) {
-	totalParams := len(info.decl.Params)
+// bindUserFnCallArgs validates positional and named (k=v) arguments for a
+// Wave 1 user fn call, returning boundExpr indexed by parameter slot (nil means
+// omitted default parameter) and evalOrder in exact left-to-right source order.
+// Shared between compile-time direct calls and runtime Tier-2 bridge adapters.
+func bindUserFnCallArgs(
+	fnName string,
+	paramNames []string,
+	totalParams, minParams int,
+	hasDefault func(slot int) bool,
+	normalize func(string) string,
+	expr *ast.CallExpr,
+) ([]*ast.Node, []int, token.LnColPos, error) {
 	boundExpr := make([]*ast.Node, totalParams)
 	evalOrder := make([]int, 0, len(expr.Param))
 	seenNamed := false
+
+	findSlot := func(rawName string) (int, bool) {
+		norm := normalize(rawName)
+		for s := 0; s < totalParams && s < len(paramNames); s++ {
+			if normalize(paramNames[s]) == norm {
+				return s, true
+			}
+		}
+		return 0, false
+	}
+
+	arityErr := func() error {
+		if minParams == totalParams {
+			return fmt.Errorf("fn `%s` expects %d args, got %d", fnName, totalParams, len(expr.Param))
+		}
+		return fmt.Errorf("fn `%s` expects %d..%d args, got %d", fnName, minParams, totalParams, len(expr.Param))
+	}
 
 	for i, arg := range expr.Param {
 		if arg != nil && arg.NodeType == ast.TypeAssignmentExpr {
@@ -3209,16 +3244,15 @@ func (c *compiler) resolveUserFnArgs(info *userFnInfo, expr *ast.CallExpr) ([]*a
 			ae := arg.AssignmentExpr()
 			if ae.Op != ast.EQ || len(ae.LHS) != 1 || len(ae.RHS) != 1 ||
 				ae.LHS[0] == nil || ae.LHS[0].NodeType != ast.TypeIdentifier {
-				return nil, nil, c.compileErr(ae.OpPos, "invalid named argument in call to fn `%s`", expr.Name)
+				return nil, nil, ae.OpPos, fmt.Errorf("invalid named argument in call to fn `%s`", fnName)
 			}
 			rawName := ae.LHS[0].Identifier().Name
-			normName := c.normalizeVarName(rawName)
-			slot, ok := info.paramIndex[normName]
+			slot, ok := findSlot(rawName)
 			if !ok {
-				return nil, nil, c.compileErr(ae.LHS[0].StartPos(), "fn `%s` has no parameter named `%s`", expr.Name, rawName)
+				return nil, nil, ae.LHS[0].StartPos(), fmt.Errorf("fn `%s` has no parameter named `%s`", fnName, rawName)
 			}
 			if boundExpr[slot] != nil {
-				return nil, nil, c.compileErr(ae.LHS[0].StartPos(), "fn `%s` got multiple values for parameter `%s`", expr.Name, rawName)
+				return nil, nil, ae.LHS[0].StartPos(), fmt.Errorf("fn `%s` got multiple values for parameter `%s`", fnName, rawName)
 			}
 			boundExpr[slot] = ae.RHS[0]
 			evalOrder = append(evalOrder, slot)
@@ -3229,25 +3263,51 @@ func (c *compiler) resolveUserFnArgs(info *userFnInfo, expr *ast.CallExpr) ([]*a
 			argPos = arg.StartPos()
 		}
 		if seenNamed {
-			return nil, nil, c.compileErr(argPos, "positional argument follows named argument in call to fn `%s`", expr.Name)
+			return nil, nil, argPos, fmt.Errorf("positional argument follows named argument in call to fn `%s`", fnName)
 		}
 		if i >= totalParams {
-			return nil, nil, c.compileErr(expr.NamePos, "fn `%s` expects %d..%d args, got %d",
-				expr.Name, info.minArgs, totalParams, len(expr.Param))
+			return nil, nil, expr.NamePos, arityErr()
 		}
 		boundExpr[i] = arg
 		evalOrder = append(evalOrder, i)
 	}
 
 	for slot := 0; slot < totalParams; slot++ {
-		if boundExpr[slot] == nil && info.decl.Params[slot].Default == nil {
+		if boundExpr[slot] == nil && !hasDefault(slot) {
 			if !seenNamed {
-				return nil, nil, c.compileErr(expr.NamePos, "fn `%s` expects %d..%d args, got %d",
-					expr.Name, info.minArgs, totalParams, len(expr.Param))
+				return nil, nil, expr.NamePos, arityErr()
 			}
-			return nil, nil, c.compileErr(expr.NamePos, "fn `%s` missing required argument `%s`",
-				expr.Name, info.decl.Params[slot].Name)
+			paramName := fmt.Sprintf("#%d", slot)
+			if slot < len(paramNames) && paramNames[slot] != "" {
+				paramName = paramNames[slot]
+			}
+			return nil, nil, expr.NamePos, fmt.Errorf("fn `%s` missing required argument `%s`", fnName, paramName)
 		}
+	}
+	return boundExpr, evalOrder, expr.NamePos, nil
+}
+
+// resolveUserFnArgs validates positional and named arguments for a Wave 1 user
+// fn call, returning boundExpr (indexed by parameter slot; nil means omitted
+// default parameter) and evalOrder (target parameter slots in exact left-to-right
+// source evaluation order).
+func (c *compiler) resolveUserFnArgs(info *userFnInfo, expr *ast.CallExpr) ([]*ast.Node, []int, error) {
+	totalParams := len(info.decl.Params)
+	paramNames := make([]string, totalParams)
+	for i, p := range info.decl.Params {
+		paramNames[i] = p.Name
+	}
+	boundExpr, evalOrder, errPos, err := bindUserFnCallArgs(
+		expr.Name,
+		paramNames,
+		totalParams,
+		info.minArgs,
+		func(slot int) bool { return info.decl.Params[slot].Default != nil },
+		c.normalizeVarName,
+		expr,
+	)
+	if err != nil {
+		return nil, nil, c.compileErr(errPos, "%s", err.Error())
 	}
 	return boundExpr, evalOrder, nil
 }

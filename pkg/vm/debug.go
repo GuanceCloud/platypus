@@ -795,6 +795,12 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 			return nil, fmt.Errorf("invalid function %d StartPC %d (code length %d)", i, startPC, origLen)
 		}
 		fnStartByPC[startPC] = uint16(i)
+		for _, ep := range prog.Functions[i].DefaultEntryPCs {
+			if uint64(ep) >= uint64(origLen) {
+				return nil, fmt.Errorf("invalid function %d DefaultEntryPC %d (code length %d)", i, ep, origLen)
+			}
+			jumpTargets[ep] = true
+		}
 	}
 
 	newCode := make([]Inst, 0, origLen*2)
@@ -907,6 +913,16 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 			newStart = pcMap[origStart]
 		}
 		fn.StartPC = newStart
+		if len(fn.DefaultEntryPCs) > 0 {
+			entries := make([]uint32, len(fn.DefaultEntryPCs))
+			for j, ep := range fn.DefaultEntryPCs {
+				if uint64(ep) >= uint64(len(pcMap)) {
+					return nil, fmt.Errorf("invalid function %d DefaultEntryPC %d (code length %d)", i, ep, origLen)
+				}
+				entries[j] = pcMap[ep]
+			}
+			fn.DefaultEntryPCs = entries
+		}
 		if len(fn.Locals) > 0 {
 			locals := make([]LocalVarDesc, len(fn.Locals))
 			for j, lv := range fn.Locals {

@@ -224,7 +224,20 @@ func mergeChildKeys(prog, child *Program) error {
 		if len(prog.Keys)+len(toAdd) > math.MaxUint16+1 {
 			return fmt.Errorf("key table overflow linking %q into %q: exceeds %d keys", child.Name, prog.Name, math.MaxUint16+1)
 		}
-		prog.Keys = append(prog.Keys, toAdd...)
+		if len(toAdd) > 0 {
+			baseIdx := len(prog.Keys)
+			prog.Keys = append(prog.Keys, toAdd...)
+			if prog.keyIndex == nil {
+				prog.keyIndex = make(map[string]uint16, len(prog.Keys))
+				for i, k := range prog.Keys {
+					prog.keyIndex[k] = uint16(i)
+				}
+			} else {
+				for i, k := range toAdd {
+					prog.keyIndex[k] = uint16(baseIdx + i)
+				}
+			}
+		}
 	}
 	prog.InputKeys = mergeSortedUnique(prog.InputKeys, child.InputKeys)
 	prog.OutputKeys = mergeSortedUnique(prog.OutputKeys, child.OutputKeys)
