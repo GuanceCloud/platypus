@@ -17,8 +17,10 @@ import (
 
 const (
 	// List arena bounds (3-index bump allocator for VM-owned lists).
-	maxPooledListArena = 8192
-	initListArenaCap   = 64
+	maxPooledListArena  = 8192
+	initListArenaCap    = 64
+	maxArenaAppendCap   = 64  // max reserved capacity for a single arena-backed AppendList growth
+	maxArenaAppendUsage = 256 // soft current-generation arena usage limit for AppendList reservations
 
 	// Small-map flat entry table & arena bounds.
 	smallMapMaxEntries     = 12
@@ -36,6 +38,8 @@ const (
 	listFlagHostSync      uint8 = 1 << 2 // materialized via GetList/toAnyForHostWrite: Lists[idx] synced with listSlot.host
 	listFlagTailOwner     uint8 = 1 << 3 // owns spare capacity [len:cap] of Lists[idx] for O(1) amortized AppendList
 	listFlagSharedBacking uint8 = 1 << 4 // Lists[idx] shares backing array prefix with another listSlot; detach before in-place write
+
+	listBackingFlags = listFlagArena | listFlagTailOwner | listFlagSharedBacking
 )
 
 type listSlot struct {
@@ -116,6 +120,25 @@ func (s *ObjectStore) allocListArena(n int) (uint32, []Value) {
 	list := s.listArena[off : off+n : off+n]
 	s.Lists = append(s.Lists, list)
 	s.listSlots = append(s.listSlots, listSlot{flags: listFlagArena})
+	s.dirty = true
+	return uint32(len(s.Lists)), list
+}
+
+// allocAppendList allocates a list slot of logical length n and reserved
+// capacity owned exclusively for subsequent AppendList tail transfers.
+// Small reservations within the soft arena usage limit reuse the pooled
+// listArena via allocListArena; larger reservations fall back to Go heap.
+func (s *ObjectStore) allocAppendList(n, capacity int) (uint32, []Value) {
+	if capacity <= maxArenaAppendCap && s.listArenaUsed+capacity <= maxArenaAppendUsage {
+		ref, backing := s.allocListArena(capacity)
+		list := backing[:n:capacity]
+		s.Lists[ref-1] = list
+		s.listSlots[ref-1].flags |= listFlagTailOwner
+		return ref, list
+	}
+	list := make([]Value, n, capacity)
+	s.Lists = append(s.Lists, list)
+	s.listSlots = append(s.listSlots, listSlot{flags: listFlagTailOwner})
 	s.dirty = true
 	return uint32(len(s.Lists)), list
 }
@@ -317,7 +340,7 @@ func (s *ObjectStore) listSetElem(ref uint32, rawIdx int64, val Value) error {
 		copy(cp, list)
 		s.Lists[idxSlot] = cp
 		list = cp
-		slot.flags &^= listFlagSharedBacking | listFlagTailOwner
+		slot.flags &^= listBackingFlags
 	}
 	if slot.flags&listFlagHostSync != 0 && idx < len(slot.host) {
 		host := slot.host
@@ -1390,7 +1413,7 @@ func (s *ObjectStore) toAnyForHostWrite(val Value, depth int, seen map[objKey]an
 		copy(cp, vmList)
 		s.Lists[idx] = cp
 		vmList = cp
-		slot.flags &^= listFlagSharedBacking | listFlagTailOwner
+		slot.flags &^= listBackingFlags
 	} else {
 		slot.flags &^= listFlagTailOwner
 	}
@@ -1846,6 +1869,17 @@ func (s *ObjectStore) syncListFromBridgeVM(ref uint32, goSlice []any, conv func(
 			}
 			converted[i] = val
 		}
+		// Reacquire slot and slice after conv, which may reallocate s.listSlots
+		// or mutate backing state when converting nested host containers.
+		slot = &s.listSlots[idx]
+		vmList = s.Lists[idx]
+		if slot.flags&listFlagSharedBacking != 0 || len(vmList) != len(converted) {
+			dst := make([]Value, len(converted))
+			copy(dst, converted)
+			s.Lists[idx] = dst
+			slot.flags &^= listBackingFlags
+			return nil
+		}
 		copy(vmList, converted)
 		return nil
 	}
@@ -1858,13 +1892,15 @@ func (s *ObjectStore) syncListFromBridgeVM(ref uint32, goSlice []any, conv func(
 		}
 		next[i] = val
 	}
+	// Reacquire slot after conv, as nested container boxing may grow s.listSlots.
+	slot = &s.listSlots[idx]
 	if slot.flags&listFlagHostSync != 0 {
 		s.detachHostListCache(ref, slot.host)
 		slot.flags = 0
 		slot.host = nil
 	}
 	s.Lists[idx] = next
-	slot.flags &^= listFlagArena
+	slot.flags &^= listBackingFlags
 	return nil
 }
 
