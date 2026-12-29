@@ -292,3 +292,125 @@ func TestInnermostScopeRangeMatchesLinearOracle(t *testing.T) {
 	assert.False(t, weird.Functions[0].scopesIndexed)
 	checkProgram("weird_fallback", weird)
 }
+
+func TestDropRawExprArgPosTrimAndDynLocalsReuse(t *testing.T) {
+	t.Run("DropRawExpr_opt_in_and_default_compat", func(t *testing.T) {
+		rb := NewRegistryBuilder()
+		rb.MustRegister(&FunctionSpec{
+			Name:        "keep_raw",
+			MinArgs:     2,
+			MaxArgs:     2,
+			Effects:     EffectPure,
+			DropRawExpr: false,
+			Invoke: func(v *VM, site *CallSite, args []Value, dst []Value) (int, error) {
+				if site.RawExpr == nil {
+					t.Fatal("default DropRawExpr=false must retain RawExpr")
+				}
+				return 0, nil
+			},
+		})
+		rb.MustRegister(&FunctionSpec{
+			Name:        "drop_raw",
+			MinArgs:     2,
+			MaxArgs:     2,
+			Effects:     EffectPure,
+			DropRawExpr: true,
+			Invoke: func(v *VM, site *CallSite, args []Value, dst []Value) (int, error) {
+				if site.RawExpr != nil {
+					t.Fatal("DropRawExpr=true must omit RawExpr")
+				}
+				if site.ArgStartPos(0).Ln != 2 || site.ArgStartPos(1).Ln != 2 {
+					t.Fatalf("unexpected ArgStartPos: %+v %+v", site.ArgStartPos(0), site.ArgStartPos(1))
+				}
+				return 0, nil
+			},
+		})
+		rb.MustRegister(&FunctionSpec{
+			Name:        "keep_raw_invoke",
+			MinArgs:     2,
+			MaxArgs:     2,
+			Effects:     EffectPure,
+			DropRawExpr: false,
+			RawInvoke: func(v *VM, site *CallSite) (int, error) {
+				if site.RawExpr == nil {
+					t.Fatal("default DropRawExpr=false on RawInvoke must retain RawExpr")
+				}
+				return 0, nil
+			},
+		})
+		rb.MustRegister(&FunctionSpec{
+			Name:        "drop_raw_invoke",
+			MinArgs:     2,
+			MaxArgs:     2,
+			Effects:     EffectPure,
+			DropRawExpr: true,
+			RawInvoke: func(v *VM, site *CallSite) (int, error) {
+				if site.RawExpr != nil {
+					t.Fatal("DropRawExpr=true on RawInvoke must omit RawExpr")
+				}
+				if site.ArgStartPos(0).Ln != 4 || site.ArgStartPos(1).Ln != 4 {
+					t.Fatalf("unexpected RawInvoke ArgStartPos: %+v %+v", site.ArgStartPos(0), site.ArgStartPos(1))
+				}
+				return 0, nil
+			},
+		})
+		prog, err := CompileSource("drop_raw.p", "keep_raw(1, 2)\ndrop_raw(10, 20)\nkeep_raw_invoke(3, 4)\ndrop_raw_invoke(30, 40)\n", CompileOptions{
+			Profile:  ProfilePipelineV1,
+			Registry: rb.Build(),
+		})
+		require.NoError(t, err)
+		require.Len(t, prog.CallSites, 4)
+		assert.NotNil(t, prog.CallSites[0].RawExpr)
+		assert.Nil(t, prog.CallSites[0].ArgPos)
+		assert.Nil(t, prog.CallSites[1].RawExpr)
+		assert.Len(t, prog.CallSites[1].ArgPos, 2)
+		assert.Equal(t, prog.CallSites[1].ArgPos[1], prog.CallSites[1].ArgStartPos(1))
+		assert.NotNil(t, prog.CallSites[2].RawExpr)
+		assert.Nil(t, prog.CallSites[2].ArgPos)
+		assert.Nil(t, prog.CallSites[3].RawExpr)
+		assert.Len(t, prog.CallSites[3].ArgPos, 2)
+		assert.Equal(t, prog.CallSites[3].ArgPos[1], prog.CallSites[3].ArgStartPos(1))
+		require.NoError(t, Run(prog, ExecOptions{}))
+	})
+
+	t.Run("dynLocals_reused_zero_alloc_and_isolated", func(t *testing.T) {
+		rb := NewRegistryBuilder()
+		rb.MustRegister(&FunctionSpec{
+			Name:        "set_dyn",
+			MinArgs:     2,
+			MaxArgs:     2,
+			Effects:     EffectPure,
+			DropRawExpr: true,
+			Invoke: func(v *VM, site *CallSite, args []Value, dst []Value) (int, error) {
+				v.SetLocal(args[0].Str, args[1])
+				return 0, nil
+			},
+		})
+		prog, err := CompileSource("dyn_reuse.p", `set_dyn("dyn_a", 42); set_dyn("dyn_b", "ok")`, CompileOptions{
+			Profile:  ProfilePipelineV1,
+			Registry: rb.Build(),
+		})
+		require.NoError(t, err)
+
+		v := Acquire()
+		defer Release(v)
+		require.NoError(t, v.Execute(prog, ExecOptions{}))
+		gotA, ok := v.LocalValue("dyn_a")
+		require.True(t, ok)
+		assert.Equal(t, int64(42), gotA.Int())
+
+		// Reset must clear entries while retaining dynLocals[0] map backing.
+		v.Reset()
+		require.Len(t, v.dynLocals, 1)
+		assert.Empty(t, v.dynLocals[0])
+		assert.False(t, v.hasDynLocals)
+
+		allocs := testing.AllocsPerRun(200, func() {
+			if err := v.Execute(prog, ExecOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			v.Reset()
+		})
+		assert.Equal(t, float64(0), allocs, "warmed SetLocal dynLocals[0] reuse must allocate 0 heap objects")
+	})
+}

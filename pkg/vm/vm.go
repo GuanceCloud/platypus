@@ -1176,10 +1176,24 @@ func (v *VM) resetColdState() {
 	}
 
 	if v.hasDynLocals {
+		var keep0 map[string]dynLocalEntry
+		if len(v.dynLocals) > 0 {
+			if m0 := v.dynLocals[0]; m0 != nil && len(m0) <= 64 {
+				for k := range m0 {
+					delete(m0, k)
+				}
+				keep0 = m0
+			}
+		}
 		for i := range v.dynLocals {
 			v.dynLocals[i] = nil
 		}
-		v.dynLocals = v.dynLocals[:0]
+		if keep0 != nil {
+			v.dynLocals = v.dynLocals[:1]
+			v.dynLocals[0] = keep0
+		} else {
+			v.dynLocals = v.dynLocals[:0]
+		}
 		v.hasDynLocals = false
 	}
 

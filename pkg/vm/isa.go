@@ -246,9 +246,25 @@ type CallSite struct {
 	RetBase   uint16
 	RetCount  uint8
 	ArgCount  uint8
-	ArgNames  []string // non-nil only when named arguments are present
+	ArgNames  []string         // non-nil only when named arguments are present
+	ArgPos    []token.LnColPos // compact per-argument start positions when RawExpr is dropped
 	RawExpr   *ast.CallExpr
 	ConstData any
+}
+
+// ArgStartPos returns the source position of argument idx, consulting compact
+// ArgPos first, then RawExpr.Param[idx] when retained, and finally Pos.
+func (s *CallSite) ArgStartPos(idx int) token.LnColPos {
+	if s == nil {
+		return token.InvalidLnColPos
+	}
+	if idx >= 0 && idx < len(s.ArgPos) {
+		return s.ArgPos[idx]
+	}
+	if s.RawExpr != nil && idx >= 0 && idx < len(s.RawExpr.Param) && s.RawExpr.Param[idx] != nil {
+		return s.RawExpr.Param[idx].StartPos()
+	}
+	return s.Pos
 }
 
 // FunctionProto describes either the top-level script (FnID=0) or a user-defined

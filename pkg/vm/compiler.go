@@ -227,12 +227,21 @@ func CompileAST(name string, stmts ast.Stmts, opts CompileOptions) (*Program, er
 }
 
 func compileASTInternal(name string, stmts ast.Stmts, opts CompileOptions, ssaOut *string) (*Program, error) {
+	initCodeCap := len(stmts) * 8
+	if initCodeCap < 32 {
+		initCodeCap = 32
+	}
+	if initCodeCap > 4096 {
+		initCodeCap = 4096
+	}
 	c := &compiler{
 		prog: &Program{
 			Name:             name,
 			Profile:          opts.Profile,
 			MinLanguageABI:   int(parser.LanguageABILegacy),
 			CompatFloatIntEq: opts.CompatFloatIntEq,
+			Code:             make([]Inst, 0, initCodeCap),
+			Positions:        make([]token.LnColPos, 0, initCodeCap),
 		},
 		opts:         opts,
 		reg:          opts.Registry,
@@ -368,8 +377,52 @@ func compileASTInternal(name string, stmts ast.Stmts, opts CompileOptions, ssaOu
 	for i := range c.prog.Functions {
 		c.prog.Functions[i].buildLocalIndex()
 	}
+	c.prog.trimMemory()
 
 	return c.prog, nil
+}
+
+// trimMemory compacts oversized backing arrays on an immutable compiled Program
+// so resident programs do not retain 2x append-doubled spare capacity.
+func (p *Program) trimMemory() {
+	if cap(p.Code) > len(p.Code)+len(p.Code)/4+8 {
+		cp := make([]Inst, len(p.Code))
+		copy(cp, p.Code)
+		p.Code = cp
+	}
+	if cap(p.Positions) > len(p.Positions)+len(p.Positions)/4+8 {
+		cp := make([]token.LnColPos, len(p.Positions))
+		copy(cp, p.Positions)
+		p.Positions = cp
+	}
+	if cap(p.Consts) > len(p.Consts)+len(p.Consts)/4+8 {
+		cp := make([]Value, len(p.Consts))
+		copy(cp, p.Consts)
+		p.Consts = cp
+	}
+	if cap(p.CallSites) > len(p.CallSites)+len(p.CallSites)/4+8 {
+		cp := make([]CallSite, len(p.CallSites))
+		copy(cp, p.CallSites)
+		p.CallSites = cp
+	}
+	if cap(p.Keys) > len(p.Keys)+len(p.Keys)/4+8 {
+		cp := make([]string, len(p.Keys))
+		copy(cp, p.Keys)
+		p.Keys = cp
+	}
+	for i := range p.Functions {
+		fn := &p.Functions[i]
+		if cap(fn.Locals) > len(fn.Locals)+len(fn.Locals)/4+8 {
+			cp := make([]LocalVarDesc, len(fn.Locals))
+			copy(cp, fn.Locals)
+			fn.Locals = cp
+		}
+		if cap(fn.Scopes) > len(fn.Scopes)+len(fn.Scopes)/4+8 {
+			cp := make([]ScopeRange, len(fn.Scopes))
+			copy(cp, fn.Scopes)
+			fn.Scopes = cp
+		}
+	}
 }
 
 func (c *compiler) markWave1() {
@@ -3745,19 +3798,10 @@ func (c *compiler) compileBuiltinCall(name string, pos token.LnColPos, rawExpr *
 				return err
 			}
 		}
-		if len(c.prog.CallSites) > math.MaxUint16 {
-			return c.compileErr(pos, "call site limit exceeded")
+		siteID, err := c.appendCallSite(name, pos, retBase, retCount, params, nil, rawExpr, constData, spec.DropRawExpr)
+		if err != nil {
+			return err
 		}
-		siteID := uint16(len(c.prog.CallSites))
-		c.prog.CallSites = append(c.prog.CallSites, CallSite{
-			Name:      name,
-			Pos:       pos,
-			RetBase:   retBase,
-			RetCount:  retCount,
-			ArgCount:  uint8(argc),
-			RawExpr:   rawExpr,
-			ConstData: constData,
-		})
 		c.hasRawBuiltins = true
 		c.prog.HasHostCalls = true
 		c.emitDebugHook(DebugHookBuiltinPre, NoReg, builtinID, siteID, pos)
@@ -3803,20 +3847,10 @@ func (c *compiler) compileBuiltinCall(name string, pos token.LnColPos, rawExpr *
 		}
 	}
 
-	if len(c.prog.CallSites) > math.MaxUint16 {
-		return c.compileErr(pos, "call site limit exceeded")
+	siteID, err := c.appendCallSite(name, pos, retBase, retCount, params, argNames, rawExpr, constData, spec.DropRawExpr)
+	if err != nil {
+		return err
 	}
-	siteID := uint16(len(c.prog.CallSites))
-	c.prog.CallSites = append(c.prog.CallSites, CallSite{
-		Name:      name,
-		Pos:       pos,
-		RetBase:   retBase,
-		RetCount:  retCount,
-		ArgCount:  uint8(argc),
-		ArgNames:  argNames,
-		RawExpr:   rawExpr,
-		ConstData: constData,
-	})
 
 	c.prog.HasHostCalls = true
 	c.emitDebugHook(DebugHookBuiltinPre, argBase, builtinID, siteID, pos)
@@ -3824,4 +3858,48 @@ func (c *compiler) compileBuiltinCall(name string, pos token.LnColPos, rawExpr *
 	c.emitDebugHook(DebugHookBuiltinPost, retBase, builtinID, siteID, pos)
 	c.restoreTemp(saved)
 	return nil
+}
+
+func (c *compiler) appendCallSite(
+	name string,
+	pos token.LnColPos,
+	retBase uint16,
+	retCount uint8,
+	params []*ast.Node,
+	argNames []string,
+	rawExpr *ast.CallExpr,
+	constData any,
+	dropRaw bool,
+) (uint16, error) {
+	if len(c.prog.CallSites) > math.MaxUint16 {
+		return 0, c.compileErr(pos, "call site limit exceeded")
+	}
+	siteID := uint16(len(c.prog.CallSites))
+	siteRawExpr := rawExpr
+	var argPos []token.LnColPos
+	if dropRaw {
+		siteRawExpr = nil
+		if len(params) > 0 {
+			argPos = make([]token.LnColPos, len(params))
+			for i, arg := range params {
+				if arg != nil {
+					argPos[i] = arg.StartPos()
+				} else {
+					argPos[i] = pos
+				}
+			}
+		}
+	}
+	c.prog.CallSites = append(c.prog.CallSites, CallSite{
+		Name:      name,
+		Pos:       pos,
+		RetBase:   retBase,
+		RetCount:  retCount,
+		ArgCount:  uint8(len(params)),
+		ArgNames:  argNames,
+		ArgPos:    argPos,
+		RawExpr:   siteRawExpr,
+		ConstData: constData,
+	})
+	return siteID, nil
 }
