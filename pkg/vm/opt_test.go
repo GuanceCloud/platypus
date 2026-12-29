@@ -36,7 +36,14 @@ func countOp(prog *Program, target OpCode) int {
 func assertProgramInvariants(t *testing.T, prog *Program) {
 	t.Helper()
 	require.NotNil(t, prog)
-	require.Equal(t, len(prog.Code), len(prog.Positions), "Code and Positions must have identical lengths")
+	if len(prog.Positions) > 0 {
+		require.Equal(t, len(prog.Code), len(prog.Positions), "dense Positions must match Code length")
+	} else {
+		require.LessOrEqual(t, len(prog.PosTable), len(prog.Code), "RLE PosTable must not exceed Code length")
+		for i := 1; i < len(prog.PosTable); i++ {
+			require.Greater(t, prog.PosTable[i].StartPC, prog.PosTable[i-1].StartPC, "PosTable StartPC must be strictly ascending")
+		}
+	}
 	require.NotEmpty(t, prog.Functions)
 
 	for fnIdx := range prog.Functions {

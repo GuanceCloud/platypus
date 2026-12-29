@@ -604,13 +604,10 @@ func (f *SSAFunc) buildCFG() {
 	// and connect CFG edges.
 	for bi, blk := range f.Blocks {
 		blk.Insts = make([]*SSAInst, 0, int(blk.OrigEndPC-blk.OrigStartPC))
+		curPos := newPosCursor(f.Prog)
 		for pc := blk.OrigStartPC; pc < blk.OrigEndPC; pc++ {
 			raw := code[pc]
-			pos := token.InvalidLnColPos
-			if int(pc) < len(f.Prog.Positions) {
-				pos = f.Prog.Positions[pc]
-			}
-			blk.Insts = append(blk.Insts, liftRawInst(raw, pc, pos))
+			blk.Insts = append(blk.Insts, liftRawInst(raw, pc, curPos.at(pc)))
 		}
 		if len(blk.Insts) == 0 {
 			continue

@@ -1292,10 +1292,7 @@ func (v *VM) ensureIters(needed int) {
 }
 
 func (v *VM) posAt(pc uint32) token.LnColPos {
-	if v.prog != nil && int(pc) < len(v.prog.Positions) {
-		return v.prog.Positions[pc]
-	}
-	return token.InvalidLnColPos
+	return v.prog.PosAt(pc)
 }
 
 func (v *VM) runErr(pc uint32, msg string) error {

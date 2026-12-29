@@ -1971,11 +1971,15 @@ func optimizeProgramSSAInternal(prog *Program, ssaOut *string) (committed bool, 
 	}
 
 	newCode := make([]Inst, 0, totalLen)
-	newPos := make([]token.LnColPos, 0, totalLen)
+	initPosCap := len(prog.PosTable)
+	if initPosCap < 8 {
+		initPosCap = 8
+	}
+	newPosTable := make([]PosSpan, 0, initPosCap)
 	newFuncs := make([]FunctionProto, len(prog.Functions))
 	copy(newFuncs, prog.Functions)
 	oldCode := prog.Code
-	oldPos := prog.Positions
+	curPos := newPosCursor(prog)
 
 	siteShift := 0
 	sliceShift := 0
@@ -2010,8 +2014,8 @@ func optimizeProgramSSAInternal(prog *Program, ssaOut *string) (committed bool, 
 				} else if op == OpLoadConst && int(inst.B()) >= origConstCount {
 					inst = setInstB(inst, uint16(int(inst.B())+constShift))
 				}
+				appendPosSpan(&newPosTable, uint32(len(newCode)), lf.pos[i])
 				newCode = append(newCode, inst)
-				newPos = append(newPos, lf.pos[i])
 			}
 			for _, u := range lf.siteUpdates {
 				sid := u.siteID
@@ -2050,12 +2054,8 @@ func optimizeProgramSSAInternal(prog *Program, ssaOut *string) (committed bool, 
 					}
 					inst = inst.SetC(uint16(absTarget))
 				}
+				appendPosSpan(&newPosTable, uint32(len(newCode)), curPos.at(oldPC))
 				newCode = append(newCode, inst)
-				if int(oldPC) < len(oldPos) {
-					newPos = append(newPos, oldPos[oldPC])
-				} else {
-					newPos = append(newPos, token.InvalidLnColPos)
-				}
 			}
 			fnPCMap[bodyLen] = newStart + uint32(bodyLen)
 		}
@@ -2082,12 +2082,8 @@ func optimizeProgramSSAInternal(prog *Program, ssaOut *string) (committed bool, 
 					}
 					inst = inst.SetC(uint16(absTarget))
 				}
+				appendPosSpan(&newPosTable, uint32(len(newCode)), curPos.at(oldPC))
 				newCode = append(newCode, inst)
-				if int(oldPC) < len(oldPos) {
-					newPos = append(newPos, oldPos[oldPC])
-				} else {
-					newPos = append(newPos, token.InvalidLnColPos)
-				}
 			}
 			if len(fn.DefaultEntryPCs) > 0 {
 				newEntries := make([]uint32, len(fn.DefaultEntryPCs))
@@ -2120,7 +2116,10 @@ func optimizeProgramSSAInternal(prog *Program, ssaOut *string) (committed bool, 
 	prog.ssaPasses = stagedPasses
 	prog.Functions = newFuncs
 	prog.Code = newCode
-	prog.Positions = newPos
+	prog.Positions = nil
+	prog.PosTable = newPosTable
+	prog.posCheckpoints = nil
+	prog.posData = nil
 
 	// Write ssaOut ONLY AFTER transactional commit succeeds so callers never see
 	// uncommitted SSA IR if lowering or program reassembly rolled back.

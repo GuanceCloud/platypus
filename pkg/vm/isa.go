@@ -6,6 +6,7 @@
 package vm
 
 import (
+	"encoding/binary"
 	"math"
 	"sort"
 
@@ -410,6 +411,23 @@ type ConstMap struct {
 	Hash    map[string]Value
 }
 
+// PosSpan records a run of consecutive bytecode instructions starting at
+// StartPC that share the same source line and column.
+type PosSpan struct {
+	StartPC uint32
+	Ln      int32
+	Col     int32
+}
+
+const posTableChunkSize = 64
+
+type posCheckpoint struct {
+	startPC uint32
+	offset  uint32
+	ln      int32
+	col     int32
+}
+
 // Program is an immutable, concurrency-safe compiled bytecode artifact.
 type Program struct {
 	Name             string
@@ -420,18 +438,21 @@ type Program struct {
 	// any builtin, raw-builtin, or script-ref call requiring panic isolation.
 	HasHostCalls bool
 
-	Code       []Inst
-	Positions  []token.LnColPos
-	Consts     []Value
-	ConstLists [][]Value  // immutable hoisted constant list literals
-	ConstSets  []ConstSet // immutable compile-time hash sets for O(1) `in` / `not in`
-	ConstMaps  []ConstMap // immutable hoisted constant scalar map literals
-	MapShapes  []MapShape // immutable static key shapes for literal maps
-	Keys       []string   // static key table (for Input fallback & InputProjection)
-	SliceSpecs []SliceSpec
-	CallSites  []CallSite
-	Builtins   []*FunctionSpec
-	Functions  []FunctionProto
+	Code           []Inst
+	Positions      []token.LnColPos // optional dense positions for hand-assembled programs
+	PosTable       []PosSpan        // transient RLE source positions before compactPosTable
+	posCheckpoints []posCheckpoint  // chunk anchors (1 per 64 spans) into posData
+	posData        []byte           // varint-encoded (dPC, dLn, dCol) deltas between anchors
+	Consts         []Value
+	ConstLists     [][]Value  // immutable hoisted constant list literals
+	ConstSets      []ConstSet // immutable compile-time hash sets for O(1) `in` / `not in`
+	ConstMaps      []ConstMap // immutable hoisted constant scalar map literals
+	MapShapes      []MapShape // immutable static key shapes for literal maps
+	Keys           []string   // static key table (for Input fallback & InputProjection)
+	SliceSpecs     []SliceSpec
+	CallSites      []CallSite
+	Builtins       []*FunctionSpec
+	Functions      []FunctionProto
 
 	Effects    EffectFlags
 	InputKeys  []string // static set of external input keys referenced
@@ -452,6 +473,192 @@ type Program struct {
 
 	// Recorded SSA optimization pass summaries (for DisassembleSSA inspection).
 	ssaPasses []string
+}
+
+// PosAt returns the source position for bytecode instruction pc, consulting
+// dense Positions (for hand-assembled Programs) first, then transient PosTable,
+// and finally the compact checkpointed varint posData table.
+func (p *Program) PosAt(pc uint32) token.LnColPos {
+	if p == nil {
+		return token.InvalidLnColPos
+	}
+	if int(pc) < len(p.Positions) {
+		return p.Positions[pc]
+	}
+	if int(pc) >= len(p.Code) {
+		return token.InvalidLnColPos
+	}
+	if t := p.PosTable; len(t) > 0 {
+		lo, hi := 0, len(t)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if t[mid].StartPC <= pc {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo == 0 {
+			return token.InvalidLnColPos
+		}
+		sp := t[lo-1]
+		return token.LnColPos{Ln: int(sp.Ln), Col: int(sp.Col)}
+	}
+	cps := p.posCheckpoints
+	if len(cps) == 0 {
+		return token.InvalidLnColPos
+	}
+	lo, hi := 0, len(cps)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if cps[mid].startPC <= pc {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == 0 {
+		return token.InvalidLnColPos
+	}
+	cIdx := lo - 1
+	cp := cps[cIdx]
+	curPC := cp.startPC
+	curLn := cp.ln
+	curCol := cp.col
+	off := int(cp.offset)
+	endOff := len(p.posData)
+	if cIdx+1 < len(cps) {
+		endOff = int(cps[cIdx+1].offset)
+	}
+	data := p.posData
+	for off < endOff {
+		dPC, n1 := binary.Uvarint(data[off:endOff])
+		if n1 <= 0 {
+			break
+		}
+		off += n1
+		dLn, n2 := binary.Varint(data[off:endOff])
+		if n2 <= 0 {
+			break
+		}
+		off += n2
+		dCol, n3 := binary.Varint(data[off:endOff])
+		if n3 <= 0 {
+			break
+		}
+		off += n3
+		nextPC := curPC + uint32(dPC)
+		if nextPC > pc {
+			break
+		}
+		curPC = nextPC
+		curLn = int32(int64(curLn) + dLn)
+		curCol = int32(int64(curCol) + dCol)
+	}
+	return token.LnColPos{Ln: int(curLn), Col: int(curCol)}
+}
+
+// compactPosTable encodes p.PosTable into a compact checkpointed varint byte
+// stream (typically ~2-3 bytes/span vs 16 bytes/inst dense Positions) and frees
+// p.PosTable for GC.
+func (p *Program) compactPosTable() {
+	spans := p.PosTable
+	if len(spans) == 0 {
+		p.PosTable = nil
+		return
+	}
+	numChunks := (len(spans) + posTableChunkSize - 1) / posTableChunkSize
+	cps := make([]posCheckpoint, 0, numChunks)
+	buf := make([]byte, 0, len(spans)*3)
+	var scratch [binary.MaxVarintLen64]byte
+
+	for base := 0; base < len(spans); base += posTableChunkSize {
+		end := base + posTableChunkSize
+		if end > len(spans) {
+			end = len(spans)
+		}
+		first := spans[base]
+		cps = append(cps, posCheckpoint{
+			startPC: first.StartPC,
+			offset:  uint32(len(buf)),
+			ln:      first.Ln,
+			col:     first.Col,
+		})
+		prevPC := first.StartPC
+		prevLn := first.Ln
+		prevCol := first.Col
+		for i := base + 1; i < end; i++ {
+			sp := spans[i]
+			n := binary.PutUvarint(scratch[:], uint64(sp.StartPC-prevPC))
+			buf = append(buf, scratch[:n]...)
+			n = binary.PutVarint(scratch[:], int64(sp.Ln)-int64(prevLn))
+			buf = append(buf, scratch[:n]...)
+			n = binary.PutVarint(scratch[:], int64(sp.Col)-int64(prevCol))
+			buf = append(buf, scratch[:n]...)
+			prevPC = sp.StartPC
+			prevLn = sp.Ln
+			prevCol = sp.Col
+		}
+	}
+
+	if cap(buf) > len(buf)+len(buf)/4+8 {
+		exact := make([]byte, len(buf))
+		copy(exact, buf)
+		buf = exact
+	}
+	p.posCheckpoints = cps
+	p.posData = buf
+	p.PosTable = nil
+}
+
+func appendPosSpan(dst *[]PosSpan, pc uint32, pos token.LnColPos) {
+	ln := int32(pos.Ln)
+	col := int32(pos.Col)
+	s := *dst
+	if n := len(s); n > 0 && s[n-1].Ln == ln && s[n-1].Col == col {
+		return
+	}
+	*dst = append(s, PosSpan{StartPC: pc, Ln: ln, Col: col})
+}
+
+func truncatePosTable(dst *[]PosSpan, newCodeLen uint32) {
+	s := *dst
+	for len(s) > 0 && s[len(s)-1].StartPC >= newCodeLen {
+		s = s[:len(s)-1]
+	}
+	*dst = s
+}
+
+type posCursor struct {
+	prog      *Program
+	positions []token.LnColPos
+	table     []PosSpan
+	idx       int
+}
+
+func newPosCursor(p *Program) posCursor {
+	if p == nil {
+		return posCursor{}
+	}
+	return posCursor{prog: p, positions: p.Positions, table: p.PosTable}
+}
+
+func (c *posCursor) at(pc uint32) token.LnColPos {
+	if int(pc) < len(c.positions) {
+		return c.positions[pc]
+	}
+	t := c.table
+	n := len(t)
+	if n == 0 {
+		return c.prog.PosAt(pc)
+	}
+	for c.idx+1 < n && t[c.idx+1].StartPC <= pc {
+		c.idx++
+	}
+	if t[c.idx].StartPC > pc {
+		return token.InvalidLnColPos
+	}
+	return token.LnColPos{Ln: int(t[c.idx].Ln), Col: int(t[c.idx].Col)}
 }
 
 // AllKeys returns the sorted deduplicated union of InputKeys and OutputKeys.

@@ -1924,9 +1924,13 @@ func compactReachable(prog *Program) bool {
 	}
 	pcMap[n] = nextPC
 
-	// Compact Code and Positions in-place: w <= i always holds since we only drop instructions.
-	positions := prog.Positions
-	posLen := len(positions)
+	// Compact Code in-place and rebuild compact RLE PosTable in a single O(n) pass.
+	curPos := newPosCursor(prog)
+	initPosCap := len(prog.PosTable)
+	if initPosCap < 8 {
+		initPosCap = 8
+	}
+	newPosTable := make([]PosSpan, 0, initPosCap)
 	w := 0
 	for i := 0; i < n; i++ {
 		if flags[i]&flagKeep == 0 {
@@ -1937,26 +1941,14 @@ func compactReachable(prog *Program) bool {
 			inst = inst.SetC(uint16(pcMap[inst.C()]))
 		}
 		code[w] = inst
-		if w < posLen {
-			if i < posLen {
-				positions[w] = positions[i]
-			} else {
-				positions[w] = token.InvalidLnColPos
-			}
-		}
+		appendPosSpan(&newPosTable, uint32(w), curPos.at(uint32(i)))
 		w++
 	}
 	prog.Code = code[:w]
-	if posLen >= w {
-		prog.Positions = positions[:w]
-	} else {
-		newPos := make([]token.LnColPos, w)
-		copy(newPos, positions[:posLen])
-		for i := posLen; i < w; i++ {
-			newPos[i] = token.InvalidLnColPos
-		}
-		prog.Positions = newPos
-	}
+	prog.Positions = nil
+	prog.PosTable = newPosTable
+	prog.posCheckpoints = nil
+	prog.posData = nil
 
 	remapFunctionsMetadata(prog, pcMap)
 	return true
@@ -2244,11 +2236,14 @@ func inlineSmallLeafFns(prog *Program) bool {
 	}
 
 	oldCode := prog.Code
-	oldPos := prog.Positions
 	n := len(oldCode)
 	pcMap := make([]uint32, n+1)
 	newCode := make([]Inst, 0, n+64)
-	newPos := make([]token.LnColPos, 0, n+64)
+	initPosCap := len(prog.PosTable)
+	if initPosCap < 16 {
+		initPosCap = 16
+	}
+	newPosTable := make([]PosSpan, 0, initPosCap)
 	callerJumps := make([]pendingJump, 0, 32)
 	inlinedAny := false
 	totalGrowth := 0
@@ -2256,10 +2251,11 @@ func inlineSmallLeafFns(prog *Program) bool {
 	emitNew := func(inst Inst, pos token.LnColPos) int {
 		idx := len(newCode)
 		newCode = append(newCode, inst)
-		newPos = append(newPos, pos)
+		appendPosSpan(&newPosTable, uint32(idx), pos)
 		return idx
 	}
 
+	curPos := newPosCursor(prog)
 	for fnIdx := range prog.Functions {
 		fnStart, fnEnd := funcCodeBounds(prog, fnIdx)
 		_, bodyEnd := funcBodyBounds(prog, fnIdx)
@@ -2268,10 +2264,7 @@ func inlineSmallLeafFns(prog *Program) bool {
 		for pc := fnStart; pc < fnEnd; pc++ {
 			pcMap[pc] = uint32(len(newCode))
 			inst := oldCode[pc]
-			pos := token.InvalidLnColPos
-			if int(pc) < len(oldPos) {
-				pos = oldPos[pc]
-			}
+			pos := curPos.at(pc)
 
 			if pc < bodyEnd && inst.Op() == OpCallFn {
 				calleeID := int(inst.B())
@@ -2339,10 +2332,7 @@ func inlineSmallLeafFns(prog *Program) bool {
 							calleeMap[k] = uint32(len(newCode))
 							cPC := cand.startPC + uint32(k)
 							cInst := oldCode[cPC]
-							cPos := pos
-							if int(cPC) < len(oldPos) {
-								cPos = oldPos[cPC]
-							}
+							cPos := prog.PosAt(cPC)
 
 							if cInst.Op() == OpReturn {
 								nRet := int(cInst.B())
@@ -2383,7 +2373,7 @@ func inlineSmallLeafFns(prog *Program) bool {
 							if !okShift {
 								// Should never happen for analyzed candidates; abort inline of this call.
 								newCode = newCode[:startOut]
-								newPos = newPos[:startOut]
+								truncatePosTable(&newPosTable, uint32(startOut))
 								prog.SliceSpecs = prog.SliceSpecs[:savedSliceSpecs]
 								caller.MaxRegs = baseOff
 								goto emitOriginal
@@ -2434,6 +2424,9 @@ func inlineSmallLeafFns(prog *Program) bool {
 	}
 	remapFunctionsMetadata(prog, pcMap)
 	prog.Code = newCode
-	prog.Positions = newPos
+	prog.Positions = nil
+	prog.PosTable = newPosTable
+	prog.posCheckpoints = nil
+	prog.posData = nil
 	return true
 }

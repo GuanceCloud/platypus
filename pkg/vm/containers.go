@@ -31,9 +31,11 @@ const (
 )
 
 const (
-	listFlagArena    uint8 = 1 << 0 // Lists[idx] points into ObjectStore.listArena
-	listFlagHost     uint8 = 1 << 1 // lazy host-backed: read/write directly on listSlot.host ([]any); Lists[idx] is nil
-	listFlagHostSync uint8 = 1 << 2 // materialized via GetList/toAnyForHostWrite: Lists[idx] synced with listSlot.host
+	listFlagArena         uint8 = 1 << 0 // Lists[idx] points into ObjectStore.listArena
+	listFlagHost          uint8 = 1 << 1 // lazy host-backed: read/write directly on listSlot.host ([]any); Lists[idx] is nil
+	listFlagHostSync      uint8 = 1 << 2 // materialized via GetList/toAnyForHostWrite: Lists[idx] synced with listSlot.host
+	listFlagTailOwner     uint8 = 1 << 3 // owns spare capacity [len:cap] of Lists[idx] for O(1) amortized AppendList
+	listFlagSharedBacking uint8 = 1 << 4 // Lists[idx] shares backing array prefix with another listSlot; detach before in-place write
 )
 
 type listSlot struct {
@@ -309,6 +311,13 @@ func (s *ObjectStore) listSetElem(ref uint32, rawIdx int64, val Value) error {
 	}
 	if idx < 0 || idx >= len(list) {
 		return fmt.Errorf("list index out of range: %d", rawIdx)
+	}
+	if slot.flags&listFlagSharedBacking != 0 {
+		cp := make([]Value, len(list))
+		copy(cp, list)
+		s.Lists[idxSlot] = cp
+		list = cp
+		slot.flags &^= listFlagSharedBacking | listFlagTailOwner
 	}
 	if slot.flags&listFlagHostSync != 0 && idx < len(slot.host) {
 		host := slot.host
@@ -1376,6 +1385,15 @@ func (s *ObjectStore) toAnyForHostWrite(val Value, depth int, seen map[objKey]an
 		return s.syncListSlotToHost(idx, depth, seen)
 	}
 	vmList := s.Lists[idx]
+	if slot.flags&listFlagSharedBacking != 0 {
+		cp := make([]Value, len(vmList))
+		copy(cp, vmList)
+		s.Lists[idx] = cp
+		vmList = cp
+		slot.flags &^= listFlagSharedBacking | listFlagTailOwner
+	} else {
+		slot.flags &^= listFlagTailOwner
+	}
 	out := make([]any, len(vmList))
 	if seen == nil {
 		seen = make(map[objKey]any, 4)
