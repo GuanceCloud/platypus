@@ -7,22 +7,62 @@ package vm
 
 import (
 	"math"
+	"sync"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/token"
 )
 
 const (
-	constSetMinLen      = 8
-	maxFoldStringBytes  = 4096
-	maxInlineInsts      = 16
-	maxInlineCallerRegs = 1024
-	maxInlineCodeGrowth = 2048
-	maxOptRounds        = 3
-	maxPostSSARounds    = 2
-	maxJumpChainHops    = 64
-	maxOptDataflowBytes = 2 << 20 // 2 MiB cap matching SSA's dense interference matrix budget
+	constSetMinLen             = 8
+	maxFoldStringBytes         = 4096
+	maxInlineInsts             = 16
+	maxInlineCallerRegs        = 1024
+	maxInlineCodeGrowth        = 2048
+	maxOptRounds               = 3
+	maxPostSSARounds           = 2
+	maxJumpChainHops           = 64
+	maxOptDataflowBytes        = 2 << 20 // 2 MiB cap matching SSA's dense interference matrix budget
+	maxPooledLivenessSlabWords = 65536   // 512 KiB pooled slab cap per worker
+	maxPooledOptBlocks         = 2048
+	maxPooledJumpTargets       = 65536
 )
+
+type optLivenessScratch struct {
+	blocks      []liveBlock
+	slab        []uint64
+	stepScratch []uint64
+	targets     []bool
+}
+
+var optLivenessScratchPool = sync.Pool{
+	New: func() any {
+		return &optLivenessScratch{}
+	},
+}
+
+func acquireOptLivenessScratch() *optLivenessScratch {
+	return optLivenessScratchPool.Get().(*optLivenessScratch)
+}
+
+func releaseOptLivenessScratch(sc *optLivenessScratch) {
+	if sc == nil {
+		return
+	}
+	if cap(sc.slab) > maxPooledLivenessSlabWords {
+		sc.slab = nil
+	}
+	if cap(sc.blocks) > maxPooledOptBlocks {
+		sc.blocks = nil
+	}
+	if cap(sc.stepScratch) > 4096 {
+		sc.stepScratch = nil
+	}
+	if cap(sc.targets) > maxPooledJumpTargets {
+		sc.targets = nil
+	}
+	optLivenessScratchPool.Put(sc)
+}
 
 // tryFoldConstExpr evaluates a pure constant AST expression at compile time,
 // preserving all runtime errors (division/modulo by zero, invalid operand types,
@@ -430,7 +470,20 @@ func funcBodyBounds(prog *Program, fnIdx int) (uint32, uint32) {
 }
 
 func computeJumpTargets(prog *Program) []bool {
-	targets := make([]bool, len(prog.Code))
+	return computeJumpTargetsInto(prog, nil)
+}
+
+func computeJumpTargetsInto(prog *Program, buf []bool) []bool {
+	n := len(prog.Code)
+	var targets []bool
+	if cap(buf) >= n {
+		targets = buf[:n]
+		for i := 0; i < n; i++ {
+			targets[i] = false
+		}
+	} else {
+		targets = make([]bool, n)
+	}
 	for i := range prog.Functions {
 		st := int(prog.Functions[i].StartPC)
 		if st >= 0 && st < len(targets) {
@@ -658,7 +711,10 @@ func reachableWithoutDef(code []Inst, fnStart, fnEnd uint32, skipRel int) []bool
 func foldConstBranchesAndTypes(prog *Program, allowGlobalDom bool) bool {
 	changed := false
 	code := prog.Code
-	targets := computeJumpTargets(prog)
+	sc := acquireOptLivenessScratch()
+	defer releaseOptLivenessScratch(sc)
+	sc.targets = computeJumpTargetsInto(prog, sc.targets)
+	targets := sc.targets
 
 	for fnIdx := range prog.Functions {
 		fnStart, fnEnd := funcBodyBounds(prog, fnIdx)
@@ -1309,6 +1365,29 @@ func findLiveBlock(blocks []liveBlock, rel int32) int32 {
 // granularity, returning the ordered basic blocks and their liveOut bitsets.
 // Memory scales with O(numBlocks * numWords) rather than O(fnLen * numWords).
 func computeFuncBlockLiveness(prog *Program, fnIdx int, targets []bool) ([]liveBlock, []regBitset, int, bool) {
+	var sc optLivenessScratch
+	blocks, slab, numWords, ok := computeFuncBlockLivenessFlat(prog, fnIdx, targets, &sc)
+	if !ok {
+		return nil, nil, 0, false
+	}
+	numBlocks := len(blocks)
+	blkLiveOut := make([]regBitset, numBlocks)
+	stride := 4 * numWords
+	for b := 0; b < numBlocks; b++ {
+		outOff := b*stride + 3*numWords
+		blkLiveOut[b] = regBitset{words: slab[outOff : outOff+numWords]}
+	}
+	return blocks, blkLiveOut, numWords, true
+}
+
+// computeFuncBlockLivenessFlat computes backward register liveness into a flat
+// pooled slab with layout per block b:
+//
+//	[b*4*numWords .. +numWords)         = blkUse[b]
+//	[b*4*numWords+numWords .. +2*W)     = blkDef[b]
+//	[b*4*numWords+2*numWords .. +3*W)   = blkLiveIn[b]
+//	[b*4*numWords+3*numWords .. +4*W)   = blkLiveOut[b]
+func computeFuncBlockLivenessFlat(prog *Program, fnIdx int, targets []bool, sc *optLivenessScratch) ([]liveBlock, []uint64, int, bool) {
 	fnStart, fnEnd := funcBodyBounds(prog, fnIdx)
 	fnLen := int(fnEnd - fnStart)
 	if fnLen <= 0 {
@@ -1322,12 +1401,15 @@ func computeFuncBlockLiveness(prog *Program, fnIdx int, targets []bool) ([]liveB
 	}
 
 	code := prog.Code
-	// Partition [fnStart, fnEnd) into basic blocks.
-	initBlocks := fnLen
-	if initBlocks > 32 {
-		initBlocks = 32
+	// Partition [fnStart, fnEnd) into basic blocks, reusing sc.blocks.
+	blocks := sc.blocks[:0]
+	if cap(blocks) < 32 {
+		initBlocks := fnLen
+		if initBlocks > 32 {
+			initBlocks = 32
+		}
+		blocks = make([]liveBlock, 0, initBlocks)
 	}
-	blocks := make([]liveBlock, 0, initBlocks)
 	blkStart := int32(0)
 	for rel := 0; rel < fnLen; rel++ {
 		if rel > int(blkStart) && targets[fnStart+uint32(rel)] {
@@ -1343,6 +1425,7 @@ func computeFuncBlockLiveness(prog *Program, fnIdx int, targets []bool) ([]liveB
 	if int(blkStart) < fnLen {
 		blocks = append(blocks, liveBlock{startRel: blkStart, endRel: int32(fnLen), jumpSucc: -1, fallSucc: -1})
 	}
+	sc.blocks = blocks
 	numBlocks := len(blocks)
 	if numBlocks == 0 {
 		return nil, nil, 0, false
@@ -1369,23 +1452,25 @@ func computeFuncBlockLiveness(prog *Program, fnIdx int, targets []bool) ([]liveB
 		}
 	}
 
-	slab := make([]uint64, (4*numBlocks+2)*numWords)
-	blkUse := make([]regBitset, numBlocks)
-	blkDef := make([]regBitset, numBlocks)
-	blkLiveIn := make([]regBitset, numBlocks)
-	blkLiveOut := make([]regBitset, numBlocks)
+	needWords := (4*numBlocks + 2) * numWords
+	var slab []uint64
+	if cap(sc.slab) >= needWords {
+		slab = sc.slab[:needWords]
+		for i := range slab {
+			slab[i] = 0
+		}
+	} else {
+		slab = make([]uint64, needWords)
+		sc.slab = slab
+	}
+	stride := 4 * numWords
 	stepUse := regBitset{words: slab[4*numBlocks*numWords : (4*numBlocks+1)*numWords]}
 	stepDef := regBitset{words: slab[(4*numBlocks+1)*numWords : (4*numBlocks+2)*numWords]}
 
 	for b := 0; b < numBlocks; b++ {
-		base := b * 4 * numWords
-		blkUse[b] = regBitset{words: slab[base : base+numWords]}
-		blkDef[b] = regBitset{words: slab[base+numWords : base+2*numWords]}
-		blkLiveIn[b] = regBitset{words: slab[base+2*numWords : base+3*numWords]}
-		blkLiveOut[b] = regBitset{words: slab[base+3*numWords : base+4*numWords]}
-
-		useW := blkUse[b].words
-		defW := blkDef[b].words
+		base := b * stride
+		useW := slab[base : base+numWords]
+		defW := slab[base+numWords : base+2*numWords]
 		for rel := int(blocks[b].startRel); rel < int(blocks[b].endRel); rel++ {
 			for w := 0; w < numWords; w++ {
 				stepUse.words[w] = 0
@@ -1410,15 +1495,26 @@ func computeFuncBlockLiveness(prog *Program, fnIdx int, targets []bool) ([]liveB
 			blk := &blocks[b]
 			lastInst := code[fnStart+uint32(blk.endRel-1)]
 			lastOp := lastInst.Op()
-			outW := blkLiveOut[b].words
-			inW := blkLiveIn[b].words
-			useW := blkUse[b].words
-			defW := blkDef[b].words
+			base := b * stride
+			useW := slab[base : base+numWords]
+			defW := slab[base+numWords : base+2*numWords]
+			inW := slab[base+2*numWords : base+3*numWords]
+			outW := slab[base+3*numWords : base+4*numWords]
+
+			var fallInW, jumpInW []uint64
+			if blk.fallSucc >= 0 {
+				fb := int(blk.fallSucc)*stride + 2*numWords
+				fallInW = slab[fb : fb+numWords]
+			}
+			if blk.jumpSucc >= 0 {
+				jb := int(blk.jumpSucc)*stride + 2*numWords
+				jumpInW = slab[jb : jb+numWords]
+			}
 
 			for w := 0; w < numWords; w++ {
 				var newOut uint64
-				if blk.fallSucc >= 0 {
-					fallW := blkLiveIn[blk.fallSucc].words[w]
+				if fallInW != nil {
+					fallW := fallInW[w]
 					if lastOp == OpForIterNxt || lastOp == OpForIterNxtKV {
 						regB := lastInst.B()
 						if int(regB)>>6 == w {
@@ -1430,8 +1526,8 @@ func computeFuncBlockLiveness(prog *Program, fnIdx int, targets []bool) ([]liveB
 					}
 					newOut |= fallW
 				}
-				if blk.jumpSucc >= 0 {
-					newOut |= blkLiveIn[blk.jumpSucc].words[w]
+				if jumpInW != nil {
+					newOut |= jumpInW[w]
 				}
 				if newOut != outW[w] {
 					outW[w] = newOut
@@ -1446,7 +1542,7 @@ func computeFuncBlockLiveness(prog *Program, fnIdx int, targets []bool) ([]liveB
 		}
 	}
 
-	return blocks, blkLiveOut, numWords, true
+	return blocks, slab, numWords, true
 }
 
 func rewriteInstReads(inst Inst, copyOf map[uint16]uint16) (Inst, bool) {
@@ -1523,7 +1619,10 @@ func rewriteInstReads(inst Inst, copyOf map[uint16]uint16) (Inst, bool) {
 func peepholeAndCopyProp(prog *Program) bool {
 	changed := false
 	code := prog.Code
-	targets := computeJumpTargets(prog)
+	sc := acquireOptLivenessScratch()
+	defer releaseOptLivenessScratch(sc)
+	sc.targets = computeJumpTargetsInto(prog, sc.targets)
+	targets := sc.targets
 
 	for fnIdx := range prog.Functions {
 		fnStart, fnEnd := funcBodyBounds(prog, fnIdx)
@@ -1591,17 +1690,26 @@ func peepholeAndCopyProp(prog *Program) bool {
 		}
 	}
 
-	if fuseAdjacentMovesWithTargets(prog, targets) {
+	if fuseAdjacentMovesWithScratch(prog, targets, sc) {
 		changed = true
 	}
 	return changed
 }
 
 func fuseAdjacentMoves(prog *Program) bool {
-	return fuseAdjacentMovesWithTargets(prog, computeJumpTargets(prog))
+	sc := acquireOptLivenessScratch()
+	defer releaseOptLivenessScratch(sc)
+	sc.targets = computeJumpTargetsInto(prog, sc.targets)
+	return fuseAdjacentMovesWithScratch(prog, sc.targets, sc)
 }
 
 func fuseAdjacentMovesWithTargets(prog *Program, targets []bool) bool {
+	sc := acquireOptLivenessScratch()
+	defer releaseOptLivenessScratch(sc)
+	return fuseAdjacentMovesWithScratch(prog, targets, sc)
+}
+
+func fuseAdjacentMovesWithScratch(prog *Program, targets []bool, sc *optLivenessScratch) bool {
 	changed := false
 	code := prog.Code
 
@@ -1612,14 +1720,21 @@ func fuseAdjacentMovesWithTargets(prog *Program, targets []bool) bool {
 		}
 		proto := &prog.Functions[fnIdx]
 		isTop := fnIdx == 0
-		blocks, blkLiveOut, numWords, ok := computeFuncBlockLiveness(prog, fnIdx, targets)
+		blocks, slab, numWords, ok := computeFuncBlockLivenessFlat(prog, fnIdx, targets, sc)
 		if !ok {
 			continue
 		}
 
 		// Reusable 4*numWords scratch for backward per-block liveness sweep:
 		// live holds liveOut[rel], nextLive holds liveOut[rel+1] within the block.
-		scratch := make([]uint64, 4*numWords)
+		needStep := 4 * numWords
+		var scratch []uint64
+		if cap(sc.stepScratch) >= needStep {
+			scratch = sc.stepScratch[:needStep]
+		} else {
+			scratch = make([]uint64, needStep)
+			sc.stepScratch = scratch
+		}
 		live := regBitset{words: scratch[:numWords]}
 		nextLive := regBitset{words: scratch[numWords : 2*numWords]}
 		stepUse := regBitset{words: scratch[2*numWords : 3*numWords]}
@@ -1639,10 +1754,12 @@ func fuseAdjacentMovesWithTargets(prog *Program, targets []bool) bool {
 			}
 		}
 
+		stride := 4 * numWords
 		for b := range blocks {
 			startRel := int(blocks[b].startRel)
 			endRel := int(blocks[b].endRel)
-			copy(live.words, blkLiveOut[b].words)
+			outOff := b*stride + 3*numWords
+			copy(live.words, slab[outOff:outOff+numWords])
 
 			for rel := endRel - 1; rel >= startRel; rel-- {
 				pc := fnStart + uint32(rel)

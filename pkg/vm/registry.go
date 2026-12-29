@@ -73,10 +73,16 @@ type FunctionSpec struct {
 	// barriers. Honored only for direct OpCallBuiltin calls when Invoke != nil
 	// and RawInvoke == nil.
 	NoLocalMutation bool
-	ArgModes        []ArgEvalMode
-	Check           func(ctx *CompileContext, expr *ast.CallExpr) (constData any, err error)
-	Invoke          BuiltinFunc
-	RawInvoke       RawBuiltinFunc
+	// DropRawExpr allows the compiler to omit CallSite.RawExpr for Tier 1
+	// Invoke calls (when Invoke != nil and RawInvoke == nil), retaining only
+	// compact CallSite.ArgPos positions so compiled Programs do not pin call
+	// argument AST subtrees in resident memory. Defaults to false for full
+	// backward compatibility with callers that inspect CallSite.RawExpr.
+	DropRawExpr bool
+	ArgModes    []ArgEvalMode
+	Check       func(ctx *CompileContext, expr *ast.CallExpr) (constData any, err error)
+	Invoke      BuiltinFunc
+	RawInvoke   RawBuiltinFunc
 
 	legacyKind    uint8
 	legacyV1Call  runtime.FuncCall
