@@ -351,6 +351,54 @@ func (s *ObjectStore) PutListCopy(src []Value) uint32 {
 	return ref
 }
 
+// AppendList returns a new independent KindList Value containing all elements
+// of v followed by elem. Sequential append chains reuse owned spare capacity in
+// O(1) amortized time via tail-ownership transfer while detaching shared backing
+// arrays on any element mutation or alias append, preserving 100% isolation.
+func (s *ObjectStore) AppendList(v Value, elem Value) (Value, bool) {
+	if v.Kind != KindList {
+		return Value{}, false
+	}
+	if v.Flags&ValueFlagConstList == 0 && v.Ref > 0 && int(v.Ref) <= len(s.listSlots) {
+		idx := v.Ref - 1
+		slot := &s.listSlots[idx]
+		if slot.flags&(listFlagHost|listFlagHostSync|listFlagArena) == 0 && slot.flags&listFlagTailOwner != 0 {
+			src := s.Lists[idx]
+			if len(src) < cap(src) {
+				slot.flags = (slot.flags &^ listFlagTailOwner) | listFlagSharedBacking
+				next := src[:len(src)+1]
+				next[len(src)] = elem
+				s.Lists = append(s.Lists, next)
+				s.listSlots = append(s.listSlots, listSlot{flags: listFlagTailOwner | listFlagSharedBacking})
+				s.dirty = true
+				return ListRefValue(uint32(len(s.Lists))), true
+			}
+		}
+	}
+	src, ok := s.ListReadOnly(v)
+	if !ok {
+		return Value{}, false
+	}
+	n := len(src)
+	newCap := n + 1
+	if newCap < 4 {
+		newCap = 4
+	} else if n < 1024 {
+		if n*2 > newCap {
+			newCap = n * 2
+		}
+	} else {
+		newCap = n + n/4 + 1
+	}
+	dst := make([]Value, n+1, newCap)
+	copy(dst, src)
+	dst[n] = elem
+	s.Lists = append(s.Lists, dst)
+	s.listSlots = append(s.listSlots, listSlot{flags: listFlagTailOwner})
+	s.dirty = true
+	return ListRefValue(uint32(len(s.Lists))), true
+}
+
 func (s *ObjectStore) AllocList(initCap int) (uint32, []Value) {
 	var list []Value
 	if initCap > 0 {
@@ -391,12 +439,12 @@ func (s *ObjectStore) GetList(ref uint32) ([]Value, bool) {
 		}
 		return mat, true
 	}
-	if slot.flags&listFlagArena != 0 {
+	if slot.flags&(listFlagArena|listFlagSharedBacking) != 0 {
 		orig := s.Lists[idx]
 		cp := make([]Value, len(orig))
 		copy(cp, orig)
 		s.Lists[idx] = cp
-		slot.flags &^= listFlagArena
+		slot.flags &^= listFlagArena | listFlagSharedBacking | listFlagTailOwner
 		return cp, true
 	}
 	return s.Lists[idx], true
@@ -449,7 +497,7 @@ func (s *ObjectStore) setListChecked(ref uint32, list []Value) error {
 		slot.host = nil
 	}
 	s.Lists[idx] = list
-	slot.flags &^= listFlagArena
+	slot.flags &^= listFlagArena | listFlagSharedBacking | listFlagTailOwner
 	return nil
 }
 

@@ -823,24 +823,26 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 	}
 
 	newCode := make([]Inst, 0, origLen*2)
-	newPos := make([]token.LnColPos, 0, origLen*2)
+	initPosCap := len(prog.PosTable)
+	if initPosCap < 16 {
+		initPosCap = 16
+	}
+	newPosTable := make([]PosSpan, 0, initPosCap)
 	newTrampolineOwner1 := make([]uint32, 0, origLen*2)
 	pcMap := make([]uint32, origLen+1)
 	fnEntryPC := make(map[uint16]uint32, len(prog.Functions))
 
 	emitInst := func(in Inst, pos token.LnColPos, trampOwner1 uint32) {
+		appendPosSpan(&newPosTable, uint32(len(newCode)), pos)
 		newCode = append(newCode, in)
-		newPos = append(newPos, pos)
 		newTrampolineOwner1 = append(newTrampolineOwner1, trampOwner1)
 	}
 
+	curPos := newPosCursor(prog)
 	prevLine := -1
 	for oldPC := 0; oldPC < origLen; oldPC++ {
 		inst := prog.Code[oldPC]
-		pos := token.InvalidLnColPos
-		if oldPC < len(prog.Positions) {
-			pos = prog.Positions[oldPC]
-		}
+		pos := curPos.at(uint32(oldPC))
 		trampOwner1 := trampolineOwner1[oldPC]
 
 		isFnStart := false
@@ -985,7 +987,11 @@ func instrumentForDebugRec(prog *Program, visited map[*Program]*Program) (*Progr
 
 	cp := *prog
 	cp.Code = newCode
-	cp.Positions = newPos
+	cp.Positions = nil
+	cp.PosTable = newPosTable
+	cp.posCheckpoints = nil
+	cp.posData = nil
+	cp.compactPosTable()
 	cp.Functions = newFuncs
 	visited[prog] = &cp
 
@@ -1525,12 +1531,10 @@ func frameFnName(prog *Program, fnID uint32) string {
 func currentLocation(v *VM, curPC uint32) (script, fnName string, line, col int) {
 	if v.prog != nil {
 		script = v.prog.Name
-		if int(curPC) < len(v.prog.Positions) {
-			pos := v.prog.Positions[curPC]
-			if pos.Ln > 0 {
-				line = pos.Ln
-				col = pos.Col
-			}
+		pos := v.prog.PosAt(curPC)
+		if pos.Ln > 0 {
+			line = pos.Ln
+			col = pos.Col
 		}
 	}
 	if len(v.frames) > 0 {
@@ -1555,12 +1559,10 @@ func buildDebugFrames(v *VM) []DebugFrame {
 		var line, col int
 		if prog != nil {
 			script = prog.Name
-			if int(pc) < len(prog.Positions) {
-				pos := prog.Positions[pc]
-				if pos.Ln > 0 {
-					line = pos.Ln
-					col = pos.Col
-				}
+			pos := prog.PosAt(pc)
+			if pos.Ln > 0 {
+				line = pos.Ln
+				col = pos.Col
 			}
 		}
 		out = append(out, DebugFrame{

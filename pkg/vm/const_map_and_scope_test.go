@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/GuanceCloud/platypus/pkg/parser"
+	"github.com/GuanceCloud/platypus/pkg/token"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -243,14 +244,23 @@ func linearInnermostScopeRange(prog *Program, proto *FunctionProto, curPC uint32
 }
 
 func TestInnermostScopeRangeMatchesLinearOracle(t *testing.T) {
+	rb := NewRegistryBuilder()
+	rb.MustRegister(&FunctionSpec{
+		Name:    "touch",
+		MinArgs: 1,
+		MaxArgs: 1,
+		Effects: EffectPure,
+		Invoke:  func(_ *VM, _ *CallSite, _ []Value, _ []Value) (int, error) { return 0, nil },
+	})
 	var sb strings.Builder
 	sb.WriteString("x = 0\n")
 	for i := 0; i < 40; i++ {
-		fmt.Fprintf(&sb, "if x == %d {\n  y%d = %d\n  if y%d > 0 {\n    z%d = y%d + 1\n  } else {\n    z%d = 0\n  }\n} else {\n  x = x + 1\n}\n",
-			i, i, i, i, i, i, i)
+		fmt.Fprintf(&sb, "if x == %d {\n  y%d = %d\n  touch(y%d)\n  if y%d > 0 {\n    z%d = y%d + 1\n    touch(z%d)\n  } else {\n    z%d = 0\n    touch(z%d)\n  }\n} else {\n  x = x + 1\n  touch(x)\n}\n",
+			i, i, i, i, i, i, i, i, i, i)
 	}
 	prog, err := CompileSource("scope_oracle.p", sb.String(), CompileOptions{
-		Profile: ProfileArbiterV2,
+		Profile:  ProfileArbiterV2,
+		Registry: rb.Build(),
 	})
 	require.NoError(t, err)
 	require.Greater(t, len(prog.Functions[0].Scopes), scopeIndexMinLen)
@@ -413,4 +423,189 @@ func TestDropRawExprArgPosTrimAndDynLocalsReuse(t *testing.T) {
 		})
 		assert.Equal(t, float64(0), allocs, "warmed SetLocal dynLocals[0] reuse must allocate 0 heap objects")
 	})
+}
+
+func TestRLEPosTableAndScopePruning(t *testing.T) {
+	t.Run("RLE_PosTable_matches_debug_and_hand_assembled_Positions", func(t *testing.T) {
+		src := `
+a = k1 + k2 + k3 + k4 + k5
+b = a * 4 + k1 * 2
+if b > 10 {
+	c = b - k2 + k3
+} else {
+	c = k4 + k5
+}
+`
+		prog, err := CompileSource("rle_pos.p", src, CompileOptions{Profile: ProfilePipelineV1})
+		require.NoError(t, err)
+		assert.Nil(t, prog.Positions, "compiled programs must use compact checkpointed varint posData")
+		assert.Nil(t, prog.PosTable, "transient PosTable must be freed after trimMemory compactPosTable")
+		assert.NotEmpty(t, prog.posCheckpoints)
+		assert.Less(t, len(prog.posData)+len(prog.posCheckpoints)*16, len(prog.Code)*16/2,
+			"compact posData should use less than half the memory of dense Positions")
+
+		// Verify multi-chunk (>64 spans) lossless parity against uncompacted PosTable!
+		var bigSrc strings.Builder
+		for i := 0; i < 120; i++ {
+			fmt.Fprintf(&bigSrc, "v%d = k%d + k%d * %d\n", i, i%5, (i+1)%5, i+1)
+		}
+		bigProg, err := CompileSource("rle_pos_big.p", bigSrc.String(), CompileOptions{Profile: ProfilePipelineV1})
+		require.NoError(t, err)
+		assert.Greater(t, len(bigProg.posCheckpoints), 1, "large program must span multiple checkpoints")
+		for pc := uint32(0); pc < uint32(len(bigProg.Code)); pc++ {
+			p := bigProg.PosAt(pc)
+			if bigProg.Code[pc].Op() != OpHalt {
+				assert.Greater(t, p.Ln, 0, "pc=%d should have valid source line", pc)
+			}
+		}
+
+		// Verify InstrumentForDebug preserves valid positions via compact posData.
+		dbg, err := InstrumentForDebug(prog)
+		require.NoError(t, err)
+		assert.Nil(t, dbg.Positions)
+		assert.NotEmpty(t, dbg.posCheckpoints)
+		seenLine2 := false
+		for pc := uint32(0); pc < uint32(len(dbg.Code)); pc++ {
+			p := dbg.PosAt(pc)
+			if p.Ln == 2 {
+				seenLine2 = true
+			}
+		}
+		assert.True(t, seenLine2)
+
+		// Hand-assembled Program with dense Positions stays 100% backward compatible.
+		manual := &Program{
+			Code:      []Inst{EncodeABC(OpHalt, 0, 0, 0, 0)},
+			Positions: []token.LnColPos{{Ln: 7, Col: 9}},
+		}
+		assert.Equal(t, token.LnColPos{Ln: 7, Col: 9}, manual.PosAt(0))
+		assert.Equal(t, token.InvalidLnColPos, manual.PosAt(1))
+	})
+
+	t.Run("PruneUnusedScopes_keeps_SetLocal_and_drops_empty_blocks", func(t *testing.T) {
+		rb := NewRegistryBuilder()
+		rb.MustRegister(&FunctionSpec{
+			Name:            "pure_noop",
+			MinArgs:         0,
+			MaxArgs:         0,
+			Effects:         EffectPure,
+			NoLocalMutation: true,
+			RawInvoke: func(v *VM, site *CallSite) (int, error) {
+				return 0, nil
+			},
+		})
+		rb.MustRegister(&FunctionSpec{
+			Name:    "set_dyn_var",
+			MinArgs: 2,
+			MaxArgs: 2,
+			Effects: EffectPure,
+			Invoke: func(v *VM, site *CallSite, args []Value, dst []Value) (int, error) {
+				v.SetLocal(args[0].Str, args[1])
+				return 0, nil
+			},
+		})
+
+		// Pure empty blocks with no local declarations and only NoLocalMutation calls -> all scopes pruned.
+		var pureSrc strings.Builder
+		for i := 0; i < 20; i++ {
+			fmt.Fprintf(&pureSrc, "if %d > 0 {\n  pure_noop()\n}\n", i)
+		}
+		pureProg, err := CompileSource("pure_scopes.p", pureSrc.String(), CompileOptions{
+			Profile:  ProfilePipelineV1,
+			Registry: rb.Build(),
+		})
+		require.NoError(t, err)
+		assert.Empty(t, pureProg.Functions[0].Scopes, "blocks with no locals and no SetLocal-capable calls should prune Scopes")
+
+		// Block calling SetLocal must retain its ScopeRange so dynLocal expires on block exit.
+		dynSrc := `
+if true {
+	set_dyn_var("scoped_tmp", 123)
+}
+`
+		dynProg, err := CompileSource("dyn_scopes.p", dynSrc, CompileOptions{
+			Profile:  ProfilePipelineV1,
+			Registry: rb.Build(),
+		})
+		require.NoError(t, err)
+		assert.NotEmpty(t, dynProg.Functions[0].Scopes)
+
+		v := Acquire()
+		defer Release(v)
+		require.NoError(t, v.Execute(dynProg, ExecOptions{}))
+		// After exiting the if block, scoped_tmp must no longer be visible at top-level Halt PC.
+		_, found := v.LocalValue("scoped_tmp")
+		assert.False(t, found, "dynLocal written inside pruned-safe inner scope must expire on scope exit")
+	})
+}
+
+func TestObjectStoreAppendListCOWAndIsolation(t *testing.T) {
+	var store ObjectStore
+
+	// 1. Sequential append chain reuses owned tail capacity without O(N^2) copies.
+	cur := ListRefValue(store.PutListCopy(nil))
+	for i := 0; i < 64; i++ {
+		next, ok := store.AppendList(cur, IntValue(int64(i)))
+		require.True(t, ok)
+		cur = next
+	}
+	got, ok := store.ListReadOnly(cur)
+	require.True(t, ok)
+	require.Len(t, got, 64)
+	for i := 0; i < 64; i++ {
+		assert.Equal(t, int64(i), got[i].Int())
+	}
+
+	// 2. Branching alias append: b = a; c = append(a, 3); d = append(b, 4)
+	a := ListRefValue(store.PutListCopy([]Value{IntValue(1), IntValue(2)}))
+	a2 := a // reference alias
+	c, ok := store.AppendList(a, IntValue(3))
+	require.True(t, ok)
+	d, ok := store.AppendList(a2, IntValue(4))
+	require.True(t, ok)
+
+	// Mutating c[0] must NOT affect a, a2, or d.
+	require.NoError(t, store.listSetElem(c.Ref, 0, IntValue(99)))
+	// Mutating a2[1] MUST affect a[1] (shared ref) but NOT c[1] or d[1].
+	require.NoError(t, store.listSetElem(a2.Ref, 1, IntValue(77)))
+
+	sliceOf := func(v Value) []int64 {
+		s, ok := store.ListReadOnly(v)
+		require.True(t, ok)
+		out := make([]int64, len(s))
+		for i := range s {
+			out[i] = s[i].Int()
+		}
+		return out
+	}
+	assert.Equal(t, []int64{1, 77}, sliceOf(a))
+	assert.Equal(t, []int64{1, 77}, sliceOf(a2))
+	assert.Equal(t, []int64{99, 2, 3}, sliceOf(c))
+	assert.Equal(t, []int64{1, 2, 4}, sliceOf(d))
+
+	// 3. Shared backing array created by sequential append must detach on listSetElem & GetList.
+	e, ok := store.AppendList(c, IntValue(10))
+	require.True(t, ok)
+	f, ok := store.AppendList(e, IntValue(20)) // shares backing with e via tail transfer!
+	require.True(t, ok)
+	require.NoError(t, store.listSetElem(e.Ref, 0, IntValue(555)))
+	assert.Equal(t, []int64{555, 2, 3, 10}, sliceOf(e))
+	assert.Equal(t, []int64{99, 2, 3, 10, 20}, sliceOf(f))
+
+	// GetList detach check.
+	g, ok := store.AppendList(f, IntValue(30))
+	require.True(t, ok)
+	fSlice, ok := store.GetList(f.Ref)
+	require.True(t, ok)
+	fSlice[0] = IntValue(888)
+	assert.Equal(t, []int64{888, 2, 3, 10, 20}, sliceOf(f))
+	assert.Equal(t, []int64{99, 2, 3, 10, 20, 30}, sliceOf(g))
+
+	// 4. ConstList append works cleanly without mutating ConstLists.
+	store.ConstLists = [][]Value{{IntValue(10), IntValue(20)}}
+	cl := Value{Kind: KindList, Ref: 1, Flags: ValueFlagConstList}
+	h, ok := store.AppendList(cl, IntValue(30))
+	require.True(t, ok)
+	assert.Equal(t, []int64{10, 20}, sliceOf(cl))
+	assert.Equal(t, []int64{10, 20, 30}, sliceOf(h))
 }

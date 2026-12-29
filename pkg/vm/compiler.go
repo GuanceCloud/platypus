@@ -234,6 +234,10 @@ func compileASTInternal(name string, stmts ast.Stmts, opts CompileOptions, ssaOu
 	if initCodeCap > 4096 {
 		initCodeCap = 4096
 	}
+	initPosCap := initCodeCap / 4
+	if initPosCap < 8 {
+		initPosCap = 8
+	}
 	c := &compiler{
 		prog: &Program{
 			Name:             name,
@@ -241,7 +245,7 @@ func compileASTInternal(name string, stmts ast.Stmts, opts CompileOptions, ssaOu
 			MinLanguageABI:   int(parser.LanguageABILegacy),
 			CompatFloatIntEq: opts.CompatFloatIntEq,
 			Code:             make([]Inst, 0, initCodeCap),
-			Positions:        make([]token.LnColPos, 0, initCodeCap),
+			PosTable:         make([]PosSpan, 0, initPosCap),
 		},
 		opts:         opts,
 		reg:          opts.Registry,
@@ -374,12 +378,88 @@ func compileASTInternal(name string, stmts ast.Stmts, opts CompileOptions, ssaOu
 	if c.hasRawBuiltins && c.reg != nil {
 		c.prog.initLegacyDispatch(c.reg)
 	}
+	if !c.opts.Debug {
+		pruneUnusedScopes(c.prog)
+	}
 	for i := range c.prog.Functions {
 		c.prog.Functions[i].buildLocalIndex()
 	}
 	c.prog.trimMemory()
 
 	return c.prog, nil
+}
+
+func instMaySetLocal(prog *Program, inst Inst) bool {
+	switch inst.Op() {
+	case OpCallBuiltin:
+		bid := int(inst.B())
+		if bid >= len(prog.Builtins) || prog.Builtins[bid] == nil || !prog.Builtins[bid].NoLocalMutation {
+			return true
+		}
+		sid := int(inst.C())
+		if sid < len(prog.CallSites) && len(prog.CallSites[sid].ArgNames) > 0 {
+			return true
+		}
+		return false
+	case OpCallRawBuiltin:
+		bid := int(inst.B())
+		if bid >= len(prog.Builtins) || prog.Builtins[bid] == nil || !prog.Builtins[bid].NoLocalMutation {
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// pruneUnusedScopes removes ScopeRange entries that neither declare any local
+// variable nor enclose any instruction capable of mutating dynLocals via
+// VM.SetLocal, preserving exact innermostScopeRange behavior and preorder nesting.
+func pruneUnusedScopes(prog *Program) {
+	if prog == nil {
+		return
+	}
+	var anchors []uint32
+	for fnIdx := range prog.Functions {
+		fn := &prog.Functions[fnIdx]
+		if len(fn.Scopes) == 0 {
+			continue
+		}
+		fnStart, fnEnd := funcCodeBounds(prog, fnIdx)
+		anchors = anchors[:0]
+		for pc := fnStart; pc < fnEnd; pc++ {
+			if instMaySetLocal(prog, prog.Code[pc]) {
+				anchors = append(anchors, pc)
+			}
+		}
+		for i := range fn.Locals {
+			anchors = append(anchors, fn.Locals[i].StartPC)
+		}
+		if len(anchors) == 0 {
+			fn.Scopes = nil
+			continue
+		}
+		sort.Slice(anchors, func(i, j int) bool { return anchors[i] < anchors[j] })
+		w := 0
+		for i := range fn.Scopes {
+			sc := fn.Scopes[i]
+			// Binary search for smallest anchor >= sc.StartPC.
+			lo, hi := 0, len(anchors)
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if anchors[mid] < sc.StartPC {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			if lo < len(anchors) && anchors[lo] < sc.EndPC {
+				fn.Scopes[w] = sc
+				w++
+			}
+		}
+		fn.Scopes = fn.Scopes[:w]
+	}
 }
 
 // trimMemory compacts oversized backing arrays on an immutable compiled Program
@@ -394,6 +474,9 @@ func (p *Program) trimMemory() {
 		cp := make([]token.LnColPos, len(p.Positions))
 		copy(cp, p.Positions)
 		p.Positions = cp
+	}
+	if len(p.PosTable) > 0 {
+		p.compactPosTable()
 	}
 	if cap(p.Consts) > len(p.Consts)+len(p.Consts)/4+8 {
 		cp := make([]Value, len(p.Consts))
@@ -1478,7 +1561,7 @@ func (c *compiler) internBuiltin(name string, pos token.LnColPos) (uint16, *Func
 func (c *compiler) emit(inst Inst, pos token.LnColPos) int {
 	pc := len(c.prog.Code)
 	c.prog.Code = append(c.prog.Code, inst)
-	c.prog.Positions = append(c.prog.Positions, pos)
+	appendPosSpan(&c.prog.PosTable, uint32(pc), pos)
 	return pc
 }
 

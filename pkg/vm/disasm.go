@@ -384,10 +384,7 @@ func (p *Program) FormatInst(pc uint32) string {
 		return fmt.Sprintf("%04d  <invalid pc>", pc)
 	}
 	inst := p.Code[pc]
-	pos := token.InvalidLnColPos
-	if int(pc) < len(p.Positions) {
-		pos = p.Positions[pc]
-	}
+	pos := p.PosAt(pc)
 
 	op := inst.Op()
 	a := inst.A()
