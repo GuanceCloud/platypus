@@ -17,8 +17,10 @@ import (
 
 const (
 	// List arena bounds (3-index bump allocator for VM-owned lists).
-	maxPooledListArena = 8192
-	initListArenaCap   = 64
+	maxPooledListArena  = 8192
+	initListArenaCap    = 64
+	maxArenaAppendCap   = 64  // max reserved capacity for a single arena-backed AppendList growth
+	maxArenaAppendUsage = 256 // soft current-generation arena usage limit for AppendList reservations
 
 	// Small-map flat entry table & arena bounds.
 	smallMapMaxEntries     = 12
@@ -118,6 +120,25 @@ func (s *ObjectStore) allocListArena(n int) (uint32, []Value) {
 	list := s.listArena[off : off+n : off+n]
 	s.Lists = append(s.Lists, list)
 	s.listSlots = append(s.listSlots, listSlot{flags: listFlagArena})
+	s.dirty = true
+	return uint32(len(s.Lists)), list
+}
+
+// allocAppendList allocates a list slot of logical length n and reserved
+// capacity owned exclusively for subsequent AppendList tail transfers.
+// Small reservations within the soft arena usage limit reuse the pooled
+// listArena via allocListArena; larger reservations fall back to Go heap.
+func (s *ObjectStore) allocAppendList(n, capacity int) (uint32, []Value) {
+	if capacity <= maxArenaAppendCap && s.listArenaUsed+capacity <= maxArenaAppendUsage {
+		ref, backing := s.allocListArena(capacity)
+		list := backing[:n:capacity]
+		s.Lists[ref-1] = list
+		s.listSlots[ref-1].flags |= listFlagTailOwner
+		return ref, list
+	}
+	list := make([]Value, n, capacity)
+	s.Lists = append(s.Lists, list)
+	s.listSlots = append(s.listSlots, listSlot{flags: listFlagTailOwner})
 	s.dirty = true
 	return uint32(len(s.Lists)), list
 }

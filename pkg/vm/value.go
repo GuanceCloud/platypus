@@ -370,14 +370,15 @@ func (s *ObjectStore) AppendList(v Value, elem Value) (Value, bool) {
 	if v.Flags&ValueFlagConstList == 0 && v.Ref > 0 && int(v.Ref) <= len(s.listSlots) {
 		idx := v.Ref - 1
 		slot := &s.listSlots[idx]
-		if slot.flags&(listFlagHost|listFlagHostSync|listFlagArena) == 0 && slot.flags&listFlagTailOwner != 0 {
+		if slot.flags&(listFlagHost|listFlagHostSync) == 0 && slot.flags&listFlagTailOwner != 0 {
 			src := s.Lists[idx]
 			if len(src) < cap(src) {
+				nextFlags := listFlagTailOwner | listFlagSharedBacking | (slot.flags & listFlagArena)
 				slot.flags = (slot.flags &^ listFlagTailOwner) | listFlagSharedBacking
 				next := src[:len(src)+1]
 				next[len(src)] = elem
 				s.Lists = append(s.Lists, next)
-				s.listSlots = append(s.listSlots, listSlot{flags: listFlagTailOwner | listFlagSharedBacking})
+				s.listSlots = append(s.listSlots, listSlot{flags: nextFlags})
 				s.dirty = true
 				return ListRefValue(uint32(len(s.Lists))), true
 			}
@@ -398,13 +399,10 @@ func (s *ObjectStore) AppendList(v Value, elem Value) (Value, bool) {
 	} else {
 		newCap = n + n/4 + 1
 	}
-	dst := make([]Value, n+1, newCap)
+	ref, dst := s.allocAppendList(n+1, newCap)
 	copy(dst, src)
 	dst[n] = elem
-	s.Lists = append(s.Lists, dst)
-	s.listSlots = append(s.listSlots, listSlot{flags: listFlagTailOwner})
-	s.dirty = true
-	return ListRefValue(uint32(len(s.Lists))), true
+	return ListRefValue(ref), true
 }
 
 func (s *ObjectStore) AllocList(initCap int) (uint32, []Value) {
