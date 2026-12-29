@@ -451,6 +451,7 @@ func BenchmarkVMSignalOverhead(b *testing.B) {
 		sig  runtime.Signal
 	}{
 		{name: "nil", sig: nil},
+		{name: "ContextBg", sig: NewContextSignal(context.Background())},
 		{name: "ContextSignal", sig: NewContextSignal(ctx)},
 		{name: "ctxErr", sig: benchCtxErrSignal{ctx: ctx}},
 		{name: "timeSince", sig: &benchDeadlineSignal{started: time.Now(), timeout: time.Hour}},
