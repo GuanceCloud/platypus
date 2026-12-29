@@ -150,6 +150,9 @@ func (v *VM) ExecuteTrace(prog *Program, opts ExecOptions, topts TraceOptions) (
 		if v.dirty || v.hasColdState || v.prog != nil {
 			v.Reset()
 		}
+		if prog != nil {
+			v.checkEmptyProgSignal(&opts)
+		}
 		if opts.Fuel > 0 {
 			rem := opts.Fuel
 			trace.FuelRemaining = &rem
@@ -416,7 +419,7 @@ func (r *traceRecorder) recordBasicStep(
 
 func (r *traceRecorder) handleHook(v *VM, curPC uint32, inst Inst) error {
 	if v.signalTriggered() {
-		v.exited = true
+		v.interruptBySignal()
 		return nil
 	}
 	script, fnName, line, col := currentLocation(v, curPC)

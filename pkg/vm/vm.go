@@ -198,6 +198,7 @@ type VM struct {
 	optMask           uint16
 	fuelEnabled       bool
 	exited            bool
+	exitedBySignal    bool
 	frameExited       bool
 	dirty             bool
 	hasColdState      bool
@@ -347,6 +348,30 @@ func (v *VM) SetExited() {
 // When called inside a use("child.p") frame, the parent script continues running.
 func (v *VM) FrameExit() {
 	v.frameExited = true
+}
+
+// ExitedBySignal reports whether the most recent execution terminated because
+// Signal or SignalV2 returned true. It returns false for normal completion,
+// explicit script exit()/SetExit(), or runtime errors. Cleared by Reset().
+// Must be read after Execute returns and before the next Execute or Release.
+func (v *VM) ExitedBySignal() bool {
+	return v.exitedBySignal
+}
+
+func (v *VM) interruptBySignal() {
+	v.exited = true
+	v.exitedBySignal = true
+}
+
+func (v *VM) checkEmptyProgSignal(opts *ExecOptions) {
+	if opts == nil {
+		return
+	}
+	if (opts.Signal != nil && opts.Signal.ExitSignal()) ||
+		(opts.SignalV2 != nil && opts.SignalV2.ExitSignal()) {
+		v.interruptBySignal()
+		v.dirty = true
+	}
 }
 
 func (v *VM) signalTriggered() bool {
@@ -823,6 +848,10 @@ func (v *VM) CallRef(name string) error {
 		return fmt.Errorf("script %s not found", name)
 	}
 	childProg := v.prog.Refs[refID]
+	if v.signalTriggered() {
+		v.interruptBySignal()
+		return nil
+	}
 	if len(childProg.Code) == 0 || len(childProg.Functions) == 0 {
 		return nil
 	}
@@ -1142,6 +1171,7 @@ func (v *VM) Reset() {
 	v.maxContainerElems = 0
 	v.containerElems = 0
 	v.exited = false
+	v.exitedBySignal = false
 	v.frameExited = false
 	v.inHostCall = false
 	v.hostCallPC = 0
@@ -1380,6 +1410,9 @@ func (v *VM) executeOpts(prog *Program, opts *ExecOptions) error {
 		if v.dirty || v.Objects.dirty || v.hasColdState {
 			v.Reset()
 		}
+		if prog != nil {
+			v.checkEmptyProgSignal(opts)
+		}
 		return nil
 	}
 	if v.dirty {
@@ -1569,7 +1602,7 @@ func (v *VM) callUserFn(fnID uint32, args []Value) ([]Value, error) {
 		}
 	}
 	if v.signalTriggered() {
-		v.exited = true
+		v.interruptBySignal()
 		return nil, nil
 	}
 
@@ -1684,7 +1717,7 @@ func (v *VM) runLoopInner(minDepth int) error {
 	hasSignal := v.signal != nil || v.signalV2 != nil
 	hasGuard := fuelEnabled || hasSignal
 	if hasSignal && v.signalTriggered() {
-		v.exited = true
+		v.interruptBySignal()
 		return nil
 	}
 
@@ -2371,12 +2404,12 @@ reloadFrame:
 				if hasSignal {
 					if inst.Aux() != 0 {
 						if v.signalTriggered() {
-							v.exited = true
+							v.interruptBySignal()
 							return nil
 						}
 					} else {
 						if sigTick&(signalCheckStride-1) == 0 && v.signalTriggered() {
-							v.exited = true
+							v.interruptBySignal()
 							return nil
 						}
 						sigTick++
@@ -2405,7 +2438,7 @@ reloadFrame:
 					}
 					if hasSignal {
 						if sigTick&(signalCheckStride-1) == 0 && v.signalTriggered() {
-							v.exited = true
+							v.interruptBySignal()
 							return nil
 						}
 						sigTick++
@@ -2546,7 +2579,7 @@ reloadFrame:
 				}
 				if n > 0 && hasGuard {
 					if hasSignal && v.signalTriggered() {
-						v.exited = true
+						v.interruptBySignal()
 						return nil
 					}
 					if fuelEnabled && n > 1 {
@@ -2728,9 +2761,13 @@ reloadFrame:
 				v.releaseMultiScratch(useScratch)
 				return v.runErr(curPC, fmt.Sprintf("builtin %q returned negative count %d", spec.FullName(), nRet))
 			}
-			if v.exited || (hasSignal && v.signalTriggered()) {
+			if v.exited {
 				v.releaseMultiScratch(useScratch)
-				v.exited = true
+				return nil
+			}
+			if hasSignal && v.signalTriggered() {
+				v.releaseMultiScratch(useScratch)
+				v.interruptBySignal()
 				return nil
 			}
 			if v.frameExited {
@@ -2784,8 +2821,11 @@ reloadFrame:
 			if nRet < 0 {
 				return v.runErr(curPC, fmt.Sprintf("builtin %q returned negative count %d", spec.FullName(), nRet))
 			}
-			if v.exited || (hasSignal && v.signalTriggered()) {
-				v.exited = true
+			if v.exited {
+				return nil
+			}
+			if hasSignal && v.signalTriggered() {
+				v.interruptBySignal()
 				return nil
 			}
 			if v.frameExited {
@@ -2813,7 +2853,7 @@ reloadFrame:
 				return v.runErr(curPC, fmt.Sprintf("script %s not found", refName))
 			}
 			if hasSignal && v.signalTriggered() {
-				v.exited = true
+				v.interruptBySignal()
 				return nil
 			}
 			childProg := prog.Refs[refID]
@@ -2838,7 +2878,7 @@ reloadFrame:
 				}
 				if hasSignal {
 					if sigTick&(signalCheckStride-1) == 0 && v.signalTriggered() {
-						v.exited = true
+						v.interruptBySignal()
 						return nil
 					}
 					sigTick++
@@ -3108,7 +3148,7 @@ func (v *VM) execForLoopSlow(
 		}
 		if hasSignal {
 			if *sigTick&(signalCheckStride-1) == 0 && v.signalTriggered() {
-				v.exited = true
+				v.interruptBySignal()
 				return nil
 			}
 			*sigTick++
@@ -3474,7 +3514,7 @@ func (v *VM) execSlice(obj Value, spec SliceSpec, regs []Value, base uint32, has
 			return Value{}, ErrMemoryLimitExceeded
 		}
 		if hasSignal && v.signalTriggered() {
-			v.exited = true
+			v.interruptBySignal()
 			return Value{}, nil
 		}
 		if v.fuelEnabled {
@@ -3510,7 +3550,7 @@ func (v *VM) execSlice(obj Value, spec SliceSpec, regs []Value, base uint32, has
 		return Value{}, err
 	}
 	if hasSignal && v.signalTriggered() {
-		v.exited = true
+		v.interruptBySignal()
 		return Value{}, nil
 	}
 	if v.fuelEnabled && n > 0 {
