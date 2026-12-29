@@ -323,24 +323,32 @@ func (s *ObjectStore) ListSlice(v Value) ([]Value, bool) {
 	return s.GetList(v.Ref)
 }
 
-// ListReadOnly returns a read-only slice view for a KindList Value without
-// detaching arena-backed VM lists onto the heap. Callers must NOT mutate
-// elements of the returned slice or retain it past VM.Reset.
+// ListReadOnly returns a borrowed, capacity-clipped read-only slice view for a
+// KindList Value without detaching arena-backed VM lists onto the heap. Callers
+// must NOT mutate elements, append to, reslice beyond len, retain it past
+// VM.Reset, or pass it to PutList/SetList as mutable backing (use PutListCopy
+// when independent storage is required).
 func (s *ObjectStore) ListReadOnly(v Value) ([]Value, bool) {
 	if v.Flags&ValueFlagConstList != 0 {
 		if v.Ref == 0 || int(v.Ref) > len(s.ConstLists) {
 			return nil, false
 		}
-		return s.ConstLists[v.Ref-1], true
+		cl := s.ConstLists[v.Ref-1]
+		return cl[:len(cl):len(cl)], true
 	}
 	if v.Ref == 0 || int(v.Ref) > len(s.listSlots) {
 		return nil, false
 	}
 	idx := v.Ref - 1
 	if s.listSlots[idx].flags&listFlagHost != 0 {
-		return s.GetList(v.Ref)
+		list, ok := s.GetList(v.Ref)
+		if !ok {
+			return nil, false
+		}
+		return list[:len(list):len(list)], true
 	}
-	return s.Lists[idx], true
+	list := s.Lists[idx]
+	return list[:len(list):len(list)], true
 }
 
 // PutListCopy allocates a VM-owned list in the pooled listArena (falling back
@@ -444,9 +452,12 @@ func (s *ObjectStore) GetList(ref uint32) ([]Value, bool) {
 		cp := make([]Value, len(orig))
 		copy(cp, orig)
 		s.Lists[idx] = cp
-		slot.flags &^= listFlagArena | listFlagSharedBacking | listFlagTailOwner
+		slot.flags &^= listBackingFlags
 		return cp, true
 	}
+	// Revoke tail ownership before exposing a mutable heap slice so subsequent
+	// AppendList calls cannot share backing storage with an escaped slice.
+	slot.flags &^= listFlagTailOwner
 	return s.Lists[idx], true
 }
 
@@ -497,7 +508,7 @@ func (s *ObjectStore) setListChecked(ref uint32, list []Value) error {
 		slot.host = nil
 	}
 	s.Lists[idx] = list
-	slot.flags &^= listFlagArena | listFlagSharedBacking | listFlagTailOwner
+	slot.flags &^= listBackingFlags
 	return nil
 }
 

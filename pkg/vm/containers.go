@@ -36,6 +36,8 @@ const (
 	listFlagHostSync      uint8 = 1 << 2 // materialized via GetList/toAnyForHostWrite: Lists[idx] synced with listSlot.host
 	listFlagTailOwner     uint8 = 1 << 3 // owns spare capacity [len:cap] of Lists[idx] for O(1) amortized AppendList
 	listFlagSharedBacking uint8 = 1 << 4 // Lists[idx] shares backing array prefix with another listSlot; detach before in-place write
+
+	listBackingFlags = listFlagArena | listFlagTailOwner | listFlagSharedBacking
 )
 
 type listSlot struct {
@@ -317,7 +319,7 @@ func (s *ObjectStore) listSetElem(ref uint32, rawIdx int64, val Value) error {
 		copy(cp, list)
 		s.Lists[idxSlot] = cp
 		list = cp
-		slot.flags &^= listFlagSharedBacking | listFlagTailOwner
+		slot.flags &^= listBackingFlags
 	}
 	if slot.flags&listFlagHostSync != 0 && idx < len(slot.host) {
 		host := slot.host
@@ -1390,7 +1392,7 @@ func (s *ObjectStore) toAnyForHostWrite(val Value, depth int, seen map[objKey]an
 		copy(cp, vmList)
 		s.Lists[idx] = cp
 		vmList = cp
-		slot.flags &^= listFlagSharedBacking | listFlagTailOwner
+		slot.flags &^= listBackingFlags
 	} else {
 		slot.flags &^= listFlagTailOwner
 	}
@@ -1846,6 +1848,17 @@ func (s *ObjectStore) syncListFromBridgeVM(ref uint32, goSlice []any, conv func(
 			}
 			converted[i] = val
 		}
+		// Reacquire slot and slice after conv, which may reallocate s.listSlots
+		// or mutate backing state when converting nested host containers.
+		slot = &s.listSlots[idx]
+		vmList = s.Lists[idx]
+		if slot.flags&listFlagSharedBacking != 0 || len(vmList) != len(converted) {
+			dst := make([]Value, len(converted))
+			copy(dst, converted)
+			s.Lists[idx] = dst
+			slot.flags &^= listBackingFlags
+			return nil
+		}
 		copy(vmList, converted)
 		return nil
 	}
@@ -1858,13 +1871,15 @@ func (s *ObjectStore) syncListFromBridgeVM(ref uint32, goSlice []any, conv func(
 		}
 		next[i] = val
 	}
+	// Reacquire slot after conv, as nested container boxing may grow s.listSlots.
+	slot = &s.listSlots[idx]
 	if slot.flags&listFlagHostSync != 0 {
 		s.detachHostListCache(ref, slot.host)
 		slot.flags = 0
 		slot.host = nil
 	}
 	s.Lists[idx] = next
-	slot.flags &^= listFlagArena
+	slot.flags &^= listBackingFlags
 	return nil
 }
 
