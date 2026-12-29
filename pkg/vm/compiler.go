@@ -3798,26 +3798,10 @@ func (c *compiler) compileBuiltinCall(name string, pos token.LnColPos, rawExpr *
 				return err
 			}
 		}
-		if len(c.prog.CallSites) > math.MaxUint16 {
-			return c.compileErr(pos, "call site limit exceeded")
+		siteID, err := c.appendCallSite(name, pos, retBase, retCount, params, nil, rawExpr, constData, spec.DropRawExpr)
+		if err != nil {
+			return err
 		}
-		siteID := uint16(len(c.prog.CallSites))
-		siteRawExpr := rawExpr
-		var argPos []token.LnColPos
-		if spec.DropRawExpr {
-			siteRawExpr = nil
-			argPos = makeCallSiteArgPos(params, pos)
-		}
-		c.prog.CallSites = append(c.prog.CallSites, CallSite{
-			Name:      name,
-			Pos:       pos,
-			RetBase:   retBase,
-			RetCount:  retCount,
-			ArgCount:  uint8(argc),
-			ArgPos:    argPos,
-			RawExpr:   siteRawExpr,
-			ConstData: constData,
-		})
 		c.hasRawBuiltins = true
 		c.prog.HasHostCalls = true
 		c.emitDebugHook(DebugHookBuiltinPre, NoReg, builtinID, siteID, pos)
@@ -3863,27 +3847,10 @@ func (c *compiler) compileBuiltinCall(name string, pos token.LnColPos, rawExpr *
 		}
 	}
 
-	if len(c.prog.CallSites) > math.MaxUint16 {
-		return c.compileErr(pos, "call site limit exceeded")
+	siteID, err := c.appendCallSite(name, pos, retBase, retCount, params, argNames, rawExpr, constData, spec.DropRawExpr)
+	if err != nil {
+		return err
 	}
-	siteID := uint16(len(c.prog.CallSites))
-	siteRawExpr := rawExpr
-	var argPos []token.LnColPos
-	if spec.DropRawExpr {
-		siteRawExpr = nil
-		argPos = makeCallSiteArgPos(params, pos)
-	}
-	c.prog.CallSites = append(c.prog.CallSites, CallSite{
-		Name:      name,
-		Pos:       pos,
-		RetBase:   retBase,
-		RetCount:  retCount,
-		ArgCount:  uint8(argc),
-		ArgNames:  argNames,
-		ArgPos:    argPos,
-		RawExpr:   siteRawExpr,
-		ConstData: constData,
-	})
 
 	c.prog.HasHostCalls = true
 	c.emitDebugHook(DebugHookBuiltinPre, argBase, builtinID, siteID, pos)
@@ -3893,17 +3860,46 @@ func (c *compiler) compileBuiltinCall(name string, pos token.LnColPos, rawExpr *
 	return nil
 }
 
-func makeCallSiteArgPos(params []*ast.Node, fallback token.LnColPos) []token.LnColPos {
-	if len(params) == 0 {
-		return nil
+func (c *compiler) appendCallSite(
+	name string,
+	pos token.LnColPos,
+	retBase uint16,
+	retCount uint8,
+	params []*ast.Node,
+	argNames []string,
+	rawExpr *ast.CallExpr,
+	constData any,
+	dropRaw bool,
+) (uint16, error) {
+	if len(c.prog.CallSites) > math.MaxUint16 {
+		return 0, c.compileErr(pos, "call site limit exceeded")
 	}
-	argPos := make([]token.LnColPos, len(params))
-	for i, arg := range params {
-		if arg != nil {
-			argPos[i] = arg.StartPos()
-		} else {
-			argPos[i] = fallback
+	siteID := uint16(len(c.prog.CallSites))
+	siteRawExpr := rawExpr
+	var argPos []token.LnColPos
+	if dropRaw {
+		siteRawExpr = nil
+		if len(params) > 0 {
+			argPos = make([]token.LnColPos, len(params))
+			for i, arg := range params {
+				if arg != nil {
+					argPos[i] = arg.StartPos()
+				} else {
+					argPos[i] = pos
+				}
+			}
 		}
 	}
-	return argPos
+	c.prog.CallSites = append(c.prog.CallSites, CallSite{
+		Name:      name,
+		Pos:       pos,
+		RetBase:   retBase,
+		RetCount:  retCount,
+		ArgCount:  uint8(len(params)),
+		ArgNames:  argNames,
+		ArgPos:    argPos,
+		RawExpr:   siteRawExpr,
+		ConstData: constData,
+	})
+	return siteID, nil
 }
