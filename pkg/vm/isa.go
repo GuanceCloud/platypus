@@ -412,9 +412,10 @@ type ConstMap struct {
 }
 
 // PosSpan records a run of consecutive bytecode instructions starting at
-// StartPC that share the same source line and column.
+// StartPC that share the same source byte offset, line, and column.
 type PosSpan struct {
 	StartPC uint32
+	Pos     int32
 	Ln      int32
 	Col     int32
 }
@@ -424,6 +425,7 @@ const posTableChunkSize = 64
 type posCheckpoint struct {
 	startPC uint32
 	offset  uint32
+	pos     int32
 	ln      int32
 	col     int32
 }
@@ -502,7 +504,7 @@ func (p *Program) PosAt(pc uint32) token.LnColPos {
 			return token.InvalidLnColPos
 		}
 		sp := t[lo-1]
-		return token.LnColPos{Ln: int(sp.Ln), Col: int(sp.Col)}
+		return token.LnColPos{Pos: token.Pos(sp.Pos), Ln: int(sp.Ln), Col: int(sp.Col)}
 	}
 	cps := p.posCheckpoints
 	if len(cps) == 0 {
@@ -523,6 +525,7 @@ func (p *Program) PosAt(pc uint32) token.LnColPos {
 	cIdx := lo - 1
 	cp := cps[cIdx]
 	curPC := cp.startPC
+	curPos := cp.pos
 	curLn := cp.ln
 	curCol := cp.col
 	off := int(cp.offset)
@@ -537,30 +540,36 @@ func (p *Program) PosAt(pc uint32) token.LnColPos {
 			break
 		}
 		off += n1
-		dLn, n2 := binary.Varint(data[off:endOff])
+		dPos, n2 := binary.Varint(data[off:endOff])
 		if n2 <= 0 {
 			break
 		}
 		off += n2
-		dCol, n3 := binary.Varint(data[off:endOff])
+		dLn, n3 := binary.Varint(data[off:endOff])
 		if n3 <= 0 {
 			break
 		}
 		off += n3
+		dCol, n4 := binary.Varint(data[off:endOff])
+		if n4 <= 0 {
+			break
+		}
+		off += n4
 		nextPC := curPC + uint32(dPC)
 		if nextPC > pc {
 			break
 		}
 		curPC = nextPC
+		curPos = int32(int64(curPos) + dPos)
 		curLn = int32(int64(curLn) + dLn)
 		curCol = int32(int64(curCol) + dCol)
 	}
-	return token.LnColPos{Ln: int(curLn), Col: int(curCol)}
+	return token.LnColPos{Pos: token.Pos(curPos), Ln: int(curLn), Col: int(curCol)}
 }
 
 // compactPosTable encodes p.PosTable into a compact checkpointed varint byte
-// stream (typically ~2-3 bytes/span vs 16 bytes/inst dense Positions) and frees
-// p.PosTable for GC.
+// stream (preserving exact {Pos, Ln, Col} in ~4 bytes/span vs 24 bytes/inst
+// dense Positions) and frees p.PosTable for GC.
 func (p *Program) compactPosTable() {
 	spans := p.PosTable
 	if len(spans) == 0 {
@@ -569,7 +578,7 @@ func (p *Program) compactPosTable() {
 	}
 	numChunks := (len(spans) + posTableChunkSize - 1) / posTableChunkSize
 	cps := make([]posCheckpoint, 0, numChunks)
-	buf := make([]byte, 0, len(spans)*3)
+	buf := make([]byte, 0, len(spans)*4)
 	var scratch [binary.MaxVarintLen64]byte
 
 	for base := 0; base < len(spans); base += posTableChunkSize {
@@ -581,21 +590,26 @@ func (p *Program) compactPosTable() {
 		cps = append(cps, posCheckpoint{
 			startPC: first.StartPC,
 			offset:  uint32(len(buf)),
+			pos:     first.Pos,
 			ln:      first.Ln,
 			col:     first.Col,
 		})
 		prevPC := first.StartPC
+		prevPos := first.Pos
 		prevLn := first.Ln
 		prevCol := first.Col
 		for i := base + 1; i < end; i++ {
 			sp := spans[i]
 			n := binary.PutUvarint(scratch[:], uint64(sp.StartPC-prevPC))
 			buf = append(buf, scratch[:n]...)
+			n = binary.PutVarint(scratch[:], int64(sp.Pos)-int64(prevPos))
+			buf = append(buf, scratch[:n]...)
 			n = binary.PutVarint(scratch[:], int64(sp.Ln)-int64(prevLn))
 			buf = append(buf, scratch[:n]...)
 			n = binary.PutVarint(scratch[:], int64(sp.Col)-int64(prevCol))
 			buf = append(buf, scratch[:n]...)
 			prevPC = sp.StartPC
+			prevPos = sp.Pos
 			prevLn = sp.Ln
 			prevCol = sp.Col
 		}
@@ -612,13 +626,14 @@ func (p *Program) compactPosTable() {
 }
 
 func appendPosSpan(dst *[]PosSpan, pc uint32, pos token.LnColPos) {
+	pOff := int32(pos.Pos)
 	ln := int32(pos.Ln)
 	col := int32(pos.Col)
 	s := *dst
-	if n := len(s); n > 0 && s[n-1].Ln == ln && s[n-1].Col == col {
+	if n := len(s); n > 0 && s[n-1].Pos == pOff && s[n-1].Ln == ln && s[n-1].Col == col {
 		return
 	}
-	*dst = append(s, PosSpan{StartPC: pc, Ln: ln, Col: col})
+	*dst = append(s, PosSpan{StartPC: pc, Pos: pOff, Ln: ln, Col: col})
 }
 
 func truncatePosTable(dst *[]PosSpan, newCodeLen uint32) {
@@ -658,7 +673,7 @@ func (c *posCursor) at(pc uint32) token.LnColPos {
 	if t[c.idx].StartPC > pc {
 		return token.InvalidLnColPos
 	}
-	return token.LnColPos{Ln: int(t[c.idx].Ln), Col: int(t[c.idx].Col)}
+	return token.LnColPos{Pos: token.Pos(t[c.idx].Pos), Ln: int(t[c.idx].Ln), Col: int(t[c.idx].Col)}
 }
 
 // AllKeys returns the sorted deduplicated union of InputKeys and OutputKeys.

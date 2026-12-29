@@ -456,8 +456,19 @@ if b > 10 {
 			p := bigProg.PosAt(pc)
 			if bigProg.Code[pc].Op() != OpHalt {
 				assert.Greater(t, p.Ln, 0, "pc=%d should have valid source line", pc)
+				assert.GreaterOrEqual(t, int(p.Pos), 0, "pc=%d should preserve non-negative byte Pos", pc)
 			}
 		}
+		// Line 2+ instructions must preserve non-zero byte offset Pos (required by map[token.LnColPos] lookups).
+		foundNonZeroPos := false
+		for pc := uint32(0); pc < uint32(len(bigProg.Code)); pc++ {
+			p := bigProg.PosAt(pc)
+			if p.Ln >= 2 && p.Pos > 0 {
+				foundNonZeroPos = true
+				break
+			}
+		}
+		assert.True(t, foundNonZeroPos, "compact posData must preserve exact token.LnColPos.Pos byte offsets")
 
 		// Verify InstrumentForDebug preserves valid positions via compact posData.
 		dbg, err := InstrumentForDebug(prog)
