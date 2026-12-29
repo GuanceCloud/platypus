@@ -1053,6 +1053,9 @@ func (v *VM) ExecuteDebug(prog *Program, opts ExecOptions, dbg *DebugController)
 		if v.dirty || v.hasColdState || v.prog != nil {
 			v.Reset()
 		}
+		if prog != nil {
+			v.checkEmptyProgSignal(&opts)
+		}
 		return nil
 	}
 	if isTrivialProgram(prog) {
@@ -1163,7 +1166,7 @@ func (d *DebugController) handleHook(v *VM, curPC uint32, inst Inst) error {
 		return err
 	}
 	if v.signalTriggered() {
-		v.exited = true
+		v.interruptBySignal()
 		return nil
 	}
 
@@ -1413,7 +1416,7 @@ func (d *DebugController) pause(v *VM, ev StopEvent) (StepAction, error) {
 			return StepStop, d.ctx.Err()
 		case <-sigC:
 			if v.signalTriggered() {
-				v.exited = true
+				v.interruptBySignal()
 				return StepContinue, nil
 			}
 		}

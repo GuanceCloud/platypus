@@ -421,8 +421,8 @@ func (s *bridgeSyncState) finishBridgeCall(v *VM, rangeStack func(func(string, *
 	if err := s.pullTaskLocals(v, rangeStack); err != nil {
 		return false, err
 	}
-	if v.signalTriggered() {
-		v.SetExited()
+	if v.exitedBySignal || v.signalTriggered() {
+		v.interruptBySignal()
 		return true, nil
 	}
 	if procExit {
