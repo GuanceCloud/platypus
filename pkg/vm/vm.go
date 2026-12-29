@@ -6,6 +6,7 @@
 package vm
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -1697,6 +1698,19 @@ func (v *VM) callUserFn(fnID uint32, args []Value) ([]Value, error) {
 	return rets, nil
 }
 
+func isNonCancellableContextSignal(sig runtime.Signal) bool {
+	if sig == nil {
+		return true
+	}
+	switch cs := sig.(type) {
+	case ContextSignal:
+		return cs.ctx == nil || cs.ctx == context.Background() || cs.ctx == context.TODO()
+	case *ContextSignal:
+		return cs == nil || cs.ctx == nil || cs.ctx == context.Background() || cs.ctx == context.TODO()
+	}
+	return false
+}
+
 func (v *VM) runLoopInner(minDepth int) error {
 	var (
 		prog          *Program
@@ -1714,7 +1728,7 @@ func (v *VM) runLoopInner(minDepth int) error {
 		sigTick       uint32
 	)
 	fuelEnabled := v.fuelEnabled
-	hasSignal := v.signal != nil || v.signalV2 != nil
+	hasSignal := !isNonCancellableContextSignal(v.signal) || !isNonCancellableContextSignal(v.signalV2)
 	hasGuard := fuelEnabled || hasSignal
 	if hasSignal && v.signalTriggered() {
 		v.interruptBySignal()
