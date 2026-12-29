@@ -1703,12 +1703,6 @@ func fuseAdjacentMoves(prog *Program) bool {
 	return fuseAdjacentMovesWithScratch(prog, sc.targets, sc)
 }
 
-func fuseAdjacentMovesWithTargets(prog *Program, targets []bool) bool {
-	sc := acquireOptLivenessScratch()
-	defer releaseOptLivenessScratch(sc)
-	return fuseAdjacentMovesWithScratch(prog, targets, sc)
-}
-
 func fuseAdjacentMovesWithScratch(prog *Program, targets []bool, sc *optLivenessScratch) bool {
 	changed := false
 	code := prog.Code
