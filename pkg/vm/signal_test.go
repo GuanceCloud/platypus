@@ -43,20 +43,22 @@ func TestContextSignalContracts(t *testing.T) {
 	} = ContextSignal{}
 
 	// Nil context and zero value never panic or trigger.
-	nilSig := NewContextSignal(nil)
-	assert.False(t, nilSig.ExitSignal())
-	assert.Nil(t, nilSig.Context())
-	rc, cancel := nilSig.RequestContext()
-	require.NotNil(t, rc)
-	require.NotNil(t, cancel)
-	assert.NoError(t, rc.Err())
-	cancel()
+	var nilCtx context.Context
+	for _, zeroSig := range []ContextSignal{{}, NewContextSignal(nilCtx)} {
+		assert.False(t, zeroSig.ExitSignal())
+		assert.Nil(t, zeroSig.Context())
+		rc, cancel := zeroSig.RequestContext()
+		require.NotNil(t, rc)
+		require.NotNil(t, cancel)
+		assert.NoError(t, rc.Err())
+		cancel()
+	}
 
 	// Non-cancellable background context stays false.
 	bgSig := NewContextSignal(context.Background())
 	assert.False(t, bgSig.ExitSignal())
 	assert.Equal(t, context.Background(), bgSig.Context())
-	rc, cancel = bgSig.RequestContext()
+	rc, cancel := bgSig.RequestContext()
 	assert.Equal(t, context.Background(), rc)
 	cancel()
 
