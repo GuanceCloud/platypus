@@ -1702,8 +1702,11 @@ func isNonCancellableContextSignal(sig runtime.Signal) bool {
 	if sig == nil {
 		return true
 	}
-	if cs, ok := sig.(ContextSignal); ok {
+	switch cs := sig.(type) {
+	case ContextSignal:
 		return cs.ctx == nil || cs.ctx == context.Background() || cs.ctx == context.TODO()
+	case *ContextSignal:
+		return cs == nil || cs.ctx == nil || cs.ctx == context.Background() || cs.ctx == context.TODO()
 	}
 	return false
 }
