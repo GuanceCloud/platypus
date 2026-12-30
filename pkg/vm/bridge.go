@@ -74,13 +74,11 @@ func NewLegacyV1FunctionSpec(name string, checkFn runtime.FuncCheck, callFn runt
 			expr.Param[1] != nil && expr.Param[1].NodeType == ast.TypeStringLiteral {
 			ctx.recordScopePatternRaw(expr.Param[0].StringLiteral().Val, expr.Param[1].StringLiteral().Val)
 		}
-		if name != "use" {
-			refs := task.CallRefs()
-			for i := prevRefs; i < len(refs); i++ {
-				if refs[i] != nil && len(refs[i].Param) == 1 &&
-					refs[i].Param[0] != nil && refs[i].Param[0].NodeType == ast.TypeStringLiteral {
-					ctx.RegisterRefScript(refs[i].Param[0].StringLiteral().Val)
-				}
+		refs := task.CallRefs()
+		for i := prevRefs; i < len(refs); i++ {
+			if refs[i] != nil && len(refs[i].Param) == 1 &&
+				refs[i].Param[0] != nil && refs[i].Param[0].NodeType == ast.TypeStringLiteral {
+				ctx.RegisterRefScript(refs[i].Param[0].StringLiteral().Val)
 			}
 		}
 		return expr.PrivateData, nil

@@ -123,6 +123,12 @@ func (f *FunctionSpec) FullName() string {
 	return f.Namespace + "." + f.Name
 }
 
+// IsLegacy reports whether this spec wraps a legacy runtime.FuncCall or
+// runtimev2.FnCall via NewLegacyV1FunctionSpec / NewLegacyV2FunctionSpec.
+func (f *FunctionSpec) IsLegacy() bool {
+	return f != nil && f.legacyKind != 0
+}
+
 // FunctionRegistry is an immutable, concurrency-safe lookup table of builtins.
 type FunctionRegistry struct {
 	byName map[string]*FunctionSpec
