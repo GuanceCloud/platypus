@@ -359,6 +359,16 @@ func (v *VM) ExitedBySignal() bool {
 	return v.exitedBySignal
 }
 
+// MarkExitedBySignal records that execution was interrupted by a signal (for
+// example inside a nested sub-VM such as after_use or bridged use()), ensuring
+// the parent VM halts immediately even if the signal is one-shot.
+func (v *VM) MarkExitedBySignal() {
+	if v == nil {
+		return
+	}
+	v.interruptBySignal()
+}
+
 func (v *VM) interruptBySignal() {
 	v.exited = true
 	v.exitedBySignal = true
