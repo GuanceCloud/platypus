@@ -18,7 +18,7 @@ func TestRuntimeV2NilMapAssignReturnsPlErrorInsteadOfPanic(t *testing.T) {
 	funcs := map[string]*Fn{
 		"nil_map": {
 			CallCheck: func(*Task, *ast.CallExpr) *errchain.PlError { return nil },
-			Call:  fnNilMap,
+			Call:      fnNilMap,
 		},
 	}
 
